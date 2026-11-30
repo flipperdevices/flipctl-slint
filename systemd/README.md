@@ -50,6 +50,9 @@ device so it can be tried before the image carries it; the image is where they b
   loaded at boot. They were for the unit's device filter, which is gone, so this can
   go once `build-flipctl.sh` stops installing it.
 - The user lingering, `/var/lib/systemd/linger/user`.
+- `50-flipctl-networkmanager.rules` in `/etc/polkit-1/rules.d/`: NetworkManager's
+  actions for `user`. Its polkit defaults and Debian's netdev rule only allow an
+  active session, so without it the Wi-Fi page can neither join nor save a network.
 - The unit's own `SupplementaryGroups`, `Environment` and `user-runtime-dir@1000`
   lines, as in this directory.
 

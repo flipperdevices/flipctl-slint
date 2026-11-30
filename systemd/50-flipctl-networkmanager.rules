@@ -1,0 +1,9 @@
+// Installed in polkit's rules.d, /usr/share or /etc. flipctl runs
+// outside a login session (flipctl.service), and NetworkManager's own defaults and
+// Debian's netdev rule only answer yes to an active local session, so without this
+// the Wi-Fi page can neither join, save nor switch the radio.
+polkit.addRule(function(action, subject) {
+    if (subject.user == "user" &&
+        action.id.indexOf("org.freedesktop.NetworkManager.") == 0)
+        return polkit.Result.YES;
+});

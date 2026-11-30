@@ -57,7 +57,7 @@ SHARE="/usr/share/flipctl"
 DROPIN="/etc/systemd/system/flipctl.service.d/50-deploy.conf"
 # What running a bundle needs from the machine beyond the unit, each installed from
 # systemd/ here until the image ships it. Listed once so --status can ask after them.
-DEVICE_FILES="/etc/udev/rules.d/70-flipctl-devices.rules /etc/sysusers.d/flipctl.conf /etc/modules-load.d/flipctl-devices.conf"
+DEVICE_FILES="/etc/udev/rules.d/70-flipctl-devices.rules /etc/sysusers.d/flipctl.conf /etc/modules-load.d/flipctl-devices.conf /etc/polkit-1/rules.d/50-flipctl-networkmanager.rules"
 # By program name rather than by unit: a machine still on a unit with PAMName=login
 # runs flipctl in a logind session scope, and journald files a line under the cgroup
 # that wrote it, so there the unit view holds nothing the program said.
@@ -393,6 +393,11 @@ run "sudo tee /etc/udev/rules.d/70-flipctl-devices.rules >/dev/null && \
 # The user lingers, so /run/user/1000, its bus and PipeWire live without a login:
 # flipctl runs outside one (systemd/flipctl.service).
 run "sudo loginctl enable-linger user" </dev/null
+# Outside a session polkit refuses NetworkManager to the user; polkitd rereads
+# its rules directory on change.
+run "sudo mkdir -p /etc/polkit-1/rules.d && \
+     sudo tee /etc/polkit-1/rules.d/50-flipctl-networkmanager.rules >/dev/null" \
+    < "$SYSD/50-flipctl-networkmanager.rules"
 run "sudo tee /etc/modules-load.d/flipctl-devices.conf >/dev/null && \
      sudo systemctl restart systemd-modules-load.service" \
     < "$SYSD/flipctl-devices.conf"
