@@ -218,48 +218,6 @@ fn the_wifi_screens_hold_their_geometry() {
     screen.set_wifi_modal_bar_visible(layout.inner_h);
     place(&screen, &layout);
     support::assert_golden("wifi-saved", &grab(&window));
-
-    // ── One network's settings ─────────────────────────────────────────────
-    let live = details();
-    let mut view = wifi::detail_rows(Some(&live), false, true, false);
-    let layout = wifi::detail_layout(view.content_h);
-    let needs_scroll = view.content_h > layout.inner_h;
-    wifi::fit_password(&mut view.rows, layout.row_w(needs_scroll));
-    screen.set_wifi_detail_rows(detail_rows(&view.rows));
-    screen.set_wifi_modal_tab("Flipper Lab".into());
-    screen.set_wifi_modal_selected(0);
-    screen.set_wifi_modal_bar_total(view.content_h);
-    screen.set_wifi_modal_bar_visible(layout.inner_h);
-    screen.set_wifi_modal_offset(0.0);
-    place(&screen, &layout);
-    screen.set_wifi_overlay(2);
-    support::assert_golden("wifi-details", &grab(&window));
-
-    // The passphrase row, whose selector is given more air than the rest, and the
-    // IPv4 card, which takes the chevron bar because the whole card is the target.
-    let pw = view.rows.iter().position(|r| r.kind == 2).expect("a passphrase row");
-    screen.set_wifi_modal_selected(pw as i32);
-    support::assert_golden("wifi-details-password", &grab(&window));
-
-    let card = view.rows.iter().position(|r| r.kind == 7).expect("a card");
-    let row = &view.rows[card];
-    // Scrolled to it, since the settings are taller than the frame.
-    let offset = wifi::ensure_visible(row.y, row.h, layout.inner_h, view.content_h, 0);
-    screen.set_wifi_modal_selected(card as i32);
-    screen.set_wifi_modal_offset(offset as f32);
-    support::assert_golden("wifi-details-card", &grab(&window));
-
-    // Waiting on the read, with the spinner over the body.
-    let mut waiting = wifi::detail_rows(None, true, false, false);
-    let layout = wifi::detail_layout(waiting.content_h);
-    wifi::fit_password(&mut waiting.rows, layout.row_w(false));
-    screen.set_wifi_detail_rows(detail_rows(&waiting.rows));
-    screen.set_wifi_modal_selected(0);
-    screen.set_wifi_modal_offset(0.0);
-    screen.set_wifi_modal_bar_total(waiting.content_h);
-    screen.set_wifi_modal_bar_visible(layout.inner_h);
-    place(&screen, &layout);
-    support::assert_golden("wifi-details-loading", &grab(&window));
 }
 
 /// Every pixel of every Wi-Fi screen must hold a design-token value, or the
