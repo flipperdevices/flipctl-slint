@@ -11,6 +11,7 @@
 //! server.js polls at, and writes are one-shot commands a caller runs on a thread
 //! of its own because `nmcli device wifi connect` can take twenty-five seconds.
 
+use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -361,6 +362,82 @@ fn run(args: &[&str]) -> Result<(), String> {
     Err(if stderr.is_empty() { format!("nmcli exited {}", out.status) } else { stderr })
 }
 
+/// How long a join may take, as nmcli's `--wait` in seconds. Association and DHCP
+/// finish well inside it; a wrong password is caught sooner, by `refused`.
+const JOIN_WAIT: &str = "30";
+
+/// How often a join looks at the radio. NetworkManager passes through need-auth for
+/// a moment at the start of every join, and stays there after a refused handshake,
+/// waiting for a new password nobody is there to give: two looks in a row tell the two
+/// apart.
+const AUTH_POLL: Duration = Duration::from_millis(500);
+
+/// Run an nmcli join, `args` after `nmcli --wait`, with a wrong password reported
+/// in words a person can act on as soon as the network refuses it.
+fn join(args: &[&str]) -> Result<(), String> {
+    let mut child = Command::new("nmcli")
+        .args(["--wait", JOIN_WAIT])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut waiting = false;
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            if status.success() {
+                return Ok(());
+            }
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            let stderr = stderr.trim();
+            return Err(if stderr.is_empty() {
+                format!("nmcli exited {status}")
+            } else {
+                join_error(stderr)
+            });
+        }
+        std::thread::sleep(AUTH_POLL);
+        let now = output(&["nmcli", "-t", "-f", "GENERAL.TYPE,GENERAL.STATE", "device", "show"])
+            .is_some_and(|text| refused(&text));
+        if waiting && now {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(WRONG_PASSWORD.to_string());
+        }
+        waiting = now;
+    }
+}
+
+const WRONG_PASSWORD: &str = "Wrong password";
+
+/// Whether a Wi-Fi device is waiting for a password, in `nmcli -t -f
+/// GENERAL.TYPE,GENERAL.STATE device show`: state 60, need-auth, by number, which
+/// unlike the words after it is not translated.
+fn refused(text: &str) -> bool {
+    let mut wifi = false;
+    text.lines().any(|line| {
+        if let Some(kind) = line.strip_prefix("GENERAL.TYPE:") {
+            wifi = kind == "wifi";
+        }
+        wifi && line.strip_prefix("GENERAL.STATE:").is_some_and(|s| s.starts_with("60 "))
+    })
+}
+
+/// What a failed join says. A refused passphrase reaches nmcli as NetworkManager
+/// asking for new secrets: "password for '802-11-wireless-security.psk' not given"
+/// from its own agent, or "Secrets were required, but not provided".
+fn join_error(stderr: &str) -> String {
+    if stderr.contains("802-11-wireless-security.psk") || stderr.contains("Secrets were required") {
+        WRONG_PASSWORD.to_string()
+    } else {
+        stderr.to_string()
+    }
+}
+
 /// Join a network, creating a profile for it if there is none.
 ///
 /// An empty password joins an open network, and also reuses a saved profile's own
@@ -371,24 +448,47 @@ fn run(args: &[&str]) -> Result<(), String> {
 /// A new password for a saved profile goes into that profile, which is then
 /// brought up. `device wifi connect` with a password would rewrite it instead, and
 /// nmcli before 1.58 drops its key-mgmt doing so (NetworkManager MR 2323).
+///
+/// A join that fails leaves the saved profiles as they were: a profile it created
+/// is deleted, and a saved one gets its old password back.
 pub fn connect(ssid: &str, password: &str) -> Result<(), String> {
     if password.is_empty() {
-        return run(&["nmcli", "device", "wifi", "connect", ssid]);
+        return join_new(&["device", "wifi", "connect", ssid]);
     }
     match saved_match(&saved(), ssid) {
         Some(name) => {
-            run(&[
-                "nmcli",
-                "connection",
-                "modify",
-                &name,
-                "802-11-wireless-security.psk",
-                password,
-            ])?;
-            run(&["nmcli", "connection", "up", &name])
+            let old = details(&name).password;
+            set_psk(&name, password)?;
+            join(&["connection", "up", &name]).inspect_err(|_| {
+                let _ = run(&["nmcli", "connection", "down", &name]);
+                if !old.is_empty() {
+                    let _ = set_psk(&name, &old);
+                }
+            })
         }
-        None => run(&["nmcli", "device", "wifi", "connect", ssid, "password", password]),
+        None => join_new(&["device", "wifi", "connect", ssid, "password", password]),
     }
+}
+
+fn set_psk(name: &str, psk: &str) -> Result<(), String> {
+    run(&["nmcli", "connection", "modify", name, "802-11-wireless-security.psk", psk])
+}
+
+/// A join that may create a profile, which is deleted again if the join fails.
+fn join_new(args: &[&str]) -> Result<(), String> {
+    let before = uuids();
+    join(args).inspect_err(|_| {
+        for uuid in uuids().iter().filter(|u| !before.contains(u)) {
+            let _ = run(&["nmcli", "connection", "delete", "uuid", uuid]);
+        }
+    })
+}
+
+/// Every profile's UUID, which unlike its name nothing else can share.
+fn uuids() -> Vec<String> {
+    output(&["nmcli", "-t", "-f", "UUID", "connection", "show"])
+        .map(|text| text.lines().map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
 /// Drop the link but keep the profile.
@@ -1081,6 +1181,31 @@ pub fn next_selectable(ok: &[bool], from: i32, dir: i32) -> i32 {
 mod tests {
     use super::*;
     use crate::net::Net;
+
+    #[test]
+    fn only_a_wifi_device_waiting_for_a_password_is_refused() {
+        let waiting = "GENERAL.TYPE:ethernet\nGENERAL.STATE:100 (connected)\n\n\
+                       GENERAL.TYPE:wifi\nGENERAL.STATE:60 (need-auth)\n";
+        assert!(refused(waiting));
+        let joining = "GENERAL.TYPE:wifi\nGENERAL.STATE:50 (configuring)\n";
+        assert!(!refused(joining));
+        let other = "GENERAL.TYPE:gsm\nGENERAL.STATE:60 (need-auth)\n\
+                     GENERAL.TYPE:wifi\nGENERAL.STATE:30 (disconnected)\n";
+        assert!(!refused(other));
+    }
+
+    #[test]
+    fn a_refused_passphrase_reads_as_a_wrong_password() {
+        let agent = "Warning: password for '802-11-wireless-security.psk' not given in \
+                     'passwd-file' and nmcli cannot ask without '--ask' option.\n\
+                     Error: Timeout 30 sec expired.";
+        assert_eq!(join_error(agent), "Wrong password");
+        let secrets =
+            "Error: Connection activation failed: Secrets were required, but not provided.";
+        assert_eq!(join_error(secrets), "Wrong password");
+        let gone = "Error: No network with SSID 'x' found.";
+        assert_eq!(join_error(gone), gone);
+    }
 
     /// A profile's settings as nmcli reports them for a live connection.
     fn live_details() -> Details {
