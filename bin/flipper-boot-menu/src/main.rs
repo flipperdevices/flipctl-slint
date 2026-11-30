@@ -110,8 +110,6 @@ fn run(card: Option<&str>, kernels: Kernels, want_tui: bool) -> std::io::Result<
 
     let mut frame: Vec<flipper_ui::Gray8> = Vec::new();
     let mut dirty = true;
-    // Whether the takeover has had its one frame; see the loop for why it gets only one.
-    let mut takeover_committed = false;
     // Whether the boot has been acknowledged. One buzz, not one a frame.
     let mut buzzed_boot = false;
     // Whether anything has reached the panel yet, for the one line that says so, and
@@ -206,16 +204,16 @@ fn run(card: Option<&str>, kernels: Kernels, want_tui: bool) -> std::io::Result<
             dirty = true;
         }
 
-        // The takeover is committed once and never again: nothing may transfer to the
-        // panel while a kexec loads.
+        // Nothing is committed once a boot starts: the panel keeps the menu as it stood
+        // and nothing may transfer to it while a kexec loads.
         //
         // Measured on the device. A commit is an SPI write over pl330, which keeps that
         // controller clocked with an event armed; kexec does not reset it, so the next
         // kernel takes the interrupt during its own probe, walks channels[] with the -1
         // that means "no channel assigned", and dies on a NULL dereference twenty
         // milliseconds before its console exists. With frames still going: a panic on
-        // nearly every attempt, dmac0 reading INTEN=0x1. With this one frame only: dmac0
-        // gated and idle, and the boot succeeds. The proper fix is a shutdown hook in the
+        // nearly every attempt, dmac0 reading INTEN=0x1. With them stopped: dmac0 gated
+        // and idle, and the boot succeeds. The proper fix is a shutdown hook in the
         // pl330 driver, after which frames here would be harmless again.
         if dirty {
             dirty = false;
@@ -224,9 +222,9 @@ fn run(card: Option<&str>, kernels: Kernels, want_tui: bool) -> std::io::Result<
             let view = menu.view();
             let booting = !view.booting.is_empty();
             // Say so with the motor the moment a boot commits, whether a key
-            // chose it or the countdown ran out. The panel is about to be given
-            // over and then left alone, so this is the last thing the device
-            // does that anyone can perceive until the next kernel draws.
+            // chose it or the countdown ran out. The panel is left alone from
+            // here, so this is the last thing the device does that anyone can
+            // perceive until the next kernel draws.
             //
             // A single strong click, not the keyboard's 10ms tick: a tick means
             // "you moved", and this means "that is happening now".
@@ -243,7 +241,7 @@ fn run(card: Option<&str>, kernels: Kernels, want_tui: bool) -> std::io::Result<
             window.request_redraw();
             match tui.take() {
                 // The console is given back at the handover rather than held to the
-                // end, and before the takeover reaches the panel rather than after:
+                // end, and before the panel stops rather than after:
                 // the boot is already running on its own thread, and a kexec that
                 // lands first leaves the terminal in the alternate screen with the
                 // menu painted on it, which is where the next kernel then logs.
@@ -261,19 +259,13 @@ fn run(card: Option<&str>, kernels: Kernels, want_tui: bool) -> std::io::Result<
                 }
                 None => {}
             }
-            if let Some(sink) = sink.as_mut().filter(|_| !booting || !takeover_committed) {
+            if let Some(sink) = sink.as_mut().filter(|_| !booting) {
                 if let Some(damage) = render_into(&window, &mut frame) {
                     sink.commit(Frame::new(&frame, PANEL_W, PANEL_H), damage)?;
                     if !drawn {
                         drawn = true;
                         flipper_ui::logline!("boot menu      first frame on the panel");
                     }
-                }
-                if booting {
-                    takeover_committed = true;
-                    flipper_ui::logline!(
-                        "boot menu      takeover drawn; the panel is left alone from here"
-                    );
                 }
             }
         }
@@ -387,8 +379,6 @@ fn apply(ui: &Menu, view: &BootView, kb: Option<&keyboard::TextInput>, warning: 
     ui.set_countdown(view.countdown);
     ui.set_remaining(view.remaining);
     ui.set_loading(view.loading);
-    ui.set_spin_frame(view.spin_frame);
-    ui.set_booting(view.booting.as_str().into());
 
     let buttons: Vec<slint::SharedString> = view.buttons.iter().map(|s| (*s).into()).collect();
     ui.set_buttons(slint::ModelRc::new(slint::VecModel::from(buttons)));

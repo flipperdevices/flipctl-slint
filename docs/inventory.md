@@ -883,3 +883,14 @@ only while it is on. The prototype has neither. The value is saved as
 
 Reinstall FlipperOS under Settings is hidden the same way, from 2026-11-26: it boots
 the installer, which is not a row to come across by accident.
+
+## The boot menu has no spinner and no takeover, 2026-11-27
+
+boot_menu.js draws a spinner while it lists the profiles and gives the whole panel
+to a "Booting" screen once a boot starts. The port does neither, in the standalone
+menu and in flipctl's OS Profiles alike. While the list is read the body stays
+empty under the header, so the first frame on the panel is the menu itself. Once
+a boot starts the standalone menu commits nothing more, so the list stays on glass
+until the next kernel draws, and the pl330 transfer the takeover used to make while
+kexec loads is gone with it. The terminal keeps its own "Reading profiles" spinner
+and prints "Booting <name>" as before.

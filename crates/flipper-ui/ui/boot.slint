@@ -462,12 +462,6 @@ export component BootBody inherits Rectangle {
     // The list read is still running. An empty list means two different things,
     // and only one of them is "there are none".
     in property <bool> loading;
-    // Which frame of the load spinner strip to show.
-    in property <int> spin_frame;
-    // The profile being booted, or empty. Non-empty takes the whole panel: the
-    // kexec is under way and the list behind it is no longer a choice anyone can
-    // make.
-    in property <string> booting;
 
     width: 100%;
     height: 100%;
@@ -572,24 +566,8 @@ export component BootBody inherits Rectangle {
         stroke: true;
     }
 
-    // Nothing to show yet: the spinner while the read runs, and only once it has
-    // come back empty does the list say so.
-    if root.rows.length == 0 && root.loading: Image {
-        x: Math.floor((root.width - FlipperTheme.spin_w) / 2 / 1px) * 1px;
-        y: FlipperTheme.boot_container_y
-            + Math.floor(
-                (root.height - FlipperTheme.boot_container_y - FlipperTheme.spin_h) / 2 / 1px
-              ) * 1px
-            - FlipperTheme.boot_spin_lift;
-        width: FlipperTheme.spin_w;
-        height: FlipperTheme.spin_h;
-        // One frame out of the vertical strip, so the 8 frames need no 8 files.
-        source: @image-url("../assets/icons/spinner_22x20px.png");
-        source-clip-x: 0;
-        source-clip-y: root.spin_frame * (FlipperTheme.spin_h / 1px);
-        source-clip-width: FlipperTheme.spin_w / 1px;
-        source-clip-height: FlipperTheme.spin_h / 1px;
-    }
+    // Nothing while the read runs, and only once it has come back empty does the
+    // list say so. No spinner: the read is short and the menu is the first frame.
     if root.rows.length == 0 && !root.loading: Text {
         x: FlipperTheme.margin_h;
         y: FlipperTheme.boot_container_y + 5px;
@@ -598,42 +576,8 @@ export component BootBody inherits Rectangle {
         color: FlipperTheme.keycap_dim;
     }
 
-    // Booting: the panel is given over to it until the handover happens, or until
-    // it fails and the list comes back. Drawn over everything rather than instead
-    // of it, so nothing else has to know this state exists.
-    if root.booting != "": Rectangle {
-        width: 100%;
-        height: 100%;
-        background: FlipperTheme.white;
-
-        // No spinner here, unlike every other wait in this program: this screen is
-        // committed once and then the panel is left alone until the machine goes, so a
-        // spinner could only ever stand still, and a still spinner says "hung".
-
-        Text {
-            width: 100%;
-            y: FlipperTheme.boot_booting_text_y;
-            horizontal-alignment: center;
-            text: "Booting";
-            font-size: 16px;
-            color: FlipperTheme.black;
-        }
-
-        Text {
-            x: FlipperTheme.margin_h;
-            y: FlipperTheme.boot_booting_name_y;
-            width: parent.width - 2 * FlipperTheme.margin_h;
-            horizontal-alignment: center;
-            wrap: word-wrap;
-            text: root.booting;
-            font-size: 16px;
-            color: FlipperTheme.black;
-        }
-    }
-
-    // Scrollbar, from the first row down to the soft strip. Gone under the takeover,
-    // which covers the list it belongs to.
-    if root.rows.length > FlipperTheme.boot_visible_rows && root.booting == "": Rectangle {
+    // Scrollbar, from the first row down to the soft strip.
+    if root.rows.length > FlipperTheme.boot_visible_rows: Rectangle {
         x: FlipperTheme.scrollbar_x - 1px;
         y: FlipperTheme.boot_container_y;
         width: FlipperTheme.scrollbar_w;

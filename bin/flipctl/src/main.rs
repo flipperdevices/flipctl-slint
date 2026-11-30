@@ -3215,8 +3215,6 @@ fn apply_boot(screen: &flipper_ui::ui::Root, menu: &flipper_ui::boot_menu::BootM
     screen.set_boot_countdown(view.countdown);
     screen.set_boot_remaining(view.remaining);
     screen.set_boot_loading(view.loading);
-    screen.set_boot_spin_frame(view.spin_frame);
-    screen.set_boot_booting(view.booting.as_str().into());
     screen.set_boot_buttons(demo::labels(&view.buttons));
 
     screen.set_boot_popup_open(view.popup_open);

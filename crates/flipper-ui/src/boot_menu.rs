@@ -283,13 +283,15 @@ pub struct View {
     pub countdown: i32,
     /// Seconds left, for the text beside the bar.
     pub remaining: i32,
-    /// The profile read is still in flight, so the list shows a spinner.
+    /// The profile read is still in flight, so the list is empty without saying so.
     pub loading: bool,
+    /// The terminal's load spinner frame; the panel has none.
     pub spin_frame: i32,
-    /// Non-empty while a profile is being booted, which takes the whole panel.
+    /// Non-empty while a profile is being booted. The panel keeps the list; the
+    /// terminal hands over.
     pub booting: String,
     /// The machine has been asked to reboot. The same commitment a boot is, and told
-    /// apart from it only because this one keeps the list on screen behind its popup.
+    /// apart from it only because this one says so in a popup over the list.
     pub going_down: bool,
     pub popup_open: bool,
     pub popup_title: String,
@@ -1237,7 +1239,7 @@ impl BootMenu {
         // Whatever was being read stops mattering here, and a read of ours in flight is
         // not free: a size walk holds a top-level mount for seconds, and the machine
         // leaves with that filesystem still mounted. The answers are dropped so nothing
-        // new starts and no spinner outlives the takeover; boot-profile unmounts what
+        // new starts and no spinner outlives the boot; boot-profile unmounts what
         // the tools still hold before it jumps.
         self.popup = None;
         self.space_rx = None;
@@ -1377,8 +1379,8 @@ impl BootMenu {
                     self.arm_marked();
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    // The load spinner picks its frame from the clock, so it needs a
-                    // repaint asked for while the read runs.
+                    // The terminal's load spinner picks its frame from the clock, so it
+                    // needs a repaint asked for while the read runs.
                     moved = true;
                 }
                 Err(_) => self.pending = None,
@@ -1540,8 +1542,8 @@ impl BootMenu {
 
         // The two ways the machine can still be here after a boot: a boot that would not
         // load, which is the one boot failure a person can act on, and a dry run, which
-        // loaded the image and unloaded it again. Both have to take the takeover down and
-        // say so, or the panel claims a boot that never happened.
+        // loaded the image and unloaded it again. Both have to say so, or the panel
+        // stands still on a boot that never happened.
         let said = match self.booting.as_ref() {
             Some((label, rx)) => match rx.try_recv() {
                 Ok(Err(e)) => {
@@ -1557,8 +1559,8 @@ impl BootMenu {
                 // Still loading the kernel, and nothing is asked to change while it
                 // does: a frame committed now is an SPI transfer that leaves the DMA
                 // controller armed for the next kernel to trip over, which is a panic
-                // it cannot even report. The takeover is drawn once and then stands
-                // still. The boot itself is on its own thread and waits for none of it.
+                // it cannot even report. The panel stands still on the menu. The boot
+                // itself is on its own thread and waits for none of it.
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
             },
             None => None,
@@ -1838,8 +1840,8 @@ impl BootMenu {
                 button = "OK = yes    Back = no".into();
             }
             // A spinner is a frame a second, and with nothing left to wait for those
-            // frames are committed to the panel while the machine is going down: the
-            // boot takeover leaves it alone for the same reason. So the word stands on
+            // frames are committed to the panel while the machine is going down: a
+            // boot leaves it alone for the same reason. So the word stands on
             // its own and the last frame is the one already drawn.
             Some(Popup::Busy(what, rx)) => message.push(match rx {
                 Some(_) => format!("{what} {spin}"),
