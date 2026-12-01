@@ -1,6 +1,6 @@
 //! Locate: one station's signal, read fast enough to walk towards it. A large dBm
-//! figure over the last second, the best seen, a level bar, and the strongest reading
-//! of each tenth of a second across the graph.
+//! figure in a level bar over the last second, the best seen, and the strongest reading
+//! of each fifth of a second across the graph.
 
 use flipctl_app::font::{ascii, TITLE};
 use flipctl_app::paint::Surface;
@@ -25,8 +25,9 @@ const HOLD_DB: f32 = 3.5;
 /// power save says nothing for a second or more at a time, and stopping at once made
 /// the beep stutter; the "ago" line still says when it was last heard.
 const HEARD_US: u64 = 3_000_000;
-/// One graph column.
-const BIN_US: u64 = 100_000;
+/// One graph column: longer than an AP's 102.4 ms beacon interval, so each column of
+/// an AP holds a beacon. At 100 ms one in forty came out empty.
+const BIN_US: u64 = 200_000;
 /// The level bar and the graph run from this weak to this strong.
 const FLOOR: f32 = -100.0;
 const CEILING: f32 = -20.0;
@@ -60,8 +61,10 @@ pub fn reading(m: &Model, columns: usize) -> Reading {
     }
     recent.sort_unstable();
     let mut bins = vec![None; columns];
+    // Columns on fixed fifths of the clock: counted from `now` instead, every frame
+    // moved each column's edges and regrouped its samples, and the graph flickered
     for (at, dbm) in &m.samples {
-        let i = ((now - at) / BIN_US) as usize;
+        let i = (now / BIN_US - at / BIN_US) as usize;
         if let Some(b) = bins.get_mut(i) {
             *b = Some(b.map_or(*dbm, |old: i8| old.max(*dbm)));
         }
@@ -106,12 +109,17 @@ pub fn level(dbm: f32) -> f32 {
     ((dbm - FLOOR) / (CEILING - FLOOR)).clamp(0.0, 1.0)
 }
 
-/// `t` in the title face at three times its size.
-fn large(s: &mut Surface, t: &str, x: i32, y: i32, c: Gray8) {
+/// `t` in the title face at `scale` times its size, in `over` left of `split` and in
+/// `under` from it on, so the part over the bar's fill reads in reverse.
+#[allow(clippy::too_many_arguments)]
+fn ink(s: &mut Surface, t: &str, x: i32, y: i32, scale: i32, split: i32, over: Gray8, under: Gray8) {
     let mut dots = Vec::new();
     TITLE.for_each_pixel(&ascii(t), 0, 0, |px, py| dots.push((px, py)));
     for (px, py) in dots {
-        s.rect(x + 3 * px, y + 3 * py, 3, 3, c);
+        for dx in 0..scale {
+            let at = x + scale * px + dx;
+            s.rect(at, y + scale * py, 1, scale, if at < split { over } else { under });
+        }
     }
 }
 
@@ -119,7 +127,6 @@ pub fn page(m: &Model, name: &str) -> Page {
     let (left, right) = (2, i32::from(PANEL_W) - 3);
     let top = metric::STATUS_BAR_H;
     let bottom = i32::from(PANEL_H) - metric::BUTTON_H - 2;
-    let graph_top = top + 64;
     let columns = (right - left - 1) as usize;
     let r = reading(m, columns);
     let mut s = Surface::panel();
@@ -129,32 +136,28 @@ pub fn page(m: &Model, name: &str) -> Page {
     text(&mut s, &TITLE, &best, right - bw, top + 3, color::BLACK);
     text(&mut s, &TITLE, &fit(&TITLE, name, right - left - bw - 8), left, top + 3, color::BLACK);
 
-    // The figure goes dim once nothing has been heard for a second
+    // The level bar with the figure in it, dim once nothing has been heard for a second
     let (figure, tone) = match (r.current(), r.last) {
         (Some(now), _) => (format!("{now:.0}"), color::BLACK),
         (None, Some((_, d))) => (d.to_string(), color::STATUS_DIM),
         (None, None) => ("-".into(), color::STATUS_DIM),
     };
-    large(&mut s, &figure, left + 2, top + 12, tone);
-    let fw = 3 * width(&TITLE, &figure);
-    text(&mut s, &TITLE, "dBm", left + 2 + fw + 6, top + 33, tone);
-    let heard = match r.last {
-        Some((age, _)) if age < 1_000_000 => "Now".to_string(),
-        Some((age, _)) => format!("{}s ago", age / 1_000_000),
-        None => "Not heard yet".into(),
-    };
-    let hw = width(&TITLE, &heard);
-    text(&mut s, &TITLE, &heard, right - hw, top + 33, color::BLACK);
-
-    // The level bar
-    let bar_y = top + 50;
-    s.frame(left, bar_y, right - left + 1, 9, color::BLACK);
+    let bar_y = top + 16;
+    let bar_h = 36;
+    s.frame(left, bar_y, right - left + 1, bar_h, color::BLACK);
+    let mut split = left;
     if let Some(now) = r.current().or(r.last.map(|(_, d)| f32::from(d))) {
         let w = ((right - left - 3) as f32 * level(now)).round() as i32;
-        s.rect(left + 2, bar_y + 2, w, 5, tone);
+        s.rect(left + 2, bar_y + 2, w, bar_h - 4, tone);
+        split = left + 2 + w;
     }
+    let fx = left + 6;
+    ink(&mut s, &figure, fx, bar_y + 7, 2, split, color::WHITE, tone);
+    let fw = 2 * width(&TITLE, &figure);
+    ink(&mut s, "dBm", fx + fw + 5, bar_y + 16, 1, split, color::WHITE, tone);
 
-    // Strongest of each tenth of a second, newest at the right
+    // Strongest of each fifth of a second, newest at the right
+    let graph_top = bar_y + bar_h + 4;
     let h = bottom - graph_top;
     s.frame(left, graph_top, right - left + 1, h, color::DIVIDER);
     let inner = h - 2;
@@ -163,6 +166,15 @@ pub fn page(m: &Model, name: &str) -> Page {
         let bh = ((inner as f32) * level(f32::from(*dbm))).round().max(1.0) as i32;
         s.vline(right - 1 - i as i32, graph_top + 1 + inner - bh, bh, color::BLACK);
     }
+    // When it was last heard, in the corner over a clearing in the columns
+    let heard = match r.last {
+        Some((age, _)) if age < 1_000_000 => "Now".to_string(),
+        Some((age, _)) => format!("{}s ago", age / 1_000_000),
+        None => "Not heard yet".into(),
+    };
+    let hw = width(&TITLE, &heard);
+    s.rect(right - hw - 4, graph_top + 1, hw + 3, 12, color::WHITE);
+    text(&mut s, &TITLE, &heard, right - hw - 2, graph_top + 1, color::BLACK);
     Page::canvas(flipctl_app::picture(&s), vec![])
 }
 
@@ -172,7 +184,7 @@ mod tests {
     use crate::model::tests::{data, AP, STA};
 
     #[test]
-    fn the_last_second_the_best_and_one_column_a_tenth() {
+    fn the_last_second_the_best_and_one_column_a_fifth() {
         let mut m = Model::new(AP);
         m.locate(Some(STA));
         // Uplink frames at -60 for two seconds, then one at -40 now
@@ -183,7 +195,7 @@ mod tests {
         let r = reading(&m, 30);
         assert_eq!(r.best, r.last.map(|(_, d)| d));
         assert!(r.now.is_some());
-        assert_eq!(r.bins.iter().filter(|b| b.is_some()).count(), 20);
+        assert_eq!(r.bins.iter().filter(|b| b.is_some()).count(), 10);
         // A frame from someone else is not the target's
         let before = m.samples.len();
         let f = data(false, 0, 10, 0);
