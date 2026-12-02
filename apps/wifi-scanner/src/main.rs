@@ -681,16 +681,16 @@ impl App for Wifi {
             },
             View::Peers => self.peers(&m, &picked),
             View::Locate => {
-                let name = if self.locate_back == View::Card {
-                    if w.net.ssid.is_empty() {
-                        dot11::fmt(&w.net.bssid)
-                    } else {
-                        w.net.ssid.clone()
-                    }
+                let (mac, kind) = if self.locate_back == View::Card {
+                    (w.net.bssid, Some("Access Point"))
                 } else {
-                    self.name(Some(&m), &picked)
+                    (picked, identify(&m, &picked).kind)
                 };
-                locate::page(&m, &name)
+                let brand = match vendor(&mac) {
+                    b if b == "-" || dot11::is_local(&mac) => String::new(),
+                    b => b,
+                };
+                locate::page(&m, icons::art(kind), &brand, &dot11::fmt(&mac))
             }
             _ => unreachable!(),
         }

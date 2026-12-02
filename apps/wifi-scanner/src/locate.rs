@@ -2,7 +2,7 @@
 //! figure in a level bar over the last second, the best seen, and the strongest reading
 //! of each fifth of a second across the graph.
 
-use flipctl_app::font::{ascii, TITLE};
+use flipctl_app::font::{ascii, ROW_ACTIVE, TITLE};
 use flipctl_app::paint::Surface;
 use flipctl_app::pixel::Gray8;
 use flipctl_app::theme::{color, metric, PANEL_H, PANEL_W};
@@ -123,7 +123,20 @@ fn ink(s: &mut Surface, t: &str, x: i32, y: i32, scale: i32, split: i32, over: G
     }
 }
 
-pub fn page(m: &Model, name: &str) -> Page {
+/// A 14px row icon, `#` in black.
+fn icon(s: &mut Surface, art: &[&str], x: i32, y: i32) {
+    for (dy, row) in art.iter().enumerate() {
+        for (dx, c) in row.bytes().enumerate() {
+            if c == b'#' {
+                s.pixel(x + dx as i32, y + dy as i32, color::BLACK);
+            }
+        }
+    }
+}
+
+/// The page for one station: its kind's icon, its maker in bold when the MAC names
+/// one, and its MAC.
+pub fn page(m: &Model, art: &[&str], brand: &str, mac: &str) -> Page {
     let (left, right) = (2, i32::from(PANEL_W) - 3);
     let top = metric::STATUS_BAR_H;
     let bottom = i32::from(PANEL_H) - metric::BUTTON_H - 2;
@@ -133,8 +146,16 @@ pub fn page(m: &Model, name: &str) -> Page {
 
     let best = r.best.map_or(String::new(), |b| format!("Best {b}"));
     let bw = width(&TITLE, &best);
-    text(&mut s, &TITLE, &best, right - bw, top + 3, color::BLACK);
-    text(&mut s, &TITLE, &fit(&TITLE, name, right - left - bw - 8), left, top + 3, color::BLACK);
+    text(&mut s, &TITLE, &best, right - bw, top + 5, color::BLACK);
+    icon(&mut s, art, left, top + 1);
+    let mut lx = left + 17;
+    let room = right - lx - bw - 8 - width(&TITLE, mac);
+    if !brand.is_empty() {
+        let brand = fit(&ROW_ACTIVE, brand, room - 4);
+        text(&mut s, &ROW_ACTIVE, &brand, lx, top + 1, color::BLACK);
+        lx += width(&ROW_ACTIVE, &brand) + 4;
+    }
+    text(&mut s, &TITLE, mac, lx, top + 5, color::BLACK);
 
     // The level bar with the figure in it, dim once nothing has been heard for a second
     let (figure, tone) = match (r.current(), r.last) {
@@ -142,7 +163,7 @@ pub fn page(m: &Model, name: &str) -> Page {
         (None, Some((_, d))) => (d.to_string(), color::STATUS_DIM),
         (None, None) => ("-".into(), color::STATUS_DIM),
     };
-    let bar_y = top + 16;
+    let bar_y = top + 19;
     let bar_h = 36;
     s.frame(left, bar_y, right - left + 1, bar_h, color::BLACK);
     let mut split = left;

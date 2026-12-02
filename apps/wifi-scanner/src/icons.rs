@@ -244,7 +244,7 @@ const UNKNOWN: [&str; 14] = [
 ];
 
 /// The art for a kind, as `ident` and the taxonomy table name kinds; unknown otherwise.
-fn art(kind: Option<&str>) -> &'static [&'static str; 14] {
+pub fn art(kind: Option<&str>) -> &'static [&'static str; 14] {
     match kind.unwrap_or("") {
         "Phone" => &PHONE,
         "Tablet" => &TABLET,
