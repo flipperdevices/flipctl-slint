@@ -29,6 +29,9 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("sd-modes") {
         return sd_modes();
     }
+    if args.first().map(String::as_str) == Some("sim-sel") {
+        return sim_sel(args.get(1).map(String::as_str));
+    }
 
     let result = if has("--panel") || has("--headless") || has("--wayland") {
         let frames = value("--frames").and_then(|v| v.parse::<u64>().ok());
@@ -89,6 +92,33 @@ fn sd_modes() -> ExitCode {
     }
 }
 
+/// `flipctl sim-sel [physical|esim]`: which card the board's SIM selector has the M.2
+/// modem on, or put it on one. The 5G Modem app runs it through sudo, since only
+/// root may open the SoC's GPIO chips.
+fn sim_sel(to: Option<&str>) -> ExitCode {
+    use flipper_ui::simsel::{self, Card};
+    let Some(to) = to else {
+        return match simsel::read_here() {
+            Some(card) => {
+                println!("{}", card.word());
+                ExitCode::SUCCESS
+            }
+            None => ExitCode::FAILURE,
+        };
+    };
+    let Some(card) = Card::from_word(to) else {
+        eprintln!("usage: flipctl sim-sel [physical|esim]");
+        return ExitCode::from(2);
+    };
+    match simsel::set_here(card) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("flipctl: sim-sel: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// `flipctl open FILE`: the desktop side of the hand-off.
 ///
 /// Exit 0 when the app is on the panel, 1 when flipctl refused, 2 when nothing is
@@ -130,12 +160,16 @@ const USAGE: &str = "\
 usage: flipctl [--panel [--kms-device PATH]] [--png PATH]
        flipctl open FILE
        flipctl sd-modes
+       flipctl sim-sel [physical|esim]
 
   open FILE      put an AppImage on the panel through the running flipctl, which
                  is what a bundle's AppRun does when a desktop starts it
   sd-modes       what the SD card supports and has selected: speeds, power
                  limit, current, command system. Asks the card with CMD6 in
                  check mode, which needs root
+  sim-sel        which card the board's SIM selector puts the M.2 modem on, or
+                 move it to one. Needs root; the modem reads the card again
+                 only when it restarts
 
   --panel        drive the real 256x144 SPI panel and its buttons
   --wayland      present to the compositor that owns the panel, and take its keys
@@ -245,13 +279,6 @@ mod demo {
         }
     }
 
-    /// The rows of `menu` this machine has: everything, less what it cannot do.
-    ///
-    /// A machine with no `list-profiles` has no profiles to boot into, and one with no
-    /// compositor has nothing to host an app in, nor to manage apps for. An entry that
-    /// opens an empty screen, or a list whose every row fails to start, is worse than
-    /// no entry. Filtered in one place so the keys and the drawing agree: they index
-    /// the same list.
     /// What a row is called. The profile's own row takes the booted profile's kind,
     /// which a clone or a kept build shares with the profile it came from; one of no
     /// kind keeps the row's own label, as the prototype's menu.js does.
@@ -272,7 +299,18 @@ mod demo {
         })
     }
 
+    /// The rows of `menu` this machine has: everything, less what it cannot do.
+    ///
+    /// A machine with no `list-profiles` has no profiles to boot into, and one with no
+    /// compositor has nothing to host an app in, nor to manage apps for. An entry that
+    /// opens an empty screen, or a list whose every row fails to start, is worse than
+    /// no entry. Filtered in one place so the keys and the drawing agree: they index
+    /// the same list.
+    ///
+    /// The `5G Modem` row is one entry per modem when there are several, and one
+    /// entry when there is one or none.
     pub fn rows(menu: &'static Menu) -> Vec<&'static Row> {
+        let modems = || modem_entries().len();
         menu.rows
             .iter()
             .filter(|r| match r.act {
@@ -287,20 +325,78 @@ mod demo {
                 Act::Detail(Detail::Update) => flipper_ui::settings::debug_mode(),
                 _ => true,
             })
+            .flat_map(|r| {
+                std::iter::repeat_n(r, if matches!(r.stat, Stat::Modem) { modems() } else { 1 })
+            })
             .collect()
     }
 
+    /// The Network menu's `5G Modem` entries, from what ModemManager last said.
+    ///
+    /// Held between calls: `rows` asks on every pass of the render loop, and each
+    /// answer is a copy of every modem and a walk of /sys/class/rfkill. Worked out
+    /// again when ModemManager says something new, and otherwise once a second for
+    /// the radio switch, as the status bar reads sysfs.
+    pub fn modem_entries() -> Vec<flipper_ui::modem::Entry> {
+        type Held = Option<(u64, std::time::Instant, Vec<flipper_ui::modem::Entry>)>;
+        thread_local! {
+            static HELD: std::cell::RefCell<Held> = const { std::cell::RefCell::new(None) };
+        }
+        let generation = flipper_ui::mm::generation();
+        HELD.with_borrow_mut(|held| match held {
+            Some((at, read, entries))
+                if *at == generation && read.elapsed() < std::time::Duration::from_secs(1) =>
+            {
+                entries.clone()
+            }
+            _ => {
+                let entries = flipper_ui::modem::entries(
+                    &flipper_ui::mm::modems(),
+                    flipper_ui::mm::m2_blocked(),
+                );
+                *held = Some((generation, std::time::Instant::now(), entries.clone()));
+                entries
+            }
+        })
+    }
+
+    /// Which modem the `5G Modem` row at `selected` opens: the entry's port name,
+    /// or empty when there is no modem. Counted among the `5G Modem` rows above it,
+    /// the same order `apply_menu` names them in.
+    pub fn modem_key(visible: &[&'static Row], selected: i32) -> String {
+        let nth = visible
+            .iter()
+            .take(selected.max(0) as usize)
+            .filter(|r| matches!(r.stat, Stat::Modem))
+            .count();
+        modem_entries().get(nth).map(|e| e.key.clone()).unwrap_or_default()
+    }
+
     pub fn apply_menu(screen: &Root, menu: &'static Menu, net: &flipper_ui::net::Net) {
+        let modems = modem_entries();
+        let mut nth_modem = 0;
         let items: Vec<ListItem> = rows(menu)
             .iter()
             .map(|r| {
-                let status = row_status(&r.stat, net);
+                // A menu row is a place, not an app: nothing runs it, so the tag is
+                // empty, except on a `5G Modem` entry among several, where it says
+                // which port the modem is in.
+                let (tag, status) = if matches!(r.stat, Stat::Modem) {
+                    nth_modem += 1;
+                    let (tag, status) = modems
+                        .get(nth_modem - 1)
+                        .map(|e| (e.tag.clone(), e.status.clone()))
+                        .unwrap_or_default();
+                    // Airplane Mode is what blocks the row, so it says that first.
+                    (tag, if net.airplane { "Airplane Mode".into() } else { status })
+                } else {
+                    (String::new(), row_status(&r.stat, net))
+                };
                 let (chevrons, value) = chevrons_of(&status);
                 let (at_start, at_end) = row_ends(&r.stat);
                 ListItem {
                     label: label(r).into(),
-                    // A menu row is a place, not an app: nothing runs it.
-                    tag: Default::default(),
+                    tag: tag.as_str().into(),
                     status: status.as_str().into(),
                     icon: r.icon,
                     picture: Default::default(),
@@ -434,8 +530,10 @@ mod demo {
         /// "Connected" with a cable in a port, "Connected (USB)" with only the USB
         /// gadget up, else "Not connected", as the status bar tells them apart.
         Ethernet,
-        /// "Airplane Mode" while that is what blocks the row.
-        ModemBlocked,
+        /// What a `5G Modem` entry's modem is doing. One row in the table stands for
+        /// one entry per modem: `rows` repeats it and `apply_menu` names each, from
+        /// `flipper_ui::modem::entries`.
+        Modem,
         /// The capability set the USB-C port is offering.
         UsbPower,
         /// An LED group's brightness, between chevrons.
@@ -473,7 +571,7 @@ mod demo {
         rows: &[
             Row { label: "Airplane Mode", icon: 9, frames: 10, stat: Stat::Airplane, act: Act::Airplane },
             Row { label: "Routing Info", icon: 10, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Routing) },
-            Row { label: "5G Modem", icon: 11, frames: 1, stat: Stat::ModemBlocked, act: Act::Detail(Detail::Modem) },
+            Row { label: "5G Modem", icon: 11, frames: 1, stat: Stat::Modem, act: Act::Detail(Detail::Modem) },
             Row { label: "Wi-Fi", icon: 12, frames: 1, stat: Stat::Wifi, act: Act::Wifi },
             Row { label: "Ethernet", icon: 13, frames: 1, stat: Stat::Ethernet, act: Act::Detail(Detail::Ethernet) },
         ],
@@ -588,7 +686,8 @@ mod demo {
                     net.ssid.clone()
                 }
             }
-            Stat::ModemBlocked => if net.airplane { "Airplane Mode" } else { "" }.into(),
+            // Each entry's own, set by apply_menu.
+            Stat::Modem => String::new(),
             Stat::UsbPower => flipper_ui::usb_pd::Port::read()
                 .filter(|p| p.powering())
                 .and_then(|p| p.sets.get(p.selected).map(|s| s.short()))
@@ -643,15 +742,13 @@ mod detail {
 
     use flipper_ui::boot;
     use flipper_ui::profile_update::{self, Listing, Offer, Profile, Step};
-    use flipper_ui::sysinfo::{self, Battery, Disk, Modem, Route, System};
+    use flipper_ui::sysinfo::{self, Battery, Disk, Route, System};
     use flipper_ui::ui::DetailRow;
     use flipper_ui::update::{self, Channel, Image};
     use flipper_ui::watch::Watch;
 
     use super::demo::Detail;
 
-    /// QMI control device for the cell-identity calls.
-    const QMI_DEV: &str = "/dev/cdc-wdm0";
     fn row(label: &str, value: &str) -> DetailRow {
         DetailRow { kind: 0, label: label.into(), value: value.into(), percent: 0, dim: false }
     }
@@ -865,7 +962,8 @@ mod detail {
         Routing(flipper_ui::route_watch::RouteWatch),
         Disk(Watch<Disks>),
         Battery(Watch<Battery>),
-        Modem(Watch<Modem>),
+        /// Not a poller: ModemManager says when something changes. See `mm`.
+        Modem(ModemScreen),
         /// Not a poller either: the channel is a choice, not a measurement, and
         /// asking what it offers is a read rather than a watch.
         Update(UpdateScreen),
@@ -1323,7 +1421,345 @@ mod detail {
         }
     }
 
+    /// The 5G Modem app: which modem, by the port it is in, which of its pages is
+    /// showing, where the cursor is on the main one, and the focus that has
+    /// ModemManager read it closely while any of them is open.
+    ///
+    /// By port rather than by ModemManager's object: a modem that resets or switches
+    /// SIM comes back as a new object in the same port, and the screen stays on it.
+    ///
+    /// The main page draws on its own screen, `ModemBody`; the pages it opens are
+    /// lines on the detail screen, so they scroll and wrap like every other one.
+    pub struct ModemScreen {
+        /// The port name, or empty when there was no modem to open: then the screen
+        /// shows the first modem that turns up.
+        key: String,
+        pub page: flipper_ui::modem::Page,
+        /// The item the cursor is on, on the main page.
+        pub selected: usize,
+        /// Whether the modem has been on this screen, which makes its absence a
+        /// restart rather than no modem at all.
+        seen: std::cell::Cell<bool>,
+        generation: std::cell::Cell<u64>,
+        /// The SIM selector as last read, or `None` when it has to be read again: a
+        /// GPIO request a time, and asked for by every part of a redraw.
+        card: std::cell::Cell<Option<Option<flipper_ui::simsel::Card>>>,
+        speed: std::cell::RefCell<Speed>,
+        _focus: flipper_ui::mm::Focus,
+        /// Held while the Signal page is open: the per-antenna readings.
+        antennas: std::cell::RefCell<Option<flipper_ui::mm::AntennaFocus>>,
+        /// A SIM switch whose restart has not run its course: when it was asked for,
+        /// and whether the modem has left the bus since.
+        switching: std::cell::Cell<Option<(std::time::Instant, bool)>>,
+        /// The sysfs device of the modem last shown, for restarting one ModemManager
+        /// has lost: switched to a card that is not there, it has no object.
+        last_physdev: std::cell::RefCell<String>,
+    }
+
+    /// How long a SIM switch may hold the next one off, for a reset that never takes
+    /// the modem off the bus. The RG255C-GL is back in about a minute.
+    const SWITCH_HOLD: Duration = Duration::from_secs(120);
+
+    /// The data connection's speed, from its interface's byte counters a second
+    /// apart. sysfs rather than MM's bearer stats, which MM refreshes on a slower
+    /// schedule of its own.
+    #[derive(Default)]
+    struct Speed {
+        last: Option<(std::time::Instant, u64, u64)>,
+        rates: flipper_ui::modem::Rates,
+    }
+
+    impl ModemScreen {
+        /// This screen's modem, newest reading.
+        fn modem(&self) -> Option<flipper_ui::modem::Modem> {
+            let modems = flipper_ui::mm::modems();
+            let found = flipper_ui::modem::ordered(&modems)
+                .into_iter()
+                .find(|(name, _)| self.key.is_empty() || *name == self.key)
+                .map(|(_, m)| m.clone())
+                .map(
+                    |m| if std::env::var_os("FLIPCTL_MASK_IDS").is_some() { masked(m) } else { m },
+                );
+            self.seen.set(self.seen.get() || found.is_some());
+            if let Some(m) = &found {
+                self.last_physdev.replace(m.physdev.clone());
+            }
+            // A switch is over once the modem has gone and come back.
+            if let Some((at, gone)) = self.switching.get() {
+                if found.is_none() {
+                    self.switching.set(Some((at, true)));
+                } else if gone {
+                    self.switching.set(None);
+                }
+            }
+            found
+        }
+
+        /// A SIM switch has been made and the modem has not restarted yet: the
+        /// modem stays on the bus for a while before its reset takes, and a second
+        /// switch in that time only sends a reset into the first.
+        pub fn switching(&self) -> bool {
+            let held = self.switching.get().is_some_and(|(at, _)| at.elapsed() < SWITCH_HOLD);
+            if !held {
+                self.switching.set(None);
+            }
+            held
+        }
+
+        /// A switch has been made: hold the next one off until the modem is back.
+        pub fn switched(&self) {
+            self.switching.set(Some((std::time::Instant::now(), false)));
+        }
+
+        fn is_m2(m: Option<&flipper_ui::modem::Modem>, key: &str) -> bool {
+            m.map_or(key == "M.2", |m| flipper_ui::modem::port(&m.physdev).name == "M.2")
+        }
+
+        /// The main page, laid out.
+        pub fn view(&self) -> flipper_ui::modem::MainView {
+            let m = self.modem();
+            let m2 = Self::is_m2(m.as_ref(), &self.key);
+            // From the switch on, not from when the modem's reset takes it off the
+            // bus, some fifteen seconds later: the modem shown until then is the one
+            // being restarted.
+            let m = m.filter(|_| !self.switching());
+            let blocked = m2 && flipper_ui::mm::m2_blocked();
+            flipper_ui::modem::main_view(
+                m.as_ref(),
+                m2,
+                blocked,
+                self.seen.get(),
+                self.card(),
+                self.speed.borrow().rates,
+            )
+        }
+
+        /// Whether this modem has a radio switch to throw: the M.2 slot's.
+        pub fn has_switch(&self) -> bool {
+            Self::is_m2(self.modem().as_ref(), &self.key)
+        }
+
+        /// Which card the board's SIM selector has the modem on. Only the M.2 slot
+        /// is behind it; `None` for any other modem, and on a board without one.
+        pub fn card(&self) -> Option<flipper_ui::simsel::Card> {
+            if let Some(card) = self.card.get() {
+                return card;
+            }
+            let card = self.has_switch().then(flipper_ui::simsel::read).flatten();
+            self.card.set(Some(card));
+            card
+        }
+
+        /// Read the selector again on the next `card()`: it has been switched, or the
+        /// modem has changed.
+        pub fn forget_card(&self) {
+            self.card.set(None);
+        }
+
+        /// The row the cursor is on, on a page that has one: the SIM page's switch,
+        /// its first line. -1 elsewhere.
+        pub fn selected_row(&self) -> i32 {
+            if self.page == flipper_ui::modem::Page::Sim
+                && self.card().is_some()
+                && !self.switching()
+            {
+                0
+            } else {
+                -1
+            }
+        }
+
+        /// This modem's sysfs device, for asking ModemManager about it by port, or
+        /// the last one shown when ModemManager has none: a restart is still owed.
+        pub fn physdev(&self) -> Option<String> {
+            self.modem()
+                .map(|m| m.physdev)
+                .or_else(|| Some(self.last_physdev.borrow().clone()).filter(|p| !p.is_empty()))
+        }
+
+        /// What each item on the main page is, in order.
+        pub fn items(&self) -> Vec<flipper_ui::modem::What> {
+            self.view().items.iter().map(|i| i.what).collect()
+        }
+
+        pub fn buttons(&self) -> [&'static str; 5] {
+            use flipper_ui::modem::Page;
+            if self.page != Page::Main {
+                return ["", "", "", "", ""];
+            }
+            let info = self.items().get(self.selected).is_some_and(|w| w.has_info());
+            ["", if info { "Info" } else { "" }, "", "Config", ""]
+        }
+
+        /// The open page's rows, for the detail screen.
+        fn rows(&self) -> Vec<DetailRow> {
+            use flipper_ui::modem::Line;
+            let m = self.modem();
+            let mut out = Vec::new();
+            let lines = flipper_ui::modem::page(
+                self.page,
+                m.as_ref(),
+                self.card(),
+                self.speed.borrow().rates,
+            );
+            for line in lines {
+                match line {
+                    Line::Head(t) => out.push(DetailRow { kind: 5, ..row(&t, "") }),
+                    Line::Pair { label, value } => out.extend(long(&label, &value)),
+                    Line::Text(t) => out.extend(wrapped(&t)),
+                    // Dimmed while a switch is still restarting the modem.
+                    Line::Action(t) => {
+                        out.push(DetailRow { kind: 11, dim: self.switching(), ..row(&t, "") })
+                    }
+                    // On the middle row of an otherwise empty screen.
+                    Line::Centered(t) => {
+                        let middle = (flipper_ui::theme::count::DETAIL_VISIBLE_ROWS - 1) / 2;
+                        out.extend((0..middle).map(|_| text("")));
+                        out.push(DetailRow { kind: 10, ..row("", &t) });
+                    }
+                }
+            }
+            out
+        }
+
+        /// Whether anything on the open page has moved: ModemManager's readings, or
+        /// a second gone by for the speed while there is a connection to time.
+        pub fn take_dirty(&self) -> bool {
+            // The antennas are asked for only while the Signal page is the one open.
+            {
+                let mut held = self.antennas.borrow_mut();
+                let wanted = self.page == flipper_ui::modem::Page::Signal;
+                if wanted && held.is_none() {
+                    *held = Some(flipper_ui::mm::antenna_focus());
+                } else if !wanted {
+                    *held = None;
+                }
+            }
+            let now = flipper_ui::mm::generation();
+            let mut dirty = self.generation.replace(now) != now;
+            if dirty {
+                self.forget_card();
+            }
+            let iface =
+                self.modem().and_then(|m| m.bearer).filter(|b| b.connected).map(|b| b.iface);
+            let mut speed = self.speed.borrow_mut();
+            let due = speed.last.is_none_or(|(at, _, _)| at.elapsed() >= Duration::from_secs(1));
+            if let (Some(iface), true) = (iface, due) {
+                let read = |what: &str| {
+                    std::fs::read_to_string(format!("/sys/class/net/{iface}/statistics/{what}"))
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                };
+                if let (Some(rx), Some(tx)) = (read("rx_bytes"), read("tx_bytes")) {
+                    let at = std::time::Instant::now();
+                    if let Some((then, rx0, tx0)) = speed.last {
+                        let secs = at.duration_since(then).as_secs_f64().max(0.001);
+                        let fresh = flipper_ui::modem::Rates {
+                            down: Some(rx.saturating_sub(rx0) as f64 / secs),
+                            up: Some(tx.saturating_sub(tx0) as f64 / secs),
+                        };
+                        dirty |= fresh != speed.rates;
+                        speed.rates = fresh;
+                    }
+                    speed.last = Some((at, rx, tx));
+                }
+            }
+            dirty
+        }
+    }
+
+    /// The modem with what identifies it, the SIM and the connection replaced by
+    /// placeholders: for screenshots that go into public documentation. Set by
+    /// `FLIPCTL_MASK_IDS`, and only ever by hand.
+    fn masked(mut m: flipper_ui::modem::Modem) -> flipper_ui::modem::Modem {
+        m.imei = "860000000000000".into();
+        m.own_numbers = vec!["+447000000000".into()];
+        if let Some(sim) = m.sim.as_mut() {
+            sim.iccid = "89440000000000000000".into();
+            sim.imsi = "234150000000000".into();
+        }
+        if let Some(b) = m.bearer.as_mut() {
+            b.ipv4 = "10.0.0.2/30".into();
+            b.ipv4_gateway = "10.0.0.1".into();
+            b.ipv6 = "2001:db8:1a3:9f02::2/64".into();
+            b.dns = vec!["10.0.0.53".into(), "2001:db8::53".into()];
+        }
+        m
+    }
+
+    /// Put the 5G Modem app's main page on its screen.
+    pub fn apply_modem(screen: &flipper_ui::ui::Root, m: &ModemScreen) {
+        use flipper_ui::modem::Tone;
+        use flipper_ui::ui::{ModemItem, ModemRun};
+        let v = m.view();
+        let selected = m.selected.min(v.items.len().saturating_sub(1));
+        let px = |v: i32| v as f32;
+        let runs: Vec<ModemRun> = v
+            .runs
+            .iter()
+            .map(|r| ModemRun {
+                x: px(r.x),
+                y: px(r.y),
+                text: r.text.as_str().into(),
+                item: r.item as i32,
+                dim: r.tone == Tone::Dim,
+                right: r.right,
+            })
+            .collect();
+        let items: Vec<ModemItem> =
+            v.items.iter().map(|i| ModemItem { y: px(i.y), h: px(i.h) }).collect();
+        let dividers: Vec<f32> = v.dividers.iter().map(|&d| px(d)).collect();
+        screen.set_modem_runs(slint::ModelRc::new(slint::VecModel::from(runs)));
+        screen.set_modem_items(slint::ModelRc::new(slint::VecModel::from(items)));
+        screen.set_modem_dividers(slint::ModelRc::new(slint::VecModel::from(dividers)));
+        screen.set_modem_selected(selected as i32);
+        screen.set_modem_bars_show(v.bars.is_some());
+        if let Some(b) = v.bars {
+            screen.set_modem_bars_x(px(b.x));
+            screen.set_modem_bars_y(px(b.y));
+            screen.set_modem_bars_lit(i32::from(b.lit));
+            let signal = v.items.iter().position(|i| i.what == flipper_ui::modem::What::Signal);
+            screen.set_modem_bars_item(signal.map_or(-1, |i| i as i32));
+        }
+        screen.set_modem_message(v.message.as_str().into());
+        screen.set_modem_buttons(super::demo::labels(&m.buttons()));
+    }
+
     impl Live {
+        /// The 5G Modem app for the modem in port `key`, on its main page.
+        pub fn modem(key: String) -> Self {
+            Live::Modem(ModemScreen {
+                key,
+                page: flipper_ui::modem::Page::Main,
+                selected: 0,
+                seen: Default::default(),
+                generation: std::cell::Cell::new(flipper_ui::mm::generation()),
+                card: Default::default(),
+                speed: Default::default(),
+                _focus: flipper_ui::mm::focus(),
+                antennas: Default::default(),
+                switching: Default::default(),
+                last_physdev: Default::default(),
+            })
+        }
+
+        /// The row the cursor is on, for a page that has one, or -1.
+        pub fn selected_row(&self) -> i32 {
+            match self {
+                Live::Modem(m) => m.selected_row(),
+                _ => -1,
+            }
+        }
+
+        /// The 5G Modem app when it is on its main page, which draws on a screen of
+        /// its own rather than as rows.
+        pub fn modem_main(&self) -> Option<&ModemScreen> {
+            match self {
+                Live::Modem(m) if m.page == flipper_ui::modem::Page::Main => Some(m),
+                _ => None,
+            }
+        }
+
         /// Start the poller for `which` at its prototype's cadence.
         pub fn open(which: Detail) -> Self {
             match which {
@@ -1383,20 +1819,9 @@ mod detail {
                     Battery::default(),
                     sysinfo::battery,
                 )),
-                // modem5g.js polls every 500ms, which is four subprocesses at 2Hz:
-                // mmcli three times and qmicli once. Nothing on the page moves at
-                // that rate. Operator and access technology change on network
-                // events, and the signal is whatever ModemManager last cached --
-                // it refreshes on its own schedule, so asking twice a second
-                // cannot produce a newer number, only the same one again. Two
-                // seconds, which is the Ethernet page's cadence, is a quarter of
-                // the processes for the same screen.
-                Detail::Modem => Live::Modem(Watch::spawn(
-                    "watch-modem",
-                    Duration::from_secs(2),
-                    Modem::default(),
-                    || sysinfo::modem(QMI_DEV),
-                )),
+                // Opened from a menu row this is `Live::modem` with that row's
+                // modem. Opened by name, the first modem.
+                Detail::Modem => Live::modem(super::demo::modem_key(&[], 0)),
                 Detail::Update => Live::Update(UpdateScreen::open()),
                 Detail::Profile => Live::Profile(ProfileScreen::open()),
                 Detail::Revisions => Live::Revisions(sysinfo::install()),
@@ -1410,7 +1835,7 @@ mod detail {
                 Live::Routing(w) => w.take_dirty(),
                 Live::Disk(w) => w.take_dirty(),
                 Live::Battery(w) => w.take_dirty(),
-                Live::Modem(w) => w.take_dirty(),
+                Live::Modem(m) => m.take_dirty(),
                 Live::Update(u) => {
                     u.collect();
                     u.dirty.replace(false)
@@ -1432,7 +1857,7 @@ mod detail {
                 Live::Routing(w) => routing_rows(&w.get()),
                 Live::Disk(w) => disk_rows(&w.get()),
                 Live::Battery(w) => battery_rows(&w.get()),
-                Live::Modem(w) => modem_rows(&w.get()),
+                Live::Modem(m) => m.rows(),
                 Live::Update(u) => update_rows(u, applying),
                 Live::Profile(p) => profile_rows(p),
                 Live::Revisions(i) => joined(revisions_sections(i)),
@@ -1486,6 +1911,7 @@ mod detail {
                 Live::Revisions(_) => {
                     ["", "", "", "QR", self.next_stop(offset).map_or("", |s| s.1)]
                 }
+                Live::Modem(m) => m.buttons(),
                 _ => ["", "", "", "", ""],
             }
         }
@@ -2042,62 +2468,6 @@ mod detail {
             // sysfs reports tenths of a degree.
             out.push(row("Temp", &format!("{:.1} C", t as f32 / 10.0)));
         }
-        out
-    }
-
-    /// modem5g.js, in its own row order: identity, signal, cell, then the link.
-    fn modem_rows(m: &Modem) -> Vec<DetailRow> {
-        if !m.available {
-            return vec![row("Modem", "Not installed")];
-        }
-        let dash = |s: &str| if s.is_empty() { "--".to_string() } else { s.to_string() };
-        // techLabel in the prototype uppercases whatever ModemManager reports.
-        let tech = if m.access_tech.is_empty() {
-            "--".to_string()
-        } else {
-            m.access_tech.join("/").to_uppercase()
-        };
-        let mut out = vec![
-            row(&dash(&m.operator), &tech),
-            row(
-                "Signal",
-                &format!(
-                    "{} ({}/5)",
-                    m.signal_quality.map_or("--%".into(), |q| format!("{q}%")),
-                    sysinfo::signal_bars(m.signal_quality)
-                ),
-            ),
-        ];
-        if !m.rsrp.is_empty() {
-            out.push(dim("RSRP", &m.rsrp));
-        }
-        out.push(divider());
-        out.push(row("TAC", &dash(&m.tac)));
-        out.push(row("Cell ID", &dash(&m.cell_id)));
-        out.push(row(
-            "PLMN",
-            &if m.mcc.is_empty() || m.mnc.is_empty() {
-                "--".into()
-            } else {
-                format!("{}/{}", m.mcc, m.mnc)
-            },
-        ));
-        out.push(row("PCI", &dash(&m.pci)));
-        if !m.band.is_empty() {
-            out.push(dim("Band", &m.band));
-        } else if !m.earfcn.is_empty() {
-            out.push(dim("EARFCN", &m.earfcn));
-        }
-        out.push(divider());
-        out.push(row("Model", &dash(&m.model)));
-        out.push(row("IP", &dash(&m.ip4)));
-        out.push(row(
-            "Link",
-            &match m.dl_mbps {
-                Some(v) => format!("{v:.0} Mbit/s"),
-                None => "--".into(),
-            },
-        ));
         out
     }
 
@@ -3996,6 +4366,15 @@ fn png(
     // submenu's geometry without a device in front of you.
     if let Some(name) = which.as_deref() {
         let net = flipper_ui::net::NetSource::spawn().get();
+        // The Network menu's 5G Modem entries come from ModemManager, which the
+        // watcher reads on a thread of its own: give it its first reading.
+        if name == "network" {
+            let until = std::time::Instant::now() + Duration::from_secs(3);
+            let _ = flipper_ui::mm::modems();
+            while flipper_ui::mm::generation() == 0 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         let menu = match name {
             "network" => &demo::NETWORK,
             "settings" => &demo::SETTINGS,
@@ -4053,15 +4432,38 @@ fn png(
             "routing" => Some(demo::Detail::Routing),
             "disk" => Some(demo::Detail::Disk),
             "battery" => Some(demo::Detail::Battery),
-            "modem" => Some(demo::Detail::Modem),
+            "modem" | "modem-device" | "modem-sim" | "modem-signal" | "modem-network"
+            | "modem-config" => Some(demo::Detail::Modem),
             "update" => Some(demo::Detail::Update),
             "profile" => Some(demo::Detail::Profile),
             _ => None,
         };
         if let Some(want) = want {
-            let open = detail::Live::open(want);
-            // The pollers are threads; give the first fetch a moment to land.
+            let mut open = detail::Live::open(want);
+            // The 5G Modem app's pages by name, and its main page's cursor by --select.
+            if let detail::Live::Modem(m) = &mut open {
+                use flipper_ui::modem::Page;
+                m.page = match name {
+                    "modem-device" => Page::Device,
+                    "modem-sim" => Page::Sim,
+                    "modem-signal" => Page::Signal,
+                    "modem-network" => Page::Network,
+                    "modem-config" => Page::Config,
+                    _ => Page::Main,
+                };
+                if m.page == Page::Main {
+                    m.selected = select.unwrap_or(0).max(0) as usize;
+                }
+            }
+            // The pollers are threads; give the first fetch a moment to land. The
+            // modem's: its focus asks ModemManager for the SIM, the bearer and the
+            // cells, and the speed needs two readings a second apart.
             std::thread::sleep(Duration::from_millis(1200));
+            if let detail::Live::Modem(m) = &open {
+                m.take_dirty();
+                std::thread::sleep(Duration::from_millis(1100));
+                m.take_dirty();
+            }
             let applying = detail::Applying::No;
             // Ethernet draws cards on its own screen rather than rows.
             if let detail::Live::Ethernet(w) = &open {
@@ -4097,6 +4499,7 @@ fn png(
                 ));
             }
             screen.set_detail_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+            screen.set_detail_selected(open.selected_row());
             screen.set_detail_asides(open.asides());
             screen.set_detail_offset(select.unwrap_or(0));
             let (at_start, at_end) = open.chevron_ends();
@@ -4114,7 +4517,17 @@ fn png(
                 }
                 _ => want.title().to_string(),
             };
-            if !matches!(open, detail::Live::Ethernet(_)) {
+            let leaf = match &open {
+                detail::Live::Modem(m) if m.page != flipper_ui::modem::Page::Main => {
+                    format!("{leaf} > {}", m.page.title())
+                }
+                _ => leaf,
+            };
+            if let Some(m) = open.modem_main() {
+                detail::apply_modem(&screen, m);
+                screen.set_breadcrumb(format!("> {parent} > {leaf}").as_str().into());
+                screen.set_screen(Screen::Modem);
+            } else if !matches!(open, detail::Live::Ethernet(_)) {
                 screen.set_breadcrumb(format!("> {parent} > {leaf}").as_str().into());
                 screen.set_screen(Screen::Detail);
             }
@@ -4518,6 +4931,10 @@ fn panel(
     // milliseconds at best and the render loop cannot wait on it.
     let net = flipper_ui::net::NetSource::spawn();
     let mut net_now = net.get();
+    // The Network menu's `5G Modem` entries as last drawn, so a change in what
+    // ModemManager says redraws the menu only when an entry reads differently: the
+    // signal moving every few seconds is not one.
+    let mut modem_entries = demo::modem_entries();
 
     // The blocking dialog, when one is open. `right` is what the run key does; the
     // left key always just closes.
@@ -4543,6 +4960,8 @@ fn panel(
         Rollback,
         /// Update a modified profile, losing its changes outside /etc.
         ForceUpdate,
+        /// Move the M.2 modem to the other SIM card and restart it.
+        SimSwitch,
     }
     let mut dialog: Option<Dialog> = None;
     // A dialog that only reports, and when it closes by itself: the lines it was
@@ -5226,7 +5645,12 @@ fn panel(
     macro_rules! open_detail {
         ($which:expr) => {{
             let which: demo::Detail = $which;
-            live = Some(detail::Live::open(which));
+            // A `5G Modem` entry opens its own modem.
+            live = Some(if which == demo::Detail::Modem {
+                detail::Live::modem(demo::modem_key(&demo::rows(stack.last().unwrap().0), selected))
+            } else {
+                detail::Live::open(which)
+            });
             parked = None;
             detail_offset = 0;
             detail_qr = false;
@@ -5242,10 +5666,10 @@ fn panel(
             stack.last_mut().unwrap().2 = scroll;
             let trail = demo::crumb(&stack, which.title());
             screen.set_breadcrumb(trail.as_str().into());
-            screen.set_screen(if which == demo::Detail::Ethernet {
-                Screen::Ethernet
-            } else {
-                Screen::Detail
+            screen.set_screen(match which {
+                demo::Detail::Ethernet => Screen::Ethernet,
+                demo::Detail::Modem => Screen::Modem,
+                _ => Screen::Detail,
             });
             eprintln!("detail         {}", which.title());
         }};
@@ -5276,7 +5700,13 @@ fn panel(
                     }
                     demo::apply_menu(&screen, stack.last().unwrap().0, &net_now);
                 }
-                _ => net.set_airplane(!net_now.airplane),
+                _ => {
+                    net.set_airplane(!net_now.airplane);
+                    // Back on, every modem starts its search afresh.
+                    if net_now.airplane {
+                        flipper_ui::mm::reset_all_after(flipper_ui::mm::RADIO_SETTLE);
+                    }
+                }
             }
         }};
     }
@@ -6710,6 +7140,7 @@ fn panel(
                         | Screen::Detail
                         | Screen::Ethernet
                         | Screen::Wifi
+                        | Screen::Modem
                         | Screen::Boot
                         | Screen::Apps
                         | Screen::AppLog
@@ -7167,6 +7598,39 @@ fn panel(
                 continue;
             }
 
+            // The 5G Modem app's main page: a cursor over its four items, Ok to open
+            // or throw the one it is on, and its own soft keys. Its pages are rows on
+            // the detail screen and take the keys below like any other.
+            if let Some(detail::Live::Modem(m)) = live.as_mut().filter(|l| l.modem_main().is_some())
+            {
+                let count = m.items().len();
+                let buttons = m.buttons();
+                match event.key {
+                    FlipperKey::Down if count > 0 => {
+                        m.selected = (m.selected + 1) % count;
+                        detail_dirty = true;
+                    }
+                    FlipperKey::Up if count > 0 => {
+                        m.selected = (m.selected + count - 1) % count;
+                        detail_dirty = true;
+                    }
+                    FlipperKey::Ok if count > 0 => {
+                        press.row(FlipperKey::Ok, Instant::now() + flash)
+                    }
+                    FlipperKey::Escape | FlipperKey::Back => {
+                        press.soft(FlipperKey::Escape, 0, Instant::now() + flash)
+                    }
+                    FlipperKey::View if !buttons[1].is_empty() => {
+                        press.soft(FlipperKey::View, 1, Instant::now() + flash)
+                    }
+                    FlipperKey::Edit if !buttons[3].is_empty() => {
+                        press.soft(FlipperKey::Edit, 3, Instant::now() + flash)
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
             if let Some(open) = live.as_ref() {
                 // The code covers the page, so only the key that closes it does
                 // anything while it is up.
@@ -7194,6 +7658,12 @@ fn panel(
                     FlipperKey::Up => {
                         detail_offset = (detail_offset - 1).max(0);
                         detail_dirty = true;
+                    }
+                    // A page's action row, while it is on screen: the SIM switch.
+                    FlipperKey::Ok
+                        if open.selected_row() >= 0 && detail_offset <= open.selected_row() =>
+                    {
+                        press.row(FlipperKey::Ok, Instant::now() + flash);
                     }
                     FlipperKey::Run | FlipperKey::Ok
                         if !open.buttons(&applying, detail_offset)[4].is_empty() =>
@@ -7665,6 +8135,34 @@ fn panel(
                                 detail_dirty = true;
                             }
                         }
+                    } else if d.act == DialogAct::SimSwitch {
+                        // The selector first, then the restart that makes the modem
+                        // read the card: it does not notice the swap by itself. The
+                        // main page then says "Restarting modem" until it is back.
+                        if let Some(detail::Live::Modem(m)) =
+                            live.as_mut().filter(|_| slot == Some(4))
+                        {
+                            if let Some(card) = m.card() {
+                                let switched = flipper_ui::simsel::set(card.other());
+                                m.forget_card();
+                                match switched {
+                                    Ok(()) => {
+                                        eprintln!("modem          sim {}", card.other().name());
+                                        m.switched();
+                                        if let Some(dev) = m.physdev() {
+                                            flipper_ui::mm::reset(&dev);
+                                        }
+                                        m.page = flipper_ui::modem::Page::Main;
+                                        let trail =
+                                            demo::crumb(&stack, demo::Detail::Modem.title());
+                                        screen.set_breadcrumb(trail.as_str().into());
+                                        screen.set_screen(Screen::Modem);
+                                    }
+                                    Err(e) => eprintln!("modem          sim switch: {e}"),
+                                }
+                                detail_dirty = true;
+                            }
+                        }
                     } else if d.act == DialogAct::Rollback {
                         if let Some(detail::Live::Profile(p)) =
                             live.as_ref().filter(|_| slot == Some(4))
@@ -7676,8 +8174,12 @@ fn panel(
                         }
                     } else if slot == Some(4) && d.act == DialogAct::ClearAirplane {
                         net.set_airplane(false);
+                        flipper_ui::mm::reset_all_after(flipper_ui::mm::RADIO_SETTLE);
                         // menu.js proceeds to the action the dialog interrupted.
                         open_detail!(demo::Detail::Modem);
+                        if let Some(detail::Live::Modem(m)) = live.as_ref() {
+                            m.switched();
+                        }
                     } else if let DialogAct::Install(idx) = d.act {
                         // Confirmed, or backed out of. The queue is the runtime first
                         // and the app second, so a script is never on the device
@@ -7932,6 +8434,71 @@ fn panel(
                     if let Some(modal) = next {
                         wifi_modal = modal;
                     }
+                } else if screen.get_screen() == Screen::Modem {
+                    use flipper_ui::modem::{Page, What};
+                    let (what, open) = match live.as_ref() {
+                        Some(detail::Live::Modem(m)) => (m.items().get(m.selected).copied(), true),
+                        _ => (None, false),
+                    };
+                    let next = match (key, what) {
+                        (FlipperKey::Escape, _) => None,
+                        (FlipperKey::Ok | FlipperKey::View, Some(What::Sim)) => Some(Page::Sim),
+                        (FlipperKey::View, Some(What::Radio)) => Some(Page::Device),
+                        (FlipperKey::Ok, Some(What::Signal)) => Some(Page::Signal),
+                        (FlipperKey::Ok, Some(What::Network)) => Some(Page::Network),
+                        (FlipperKey::Edit, _) => Some(Page::Config),
+                        // The radio switch: the M.2 slot's rfkill line, where there is
+                        // one. The screen follows from sysfs on the redraw.
+                        (FlipperKey::Ok, Some(What::Radio)) => {
+                            if let Some(detail::Live::Modem(m)) = live.as_ref() {
+                                if m.has_switch() {
+                                    let block = !flipper_ui::mm::m2_blocked();
+                                    match flipper_ui::mm::set_m2_blocked(block) {
+                                        Ok(()) => {
+                                            eprintln!(
+                                                "modem          radio {}",
+                                                if block { "off" } else { "on" }
+                                            );
+                                            // Back on, it searches for a network afresh.
+                                            if let Some(dev) =
+                                                (!block).then(|| m.physdev()).flatten()
+                                            {
+                                                m.switched();
+                                                flipper_ui::mm::reset_after(
+                                                    &dev,
+                                                    flipper_ui::mm::RADIO_SETTLE,
+                                                );
+                                            }
+                                        }
+                                        Err(e) => eprintln!("modem          radio switch: {e}"),
+                                    }
+                                    detail_dirty = true;
+                                }
+                            }
+                            Some(Page::Main)
+                        }
+                        _ => Some(Page::Main),
+                    };
+                    match next {
+                        None => {
+                            live = None;
+                            menu_again!();
+                        }
+                        Some(Page::Main) => {}
+                        Some(page) if open => {
+                            if let Some(detail::Live::Modem(m)) = live.as_mut() {
+                                m.page = page;
+                            }
+                            detail_offset = 0;
+                            let trail =
+                                demo::crumb(&stack, &format!("5G Modem > {}", page.title()));
+                            screen.set_breadcrumb(trail.as_str().into());
+                            screen.set_screen(Screen::Detail);
+                            detail_dirty = true;
+                            eprintln!("modem          page {}", page.title());
+                        }
+                        Some(_) => {}
+                    }
                 } else if matches!(screen.get_screen(), Screen::Detail | Screen::Ethernet) {
                     match key {
                         // Not while a profile update runs: it cannot be stopped, and
@@ -7942,6 +8509,40 @@ fn panel(
                         // watch stops its poller.
                         FlipperKey::Escape if detail_qr => {
                             detail_qr = false;
+                            detail_dirty = true;
+                        }
+                        // The switch, the 5G Modem app's SIM page's first line: asks
+                        // first, since the modem restarts and is gone for about a minute.
+                        FlipperKey::Ok
+                            if matches!(&live, Some(detail::Live::Modem(m))
+                                if m.page == flipper_ui::modem::Page::Sim && !m.switching()) =>
+                        {
+                            if let Some(card) = match &live {
+                                Some(detail::Live::Modem(m)) => m.card(),
+                                _ => None,
+                            } {
+                                dialog = Some(Dialog {
+                                    lines: vec![
+                                        format!("Switch to {}?", card.other().name()),
+                                        "The modem restarts".into(),
+                                    ],
+                                    left: "Cancel",
+                                    right: "Switch",
+                                    act: DialogAct::SimSwitch,
+                                });
+                            }
+                        }
+                        // A page of the 5G Modem app goes back to its main page.
+                        FlipperKey::Escape
+                            if matches!(&live, Some(detail::Live::Modem(m))
+                                if m.page != flipper_ui::modem::Page::Main) =>
+                        {
+                            if let Some(detail::Live::Modem(m)) = live.as_mut() {
+                                m.page = flipper_ui::modem::Page::Main;
+                            }
+                            let trail = demo::crumb(&stack, demo::Detail::Modem.title());
+                            screen.set_breadcrumb(trail.as_str().into());
+                            screen.set_screen(Screen::Modem);
                             detail_dirty = true;
                         }
                         FlipperKey::Escape if parked.is_some() => {
@@ -8717,6 +9318,11 @@ fn panel(
                 screen.set_eth_detail_offset(eth_scroll);
                 screen.set_eth_detail_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
             }
+        } else if let Some(m) = live.as_ref().and_then(detail::Live::modem_main) {
+            if m.take_dirty() || detail_dirty {
+                detail_dirty = false;
+                detail::apply_modem(&screen, m);
+            }
         } else if let Some(open) = live.as_ref() {
             if open.take_dirty() || detail_dirty {
                 detail_dirty = false;
@@ -8730,6 +9336,7 @@ fn panel(
                     slint::Image::default()
                 });
                 screen.set_detail_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+                screen.set_detail_selected(open.selected_row());
                 screen.set_detail_asides(open.asides());
                 screen.set_detail_offset(detail_offset);
                 screen.set_detail_buttons(demo::labels(&if detail_qr {
@@ -8790,7 +9397,10 @@ fn panel(
         // alone, by design -- an app draws its own screen and there is none of ours
         // for it to be. A page whose app was launched over it keeps polling.
         if live.is_some()
-            && !matches!(screen.get_screen(), Screen::Detail | Screen::Ethernet | Screen::Switcher)
+            && !matches!(
+                screen.get_screen(),
+                Screen::Detail | Screen::Ethernet | Screen::Modem | Screen::Switcher
+            )
         {
             live = None;
             eth_open = false;
@@ -8818,6 +9428,17 @@ fn panel(
             wifi_op = None;
             wifi_toast = None;
             wifi_modal = wifi::Modal::None;
+        }
+
+        // A modem came, went, or its entry says something new.
+        if std::ptr::eq(stack.last().unwrap().0, &demo::NETWORK)
+            && screen.get_screen() == Screen::Menu
+        {
+            let fresh = demo::modem_entries();
+            if fresh != modem_entries {
+                modem_entries = fresh;
+                demo::apply_menu(&screen, &demo::NETWORK, &net_now);
+            }
         }
 
         // Radio state moved, so any row whose status reads it has to be rebuilt.
@@ -9129,6 +9750,10 @@ fn panel(
         } else {
             -1
         });
+        screen.set_detail_row_pressed(screen.get_screen() == Screen::Detail && press.row_pressed());
+        let on_modem = screen.get_screen() == Screen::Modem;
+        screen.set_modem_pressed_slot(if on_modem { press.soft_slot() } else { -1 });
+        screen.set_modem_pressed(on_modem && press.row_pressed());
         screen.set_idle_pressed_slot(press.soft_slot());
         screen.set_menu_pressed_slot(press.soft_slot());
         screen.set_app_pressed_slot(press.soft_slot());

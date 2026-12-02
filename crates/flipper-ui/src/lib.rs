@@ -27,6 +27,8 @@ pub mod kms;
 pub mod layout;
 pub mod leds;
 pub mod log;
+pub mod mm;
+pub mod modem;
 pub mod net;
 pub mod net_leds;
 pub mod netlink;
@@ -44,6 +46,7 @@ pub mod scale;
 pub mod screen_rec;
 pub mod script;
 pub mod settings;
+pub mod simsel;
 #[cfg(feature = "slint")]
 pub mod slint_render;
 pub mod status;
