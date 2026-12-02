@@ -429,7 +429,7 @@ mod demo {
         None,
         /// `< ON >` / `< OFF >`, which MenuLine renders with chevrons.
         Airplane,
-        /// OFF when the radio is off, else the SSID, else "not connected".
+        /// OFF when the radio is off, else the SSID, else "Not connected".
         Wifi,
         /// "Airplane Mode" while that is what blocks the row.
         ModemBlocked,
@@ -573,9 +573,9 @@ mod demo {
                 if !net.wifi_enabled {
                     "OFF".into()
                 } else if !net.wifi_connected {
-                    "not connected".into()
+                    "Not connected".into()
                 } else if net.ssid.is_empty() {
-                    "connected".into()
+                    "Connected".into()
                 } else {
                     net.ssid.clone()
                 }
@@ -2157,7 +2157,7 @@ mod detail {
         let mut out = Vec::new();
         // The prototype cleans NetworkManager's state string; sysfs gives the plain
         // word already.
-        let state = if iface.connected { "connected" } else { "disconnected" };
+        let state = if iface.connected { "Connected" } else { "Disconnected" };
         out.push(drow(0, &format!("{}  {}", sysinfo::iface_display_name(&iface.name), state), ""));
 
         let speed = sysinfo::format_speed(iface.speed);
