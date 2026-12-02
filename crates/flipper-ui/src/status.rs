@@ -316,6 +316,11 @@ fn wifi_quality(iface: &str) -> i32 {
 
 /// A real link wins over the USB gadget: if both are up the bar should say there
 /// is a network, not just a back channel.
+/// What the Ethernet ports are doing now, as the bar shows it.
+pub fn ethernet() -> Ethernet {
+    read_ethernet()
+}
+
 fn read_ethernet() -> Ethernet {
     let mut usb = false;
     // Hardware only, the same test the Ethernet page and the idle screen use: a docker
@@ -323,7 +328,8 @@ fn read_ethernet() -> Ethernet {
     // in a socket.
     for name in crate::sysinfo::hardware_ifaces() {
         let dir = std::path::Path::new("/sys/class/net").join(&name);
-        if dir.join("wireless").is_dir() {
+        // A modem has carrier while it is connected, and is no cable either.
+        if dir.join("wireless").is_dir() || crate::sysinfo::is_wwan(&name) {
             continue;
         }
         if read(dir.join("carrier")).as_deref() != Some("1") {

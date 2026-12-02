@@ -431,6 +431,9 @@ mod demo {
         Airplane,
         /// OFF when the radio is off, else the SSID, else "Not connected".
         Wifi,
+        /// "Connected" with a cable in a port, "Connected (USB)" with only the USB
+        /// gadget up, else "Not connected", as the status bar tells them apart.
+        Ethernet,
         /// "Airplane Mode" while that is what blocks the row.
         ModemBlocked,
         /// The capability set the USB-C port is offering.
@@ -472,7 +475,7 @@ mod demo {
             Row { label: "Routing Info", icon: 10, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Routing) },
             Row { label: "5G Modem", icon: 11, frames: 1, stat: Stat::ModemBlocked, act: Act::Detail(Detail::Modem) },
             Row { label: "Wi-Fi", icon: 12, frames: 1, stat: Stat::Wifi, act: Act::Wifi },
-            Row { label: "Ethernet", icon: 13, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Ethernet) },
+            Row { label: "Ethernet", icon: 13, frames: 1, stat: Stat::Ethernet, act: Act::Detail(Detail::Ethernet) },
         ],
     };
 
@@ -569,6 +572,11 @@ mod demo {
             Stat::DebugMode => {
                 if flipper_ui::settings::debug_mode() { "< ON >" } else { "< OFF >" }.into()
             }
+            Stat::Ethernet => match flipper_ui::status::ethernet() {
+                flipper_ui::Ethernet::Real => "Connected".into(),
+                flipper_ui::Ethernet::Usb => "Connected (USB)".into(),
+                flipper_ui::Ethernet::Down => "Not connected".into(),
+            },
             Stat::Wifi => {
                 if !net.wifi_enabled {
                     "OFF".into()
@@ -5681,6 +5689,12 @@ fn panel(
                 strip_for = None;
             }
             apply_status(&screen, now);
+            // The Ethernet row follows the bar: no watcher says when a cable goes in.
+            if std::ptr::eq(stack.last().unwrap().0, &demo::NETWORK)
+                && screen.get_screen() == Screen::Menu
+            {
+                demo::apply_menu(&screen, &demo::NETWORK, &net_now);
+            }
             eprintln!(
                 "status         battery {}% charging={} eth={:?} wifi={} modem={}",
                 now.battery, now.charging, now.ethernet, now.wifi_connected, now.modem_available
