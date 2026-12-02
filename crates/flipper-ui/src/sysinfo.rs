@@ -645,18 +645,25 @@ pub struct Iface {
 /// the port is `ens18` or `enp3s0`, and a fixed list shows an empty page.
 ///
 /// What is wanted is the hardware, and `is_hardware` is exactly that question.
-/// Wireless is left out because it has a page of its own, and the modem's wwan
-/// because it is not an ethernet port.
+/// Wireless is left out because it has a page of its own, and a modem because it is
+/// not an ethernet port.
 pub fn eth_ifaces() -> Vec<String> {
     let mut names: Vec<String> = hardware_ifaces()
         .into_iter()
         .filter(|name| {
-            !Path::new(&format!("/sys/class/net/{name}/wireless")).is_dir()
-                && !name.starts_with("wwan")
+            !Path::new(&format!("/sys/class/net/{name}/wireless")).is_dir() && !is_wwan(name)
         })
         .collect();
     names.sort();
     names
+}
+
+/// Whether the interface `name` is a modem's. Asked of the driver, whose `DEVTYPE` is
+/// `wwan` before udev renames the interface for where the modem sits and after: a
+/// Quectel on USB is `wwu1u4i3`, which no test of the name would have caught.
+pub fn is_wwan(name: &str) -> bool {
+    std::fs::read_to_string(format!("/sys/class/net/{name}/uevent"))
+        .is_ok_and(|said| said.lines().any(|line| line.trim() == "DEVTYPE=wwan"))
 }
 
 /// Every interface with hardware behind it, in name order.
