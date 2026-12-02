@@ -33,6 +33,10 @@
 //! The app in front asks for the panel's frames with `POST /screen-record`, and is
 //! sent to the background as it is answered: see `screen_rec` for the stream.
 //!
+//! Any app asks for the status bar with `GET /status`, and gets `200` with the
+//! reading flipctl's own bar last took, one flat JSON object (`status`), or `503`
+//! before the first. Answered here, without the render loop.
+//!
 //! Not the browser view's HTTP port: that is an optional feature bound on every
 //! interface with no authentication, and a request that runs a file is not something
 //! to hang off it.
@@ -165,6 +169,7 @@ impl Listener {
     pub fn bind_at(path: PathBuf) -> io::Result<Self> {
         let _ = fs::remove_file(&path);
         let listener = UnixListener::bind(&path)?;
+        crate::status::serve();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         let (tx, pending) = mpsc::channel();
         std::thread::Builder::new()
@@ -201,6 +206,18 @@ fn accept_loop(listener: UnixListener, tx: Sender<Pending>) {
             // The reader may hold the headers already, so they go along with the line
             let rest = reader.buffer().to_vec();
             let path = line.split(' ').nth(1).unwrap_or("");
+            if line.starts_with("GET ") && path == "/status" {
+                let _ = match crate::status::served() {
+                    Some(now) => crate::claim::reply(&mut stream, 200, "OK", &now.to_json()),
+                    None => crate::claim::reply(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        &crate::claim::error("no reading yet"),
+                    ),
+                };
+                continue;
+            }
             if matches!(path, "/keyboard" | "/leave" | "/home" | "/screen-record")
                 || path.starts_with("/keyboard?")
             {

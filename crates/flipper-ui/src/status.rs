@@ -4,8 +4,15 @@
 //! polling its Node server's `/api/power`, `/api/wifi` and `/api/ethernet`, which
 //! shell out to `nmcli` and friends; a native flipctl has no reason to spawn a
 //! process to learn its own battery level.
+//!
+//! flipctl reads, and its apps ask it. A hosted app draws a bar of its own, but its
+//! `StatusSource` takes the reading flipctl's bar last took, with `GET /status` on
+//! flipctl's socket (`ipc`), so the two bars agree and an app reads nothing of the
+//! system itself. It reads locally only when no flipctl answers.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// What the ethernet indicator should show.
@@ -57,15 +64,38 @@ pub struct StatusSource {
     interval: Duration,
     last: Instant,
     current: Status,
+    /// Whether `poll` has handed a reading over yet: the first is always handed over.
+    reported: bool,
+}
+
+/// Set when this process serves the status, which is flipctl once its socket is
+/// bound: it reads for itself rather than asking itself.
+static SERVING: AtomicBool = AtomicBool::new(false);
+
+/// The reading served to apps, the last this process took.
+static SERVED: Mutex<Option<Status>> = Mutex::new(None);
+
+/// This process answers `GET /status`: its readings are kept for it.
+pub(crate) fn serve() {
+    SERVING.store(true, Ordering::Relaxed);
+}
+
+/// What `GET /status` answers with, or `None` before the first reading.
+pub(crate) fn served() -> Option<Status> {
+    SERVED.lock().ok().and_then(|held| *held)
 }
 
 impl StatusSource {
+    /// Read once straight away, so `current` is the real bar for a first frame rather
+    /// than an empty one until the caller's timer first fires. Asking flipctl costs a
+    /// request; reading locally, a pass over sysfs.
     pub fn new(interval: Duration) -> Self {
         Self {
             interval,
             // Force a read on the first poll rather than waiting out one interval.
             last: Instant::now() - interval,
-            current: Status::default(),
+            current: take(),
+            reported: false,
         }
     }
 
@@ -77,16 +107,115 @@ impl StatusSource {
         }
         self.last = Instant::now();
 
-        let fresh = read_status();
-        if fresh == self.current {
+        let fresh = take();
+        if fresh == self.current && self.reported {
             return None;
         }
         self.current = fresh;
+        self.reported = true;
         Some(fresh)
     }
 
     pub fn current(&self) -> Status {
         self.current
+    }
+}
+
+/// A reading: flipctl reads, and keeps it for its apps; an app asks flipctl.
+fn take() -> Status {
+    if SERVING.load(Ordering::Relaxed) {
+        let fresh = read_status();
+        if let Ok(mut held) = SERVED.lock() {
+            *held = Some(fresh);
+        }
+        fresh
+    } else {
+        from_flipctl().unwrap_or_else(read_status)
+    }
+}
+
+/// The reading flipctl's bar last took, or `None` when no flipctl answers. A hosted
+/// app is told the socket in `FLIPCTL_SOCKET`, since its runtime directory is its
+/// own compositor's.
+fn from_flipctl() -> Option<Status> {
+    let socket = std::env::var_os("FLIPCTL_SOCKET")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(crate::ipc::socket_path);
+    ask(&socket)
+}
+
+/// `GET /status` on the socket at `path`.
+fn ask(path: &Path) -> Option<Status> {
+    use std::io::{Read, Write};
+    let mut stream = std::os::unix::net::UnixStream::connect(path).ok()?;
+    let wait = Some(Duration::from_millis(300));
+    stream.set_read_timeout(wait).ok()?;
+    stream.set_write_timeout(wait).ok()?;
+    stream.write_all(b"GET /status HTTP/1.1\r\n\r\n").ok()?;
+    let mut said = String::new();
+    stream.take(4096).read_to_string(&mut said).ok()?;
+    let (head, body) = said.split_once("\r\n\r\n")?;
+    head.starts_with("HTTP/1.1 200").then_some(())?;
+    Status::from_json(body)
+}
+
+impl Status {
+    /// The reading as `GET /status` answers it: one flat JSON object.
+    pub(crate) fn to_json(self) -> String {
+        let ethernet = match self.ethernet {
+            Ethernet::Down => "down",
+            Ethernet::Real => "real",
+            Ethernet::Usb => "usb",
+        };
+        format!(
+            "{{\"battery\":{},\"charging\":{},\"wifi_connected\":{},\"wifi_quality\":{},\
+             \"ethernet\":\"{ethernet}\",\"modem_available\":{},\"access_tech\":\"{}\",\
+             \"modem_quality\":{}}}",
+            self.battery,
+            self.charging,
+            self.wifi_connected,
+            self.wifi_quality,
+            self.modem_available,
+            self.access_tech,
+            self.modem_quality,
+        )
+    }
+
+    /// `to_json`'s object back, or `None` when it is not one. A field it does not
+    /// carry keeps its default, so a newer flipctl can add fields.
+    fn from_json(body: &str) -> Option<Self> {
+        let body = body.trim().strip_prefix('{')?.strip_suffix('}')?;
+        let mut s = Status::default();
+        for field in body.split(',') {
+            let (key, value) = field.split_once(':')?;
+            let (key, value) = (key.trim().trim_matches('"'), value.trim());
+            let text = value.trim_matches('"');
+            match key {
+                "battery" => s.battery = value.parse().ok()?,
+                "charging" => s.charging = value.parse().ok()?,
+                "wifi_connected" => s.wifi_connected = value.parse().ok()?,
+                "wifi_quality" => s.wifi_quality = value.parse().ok()?,
+                "ethernet" => {
+                    s.ethernet = match text {
+                        "real" => Ethernet::Real,
+                        "usb" => Ethernet::Usb,
+                        _ => Ethernet::Down,
+                    }
+                }
+                "modem_available" => s.modem_available = value.parse().ok()?,
+                // The bar's words, which it draws from a fixed set; one it does not
+                // know reads as none.
+                "access_tech" => {
+                    s.access_tech = ["5G+", "5G", "4G", "LTE", "3G", "2G"]
+                        .into_iter()
+                        .find(|w| *w == text)
+                        .unwrap_or("--")
+                }
+                "modem_quality" => s.modem_quality = value.parse().ok()?,
+                _ => {}
+            }
+        }
+        Some(s)
     }
 }
 
@@ -798,6 +927,44 @@ mod modem {
             return named;
         }
         "--"
+    }
+}
+
+#[cfg(test)]
+mod served_tests {
+    use super::*;
+
+    fn sample() -> Status {
+        Status {
+            battery: 83,
+            charging: true,
+            wifi_connected: true,
+            wifi_quality: 61,
+            ethernet: Ethernet::Usb,
+            modem_available: true,
+            access_tech: "4G",
+            modem_quality: 42,
+        }
+    }
+
+    #[test]
+    fn a_reading_survives_the_socket_format() {
+        assert_eq!(Status::from_json(&sample().to_json()), Some(sample()));
+        assert_eq!(Status::from_json(&Status::default().to_json()), Some(Status::default()));
+        // A word the bar does not draw, and a field from a newer flipctl.
+        let odd = sample().to_json().replace("\"4G\"", "\"6G\"").replace('}', ",\"x\":1}");
+        assert_eq!(Status::from_json(&odd).map(|s| s.access_tech), Some("--"));
+        assert_eq!(Status::from_json("not json"), None);
+    }
+
+    /// An app's `StatusSource` gets flipctl's reading over the socket.
+    #[test]
+    fn an_app_asks_flipctl_for_the_bar() {
+        let path = std::env::temp_dir().join(format!("flipctl-status-{}.sock", std::process::id()));
+        let _listener = crate::ipc::Listener::bind_at(path.clone()).expect("bind");
+        *SERVED.lock().unwrap() = Some(sample());
+        assert_eq!(ask(&path), Some(sample()));
+        assert_eq!(ask(&path.with_extension("none")), None);
     }
 }
 
