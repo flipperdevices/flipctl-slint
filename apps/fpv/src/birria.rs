@@ -5,7 +5,7 @@
 // The one file that differs from the receiver's own: the library is opened with dlopen
 // rather than linked. A framework app may need libc, libm and libgcc_s and nothing else,
 // and the bundler fails a build that links more. The bundle carries libbirriasdr from the
-// BirriaSDR release (release.lock), on the LD_LIBRARY_PATH AppRun sets.
+// BirriaSDR build release.lock names, on the LD_LIBRARY_PATH AppRun sets.
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::sync::OnceLock;
@@ -59,13 +59,15 @@ struct Lib {
     get_gain_codes: unsafe extern "C" fn(dev: *mut RawDevice, gain: *mut Gain, manual: *mut c_int) -> c_int,
     set_antenna: unsafe extern "C" fn(dev: *mut RawDevice, antenna: c_uint) -> c_int,
     get_antenna: unsafe extern "C" fn(dev: *mut RawDevice) -> c_uint,
+    set_channel_filter: unsafe extern "C" fn(dev: *mut RawDevice, enabled: c_int) -> c_int,
+    get_channel_filter_active: unsafe extern "C" fn(dev: *mut RawDevice) -> c_int,
     set_recovery: unsafe extern "C" fn(dev: *mut RawDevice, max_restarts: u32, callback: Option<RecoveryCallback>, context: *mut c_void) -> c_int,
     read_async: unsafe extern "C" fn(dev: *mut RawDevice, callback: ReadCallback, context: *mut c_void, transfer_count: u32, buffer_samples: u32) -> c_int,
     cancel_async: unsafe extern "C" fn(dev: *mut RawDevice) -> c_int,
 }
 
 /// The bundle's own, by its versioned name, which only LD_LIBRARY_PATH resolves. Never a
-/// system copy: the bundle pins the release the app was built against.
+/// system copy: the bundle pins the build the app was built against.
 const NAME: &CStr = c"libbirriasdr.so.0.1.0";
 
 static LIB: OnceLock<Result<Lib, String>> = OnceLock::new();
@@ -79,7 +81,7 @@ fn open_lib() -> Result<Lib, String> {
         ($name:literal) => {{
             let p = unsafe { libc::dlsym(handle, concat!($name, "\0").as_ptr().cast()) };
             if p.is_null() {
-                return Err(format!("libbirriasdr has no {}: too old a release?", $name));
+                return Err(format!("libbirriasdr has no {}: too old a build?", $name));
             }
             unsafe { std::mem::transmute::<*mut c_void, _>(p) }
         }};
@@ -96,6 +98,8 @@ fn open_lib() -> Result<Lib, String> {
         get_gain_codes: sym!("birriasdr_get_gain_codes"),
         set_antenna: sym!("birriasdr_set_antenna"),
         get_antenna: sym!("birriasdr_get_antenna"),
+        set_channel_filter: sym!("birriasdr_set_channel_filter"),
+        get_channel_filter_active: sym!("birriasdr_get_channel_filter_active"),
         set_recovery: sym!("birriasdr_set_recovery"),
         read_async: sym!("birriasdr_read_async"),
         cancel_async: sym!("birriasdr_cancel_async"),
@@ -193,6 +197,17 @@ impl Device {
         let mut manual = 0;
         check(unsafe { (lib().get_gain_codes)(self.raw, &mut gain, &mut manual) }, "get_gain_codes")?;
         Ok(gain)
+    }
+
+    /// Only while no read runs: at 20 and 40 Msps, take the samples after the chip's Wi-Fi
+    /// channel filter rather than the stock taps. Applies at the next read.
+    pub fn set_channel_filter(&self, on: bool) -> Result<(), Error> {
+        check(unsafe { (lib().set_channel_filter)(self.raw, on as c_int) }, "set_channel_filter")
+    }
+
+    /// Whether the next read takes the filtered samples: only at 20 and 40 Msps, bursting.
+    pub fn channel_filter_active(&self) -> bool {
+        unsafe { (lib().get_channel_filter_active)(self.raw) > 0 }
     }
 
     /// Only while no read runs: chain 0 or 1, or ANTENNA_AUTO. Applies at the next read.

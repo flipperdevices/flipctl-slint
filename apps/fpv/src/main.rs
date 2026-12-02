@@ -11,6 +11,8 @@
 //! takes them away and any key brings them back. On it Left and Right step through the
 //! 48 channels, Up and Down jump between the ones the scan found video on, and Ok opens
 //! the list.
+//!
+//! Stream, in the Setup, serves the picture in colour on the network: `stream.rs`.
 
 mod birria;
 #[allow(dead_code)]
@@ -21,6 +23,7 @@ mod lag;
 mod dsp;
 #[allow(dead_code)]
 mod front;
+mod jpeg;
 mod picture;
 mod pin;
 #[allow(dead_code)]
@@ -28,6 +31,7 @@ mod post;
 // Unchanged from the receiver, warnings and all
 #[allow(dead_code, deprecated)]
 mod radio;
+mod stream;
 #[allow(dead_code)]
 mod weave;
 
@@ -70,6 +74,8 @@ enum View {
     Setup,
     /// The picture, with the D-pad on contrast and brightness.
     Tune,
+    /// The stream's address as a QR code, from `Fpv::link_from`.
+    Link,
 }
 
 struct Fpv {
@@ -89,6 +95,11 @@ struct Fpv {
     meter: RateMeter,
     /// Ticks seen, which step the waiting dots.
     ticks: usize,
+    /// The picture on the network, while Stream is on.
+    stream: Option<stream::Stream>,
+    /// Which of the addresses the Link page shows, and the page Back returns to from it.
+    link_at: usize,
+    link_from: View,
 }
 
 impl Fpv {
@@ -118,6 +129,9 @@ impl Fpv {
             live,
             meter: RateMeter { at: Instant::now(), count: 0, rate: 0.0 },
             ticks: 0,
+            stream: None,
+            link_at: 0,
+            link_from: View::Info,
         }
     }
 
@@ -213,9 +227,22 @@ impl Fpv {
             pair("Input", format!("{:.1} of {:.0} Msps", self.meter.rate / 1e6, s.rate.load(Relaxed) as f64 / 1e6)),
             pair("Gain", format!("{}/{}/{}{}", g.lna, g.lpf, g.digital, if s.auto_gain.load(Relaxed) { " auto" } else { "" })),
             pair("Antenna", if antenna == ANTENNA_AUTO { format!("Auto ({used})") } else { used.to_string() }),
+            pair("Filter", if s.channel_filter_active.load(Relaxed) { "Channel" } else { "Stock" }),
             pair("Lag", lag::summary()),
             pair("Lost", format!("{} usb, {} dec, {} gaps", short(s.lost_usb.load(Relaxed)), short(s.lost_video.load(Relaxed)), s.gaps.load(Relaxed))),
         ];
+        rows.push(rule());
+        match &self.stream {
+            Some(st) => {
+                rows.push(pair("Stream", match st.viewers() {
+                    0 => "No viewers".to_string(),
+                    1 => "1 viewer".to_string(),
+                    n => format!("{n} viewers"),
+                }));
+                rows.extend(stream::addresses().into_iter().map(|(_, a)| text(format!("http://{a}:{}", stream::PORT))));
+            }
+            None => rows.push(pair("Stream", "Off")),
+        }
         if let Some(e) = &self.error {
             rows.push(rule());
             rows.extend(wrap(e).into_iter().map(text));
@@ -280,6 +307,7 @@ impl Fpv {
             Setting::Picture => self.tone as usize,
             Setting::Tune => 0,
             Setting::Fit => self.fit as usize,
+            Setting::Stream => self.stream.is_some() as usize,
         }
     }
 
@@ -327,7 +355,32 @@ impl Fpv {
                 self.fit = [Fit::Box, Fit::Fill][at];
                 s.fill.store(self.fit == Fit::Fill, Relaxed);
             }
+            Setting::Stream if at == 0 => self.stream = None,
+            Setting::Stream => {
+                let shared = self.radio().map(|r| r.shared.clone());
+                match shared.map(stream::Stream::start) {
+                    Some(Ok(st)) => {
+                        self.stream = Some(st);
+                        self.open_link(View::Setup);
+                    }
+                    Some(Err(e)) => self.error = Some(e),
+                    None => {}
+                }
+            }
         }
+    }
+
+    fn open_link(&mut self, from: View) {
+        self.link_from = from;
+        self.link_at = 0;
+        self.show(View::Link);
+    }
+
+    fn link(&self) -> Page {
+        let addresses = stream::addresses();
+        let viewers = self.stream.as_ref().map_or(0, |st| st.viewers());
+        let at = self.link_at.min(addresses.len().saturating_sub(1));
+        link_page(addresses.get(at), at, addresses.len(), viewers)
     }
 
     /// Left and Right move a setting along its options and stop at the ends; Ok goes
@@ -369,6 +422,7 @@ impl App for Fpv {
                 View::Channels => self.channel_list(&r.shared),
                 View::Info => self.info(&r.shared),
                 View::Setup => self.setup(&r.shared),
+                View::Link => self.link(),
             },
         }
     }
@@ -380,7 +434,9 @@ impl App for Fpv {
             (_, View::Video) if self.hidden => ["", "", "", "", ""],
             (_, View::Video) => ["Close", "Scan", "", "Hide", "Setup"],
             (_, View::Channels) => ["Back", "Scan", "", "Info", "View"],
+            (_, View::Info) if self.stream.is_some() => ["Back", "Scan", "", "Link", ""],
             (_, View::Info) => ["Back", "Scan", "", "", ""],
+            (_, View::Link) => ["Back", "", "", "", ""],
             (_, View::Setup) => ["Back", "", "", "", ""],
             (_, View::Tune) => ["Back", "", "", "Reset", ""],
         }
@@ -409,6 +465,11 @@ impl App for Fpv {
             (View::Tune, Key::Edit) => self.levels = Levels::DEFAULT,
             (View::Tune, Key::Escape | Key::Back) => self.show(View::Setup),
             (View::Tune, _) => return false,
+            (View::Link, Key::Left) => self.link_at = self.link_at.saturating_sub(1),
+            (View::Link, Key::Right) => self.link_at = (self.link_at + 1).min(stream::addresses().len().saturating_sub(1)),
+            (View::Link, Key::Escape | Key::Back) => self.show(self.link_from),
+            (View::Link, _) => return false,
+            (View::Info, Key::Edit) if self.stream.is_some() => self.open_link(View::Info),
             (_, Key::View) if self.view != View::Setup => self.send(Command::Scan),
             (View::Video, Key::Left) => self.step(&s, -1),
             (View::Video, Key::Right) => self.step(&s, 1),
@@ -456,7 +517,8 @@ impl App for Fpv {
     fn close(&mut self) {
         // The radio closed before the chip goes back: powering it off under a reader
         // leaves it stuck. A start still running is waited for, so it cannot take the chip
-        // after the app has given it back.
+        // after the app has given it back. The stream goes first: it reads the radio.
+        self.stream = None;
         match std::mem::replace(&mut self.state, State::Failed(String::new())) {
             State::Starting(rx) => drop(rx.recv()),
             State::Running(r) => drop(r),
@@ -476,8 +538,10 @@ fn start(live: Arc<AtomicBool>) -> Receiver<Result<Radio, String>> {
             birria::load()?;
             chip::claim()?;
             lag::event(format_args!("claimed"));
-            // The panel is grey: colour decoding would cost most of a slow core for nothing
-            let radio = Radio::start(GAIN, false, throttled(live))?;
+            // With the colour thread, for the stream, but colour off: the panel is grey, and
+            // colour costs most of a slow core. The stream turns it on while it has viewers
+            let radio = Radio::start(GAIN, true, throttled(live))?;
+            radio.shared.colour.store(false, Relaxed);
             let first = channels::all().iter().position(|c| c.name() == FIRST).unwrap_or(0);
             radio.send(Command::View(first));
             Ok(radio)
@@ -593,6 +657,52 @@ fn video_page(lumas: Option<&[u8]>, osd: &Osd, fit: Fit, tone: Tone, levels: Lev
     Page::canvas(flipctl_app::picture(&surface), texts)
 }
 
+/// The stream's address as a QR code on the left, big enough to scan from arm's length,
+/// and in words on the right, with how many watch. Black on the panel's ground, which is
+/// what a scanner wants.
+fn link_page(address: Option<&(String, std::net::Ipv4Addr)>, at: usize, count: usize, viewers: usize) -> Page {
+    use flipctl_app::theme::{color, PANEL_H};
+    let mut surface = Surface::panel();
+    surface.clear(color::WHITE);
+    let label = |x: i32, y: i32, line: String, font: i32| Text { x: x as f32, y: y as f32, text: line, font, align: -1, white: false };
+    let watching = match viewers {
+        0 => "No viewers".to_string(),
+        1 => "1 viewer".to_string(),
+        n => format!("{n} viewers"),
+    };
+    // Above the soft keys
+    let room = i32::from(PANEL_H) - 14;
+    let Some((interface, ip)) = address else {
+        let texts = vec![label(8, 8, "No network".into(), 0), label(8, 30, "Connect Ethernet or USB".into(), 1)];
+        return Page::canvas(flipctl_app::picture(&surface), texts);
+    };
+    let mut right = 8;
+    if let Some(code) = stream::qr(*ip) {
+        let n = code.size();
+        let scale = ((room - 8) / n).clamp(1, 4);
+        let (x0, y0) = (8, (room - n * scale) / 2);
+        for y in 0..n {
+            for x in 0..n {
+                if code.get_module(x, y) {
+                    surface.rect(x0 + x * scale, y0 + y * scale, scale, scale, color::BLACK);
+                }
+            }
+        }
+        right = x0 + n * scale + 12;
+    }
+    let mut medium = stream::medium(interface).to_string();
+    if count > 1 {
+        medium = format!("{medium}, {} of {count}", at + 1);
+    }
+    let texts = vec![
+        label(right, 12, "Scan to watch".into(), 0),
+        label(right, 36, format!("{ip}:{}", stream::PORT), 1),
+        label(right, 52, medium, 1),
+        label(right, 76, watching, 1),
+    ];
+    Page::canvas(flipctl_app::picture(&surface), texts)
+}
+
 /// Samples per second from a running count, over the last second or so.
 struct RateMeter {
     at: Instant,
@@ -626,9 +736,10 @@ enum Setting {
     Picture,
     Tune,
     Fit,
+    Stream,
 }
 
-const SETTINGS: [Setting; 13] = [
+const SETTINGS: [Setting; 14] = [
     Setting::Fit,
     Setting::Picture,
     Setting::Tune,
@@ -642,6 +753,7 @@ const SETTINGS: [Setting; 13] = [
     Setting::CleanUp,
     Setting::AutoTune,
     Setting::Strongest,
+    Setting::Stream,
 ];
 
 const RATES: [u32; 3] = [20_000_000, 40_000_000, 80_000_000];
@@ -662,6 +774,7 @@ impl Setting {
             Setting::Picture => "Picture",
             Setting::Tune => "Contrast, brightness",
             Setting::Fit => "Shape",
+            Setting::Stream => "Stream",
         }
     }
 }
@@ -671,7 +784,7 @@ fn options(which: Setting) -> usize {
     match which {
         Setting::Standard | Setting::Rate | Setting::Antenna | Setting::Picture => 3,
         Setting::Lna => 6,
-        Setting::Lpf => 9,
+        Setting::Lpf => 10,
         Setting::Digital => 13,
         _ => 2,
     }
@@ -776,6 +889,17 @@ mod tests {
                 .collect();
             assert!(offenders.is_empty(), "{name}: off-palette pixels: {offenders:?}");
         }
+    }
+
+    #[test]
+    fn the_link_page_is_drawn_only_in_tokens() {
+        let allowed: Vec<u8> = theme::ALL_COLORS.iter().map(|(_, _, r, ..)| *r).collect();
+        let address = ("end0".to_string(), std::net::Ipv4Addr::new(192, 168, 100, 200));
+        let frame = flipctl_pages::shot(Still(Box::new(move || link_page(Some(&address), 0, 2, 1))), Status::default());
+        if std::env::var_os("FPV_RENDER").is_some() {
+            flipctl_app::render::save(std::path::Path::new("target/render/link.png"), &frame);
+        }
+        assert!(frame.iter().all(|px| allowed.contains(px)));
     }
 
     #[test]

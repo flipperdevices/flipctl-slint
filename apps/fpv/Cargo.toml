@@ -13,14 +13,16 @@ license = "MIT"
 publish = false
 
 # The receiver's own three: the channels between its threads, the CPU pinning and
-# dlopen, and the FFT its scan measures the band with. libbirriasdr itself is opened
-# at run time (src/birria.rs), so the binary links nothing the bundler refuses.
+# dlopen, and the FFT its scan measures the band with; and the stream's QR code, pure
+# Rust. libbirriasdr and libturbojpeg are opened at run time (src/birria.rs,
+# src/jpeg.rs), so the binary links nothing the bundler refuses.
 [dependencies]
 flipctl-app = { path = "../../crates/flipctl-app" }
 slint = { version = "1.17", default-features = false, features = ["compat-1-2", "backend-winit-wayland", "renderer-software", "std"] }
 crossbeam-channel = "0.5"
 libc = "0.2"
 rustfft = "6.4"
+qrcodegen = "1.8"
 
 [dev-dependencies]
 flipctl-app = { path = "../../crates/flipctl-app", features = ["render"] }

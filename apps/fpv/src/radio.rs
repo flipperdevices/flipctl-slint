@@ -97,6 +97,9 @@ pub struct Shared {
     /// The antenna asked for, chain 0 or 1 or ANTENNA_AUTO, and the chain captured.
     pub antenna: AtomicU8,
     pub antenna_used: AtomicU8,
+    /// Whether the stream has the chip's channel filter, the library's newer receive path,
+    /// which the receiver predates. (Changed in flipctl's copy.)
+    pub channel_filter_active: AtomicBool,
     /// Auto-tune's correction for the video level, f32 bits, taken by the back thread.
     nudge: AtomicU32,
     quit: AtomicBool,
@@ -230,6 +233,7 @@ impl Radio {
             view_rate: AtomicU32::new(VIEW_RATE as u32),
             antenna: AtomicU8::new(ANTENNA_AUTO),
             antenna_used: AtomicU8::new(0),
+            channel_filter_active: AtomicBool::new(false),
             nudge: AtomicU32::new(0f32.to_bits()),
             quit: AtomicBool::new(false),
             error: Mutex::new(None),
@@ -320,6 +324,13 @@ fn reader(device: &Device, shared: &Shared, pool: &Pool<Block>, iq_tx: &Sender<B
         if let Err(e) = device.set_antenna(shared.antenna.load(Relaxed)) {
             shared.fail(format!("Antenna: {e}"));
         }
+        // The chip's channel filter at 20 Msps only: there it keeps neighbours from folding
+        // in, but at 40 its band ends at -13.7 MHz and the channel sits at -10, so it cuts
+        // the picture's lower half off. (Changed in flipctl's copy.)
+        if let Err(e) = device.set_channel_filter(rate == 20_000_000) {
+            shared.fail(format!("Channel filter: {e}"));
+        }
+        shared.channel_filter_active.store(device.channel_filter_active(), Relaxed);
         debug_log(format_args!("stream at {} Msps", rate / 1_000_000));
         let first = std::sync::atomic::AtomicBool::new(true);
         let result = device.read(
