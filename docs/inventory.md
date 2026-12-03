@@ -941,3 +941,10 @@ a boot starts the standalone menu commits nothing more, so the list stays on gla
 until the next kernel draws, and the pl330 transfer the takeover used to make while
 kexec loads is gone with it. The terminal keeps its own "Reading profiles" spinner
 and prints "Booting <name>" as before.
+
+## Menu row width, 2026-12-03
+
+menu.js lays rows in a 224px container, so a row's status ended at x223 while the
+selector and the dividers run to x251/x247. The Figma menus (e.g. 6553:228905) end
+the value 5px inside the selector, at x247. A row is now the selector's width (247,
+or 244 beside the scrollbar); `list_container_w` is no longer read.

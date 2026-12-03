@@ -75,6 +75,9 @@ header_bg     = "#d9d9d9"   # boot_menu.js header fill
 bar_bg_light  = "#eeeeee"   # Desktop override
 bar_fg_light  = "#000000"
 
+# text_page_window header band (Figma 6321:54883).
+text_page_head = "#e4e4e4"
+
 # Modal scrim. Composited at overlay_alpha over whatever is behind it.
 overlay       = "#ffffff"
 
@@ -167,6 +170,11 @@ card_name_y_alone   = 5     # centred when the card holds one line
 card_info_y         = 13
 card_right_y        = 0     # the right column sits on the name's line
 card_pad_r          = 6
+# The main menu's first row, a tall menu line (Figma 7047:240431).
+head_row_h          = 30    # its selector is 32, two taller as a row's is
+head_icon_y         = 8
+head_name_y         = 1
+head_info_y         = 17
 
 # The cards page's own rows: the title, the rule under it, and the bar a page shows
 # while its app is still working. The bar is the gauge every other screen draws, so
@@ -341,6 +349,17 @@ modal_y             = 40
 modal_w             = 224
 modal_h             = 60
 modal_line_h        = 11
+# text_page_window, Figma 6321:54883: a 152x46 frame, 3px solid shadow, 21px header.
+text_page_x         = 50
+text_page_y         = 39
+text_page_w         = 152
+text_page_h         = 46
+text_page_head_h    = 21
+text_page_shadow    = 3
+text_page_icon_x    = 5
+text_page_icon_y    = 4
+text_page_title_x   = 23
+text_page_title_y   = 5
 # A dialog that asks for one of a few options, over anything on the panel: the
 # modal's frame and width, its height grown to the list. A centred title, the
 # options on the dropdown picker's pitch with its rules and selector, and one line

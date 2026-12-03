@@ -190,7 +190,7 @@ usage: flipctl [--panel [--kms-device PATH]] [--png PATH]
                  shows by default
   --assets DIR   where device.png lives (default: crates/flipper-ui/assets/remote)
   --png PATH     render one frame headlessly and write an 8-bit greyscale PNG
-  --screen NAME  with --png, render a menu level: main, network, settings or leds;
+  --screen NAME  with --png, render a menu level: main, network, settings, power, haptics, system or leds;
                  a detail screen by name (system, ethernet, routing, disk,
                  battery, modem, update); or manager and manager-info
   --select N     with --screen, which row is selected
@@ -283,20 +283,22 @@ mod demo {
     /// which a clone or a kept build shares with the profile it came from; one of no
     /// kind keeps the row's own label, as the prototype's menu.js does.
     pub fn label(row: &Row) -> &'static str {
-        static PROFILE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
         if !matches!(row.act, Act::Profile) {
             return row.label;
         }
-        PROFILE.get_or_init(|| {
-            let booted = flipper_ui::status::booted_profile();
-            match flipper_ui::boot::icon_key(&booted, "") {
-                "media" => "TV Media Box",
-                "router" => "Router",
-                "minimal" => "Minimal",
-                "graphics" => "No Graphics",
-                _ => row.label,
-            }
-        })
+        match profile_kind() {
+            "media" => "TV Media Box",
+            "router" => "Router",
+            "minimal" => "Minimal",
+            "graphics" => "No Graphics",
+            _ => row.label,
+        }
+    }
+
+    /// The booted profile's kind, read once.
+    fn profile_kind() -> &'static str {
+        static KIND: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+        KIND.get_or_init(|| flipper_ui::boot::icon_key(&flipper_ui::status::booted_profile(), ""))
     }
 
     /// The rows of `menu` this machine has: everything, less what it cannot do.
@@ -315,14 +317,21 @@ mod demo {
             .iter()
             .filter(|r| match r.act {
                 Act::Boot => flipper_ui::boot::available(),
+                // Minimal has nothing of its own to open there
+                Act::Profile => profile_kind() != "minimal",
                 Act::Apps | Act::Manager => can_host_apps(),
                 Act::Flipctl2 => {
                     flipper_ui::settings::debug_mode()
                         && flipper_ui::old_flipctl_loader::available()
                 }
-                Act::Sub(m) if std::ptr::eq(m, &LEDS) => flipper_ui::leds::available(),
-                Act::Anim(_) | Act::AnimReset => flipper_ui::settings::debug_mode(),
-                Act::Detail(Detail::Update) => flipper_ui::settings::debug_mode(),
+                Act::Sub(m) if std::ptr::eq(m, &LEDS) || std::ptr::eq(m, &HAPTICS) => {
+                    flipper_ui::leds::available()
+                }
+                Act::Anim(_)
+                | Act::AnimReset
+                | Act::Reboot
+                | Act::Shutdown
+                | Act::Detail(Detail::Update) => flipper_ui::settings::debug_mode(),
                 _ => true,
             })
             .flat_map(|r| {
@@ -416,11 +425,45 @@ mod demo {
         screen.set_items(slint::ModelRc::new(slint::VecModel::from(items)));
         // The main menu's title is empty, which is also how MenuBody knows to use
         // the higher container anchor and draw no trail.
-        screen.set_breadcrumb(
-            if menu.title.is_empty() { String::new() } else { format!("> {}", menu.title) }
-                .as_str()
-                .into(),
-        );
+        screen.set_breadcrumb(menu_trail(menu).as_str().into());
+        // The profile's row heads the main menu as a card (Figma 7047:240431).
+        let head = std::ptr::eq(menu, &MAIN)
+            && rows(menu).first().is_some_and(|r| matches!(r.act, Act::Profile));
+        screen.set_menu_head_card(head);
+        screen.set_menu_head_info(if head { hdmi_info() } else { String::new() }.as_str().into());
+    }
+
+    /// The Desktop card's line: the HDMI or DP mode, or that nothing is plugged in.
+    pub fn hdmi_info() -> String {
+        #[cfg(feature = "device")]
+        if let Some(mode) = flipper_ui::kms::external_mode() {
+            return mode;
+        }
+        "Waiting for connection...".into()
+    }
+
+    /// "> Settings > Power": every title from the main menu down to this one.
+    pub fn menu_trail(menu: &'static Menu) -> String {
+        fn path(from: &'static Menu, to: &'static Menu, out: &mut Vec<&'static str>) -> bool {
+            if std::ptr::eq(from, to) {
+                return true;
+            }
+            for row in from.rows {
+                if let Act::Sub(next) = row.act {
+                    out.push(next.title);
+                    if path(next, to, out) {
+                        return true;
+                    }
+                    out.pop();
+                }
+            }
+            false
+        }
+        let mut parts = Vec::new();
+        if menu.title.is_empty() || !path(&MAIN, menu, &mut parts) {
+            return if menu.title.is_empty() { String::new() } else { format!("> {}", menu.title) };
+        }
+        format!("> {}", parts.join(" > "))
     }
 
     /// The idle screen's soft keys: none. Ok opens the menu, where desktop.js also
@@ -456,7 +499,9 @@ mod demo {
         Shutdown,
         /// Open one of the detail screens.
         Detail(Detail),
-        /// The boot menu, which lists the bootable profiles.
+        /// The boot menu, which lists the bootable profiles. No row opens it since
+        /// OS Profiles left Settings; kept to put back.
+        #[allow(dead_code)]
         Boot,
         /// The Wi-Fi page: the radio, the network in use, and the lists a person
         /// joins one from.
@@ -596,17 +641,45 @@ mod demo {
         [&NETWORK, &SETTINGS].into_iter().find(|menu| menu.title == title)
     }
 
+    /// Settings in the MCU's categories (Figma 6553:228879). Display and About have
+    /// nothing on this side yet and say so when opened.
     #[rustfmt::skip]
     pub static SETTINGS: Menu = Menu {
         title: "Settings",
         rows: &[
-            Row { label: "System Info", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::System) },
+            Row { label: "Display", icon: 15, frames: 1, stat: Stat::None, act: Act::Unported },
+            Row { label: "Power", icon: 16, frames: 1, stat: Stat::None, act: Act::Sub(&POWER) },
+            Row { label: "Haptics & LEDs", icon: 17, frames: 1, stat: Stat::None, act: Act::Sub(&HAPTICS) },
+            Row { label: "System", icon: 18, frames: 1, stat: Stat::None, act: Act::Sub(&SYSTEM) },
+            Row { label: "About", icon: 19, frames: 1, stat: Stat::None, act: Act::Unported },
+            Row { label: "App Manager", icon: 0, frames: 1, stat: Stat::None, act: Act::Manager },
+        ],
+    };
+
+    #[rustfmt::skip]
+    pub static POWER: Menu = Menu {
+        title: "Power",
+        rows: &[
             Row { label: "Battery Info", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Battery) },
             Row { label: "USB-C1 Power Out", icon: 0, frames: 1, stat: Stat::UsbPower, act: Act::UsbPower },
+        ],
+    };
+
+    #[rustfmt::skip]
+    pub static HAPTICS: Menu = Menu {
+        title: "Haptics & LEDs",
+        rows: &[
             Row { label: "LED Brightness", icon: 0, frames: 1, stat: Stat::None, act: Act::Sub(&LEDS) },
+        ],
+    };
+
+    /// Reboot and Shutdown only in Debug Mode: the power button does both.
+    #[rustfmt::skip]
+    pub static SYSTEM: Menu = Menu {
+        title: "System",
+        rows: &[
+            Row { label: "System Info", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::System) },
             Row { label: "Disk Info", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Disk) },
-            Row { label: "App Manager", icon: 0, frames: 1, stat: Stat::None, act: Act::Manager },
-            Row { label: "OS Profiles", icon: 0, frames: 1, stat: Stat::None, act: Act::Boot },
             Row { label: "Update FlipperOS", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Profile) },
             Row { label: "Reinstall FlipperOS", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Update) },
             Row { label: "Debug Mode", icon: 0, frames: 1, stat: Stat::DebugMode, act: Act::DebugMode },
@@ -4379,6 +4452,9 @@ fn png(
             "network" => &demo::NETWORK,
             "settings" => &demo::SETTINGS,
             "leds" => &demo::LEDS,
+            "power" => &demo::POWER,
+            "haptics" => &demo::HAPTICS,
+            "system" => &demo::SYSTEM,
             _ => &demo::MAIN,
         };
         demo::apply_menu(&screen, menu, &net);
@@ -4509,7 +4585,8 @@ fn png(
             // Settings, which is what the real breadcrumb derives from the stack.
             let parent = match want {
                 demo::Detail::Routing | demo::Detail::Modem | demo::Detail::Ethernet => "Network",
-                _ => "Settings",
+                demo::Detail::Battery => "Settings > Power",
+                _ => "Settings > System",
             };
             let leaf = match want {
                 demo::Detail::Revisions => {
@@ -4950,6 +5027,8 @@ fn panel(
     #[derive(PartialEq)]
     enum DialogAct {
         None,
+        /// No buttons drawn, Back closes it (the Not implemented stub). The opening row's icon.
+        Notice(i32),
         ClearAirplane,
         InstallDeps,
         /// Remove the app at this index of the list, once the person has said so.
@@ -5189,11 +5268,7 @@ fn panel(
         () => {{
             let menu = stack.last().unwrap().0;
             demo::apply_menu(&screen, menu, &net_now);
-            screen.set_breadcrumb(
-                if menu.title.is_empty() { String::new() } else { format!("> {}", menu.title) }
-                    .as_str()
-                    .into(),
-            );
+            screen.set_breadcrumb(demo::menu_trail(menu).as_str().into());
             screen.set_screen(Screen::Menu);
         }};
     }
@@ -5356,6 +5431,7 @@ fn panel(
     // The bar polls sysfs on its own cadence and only reports a change, so an
     // unchanged battery reading never dirties the screen.
     let mut status = flipper_ui::StatusSource::new(Duration::from_secs(1));
+    let mut hdmi_at = Instant::now();
     // Merged queue so panel buttons and browser clicks take the same path.
     let mut pending_input: Vec<flipper_ui::KeyEvent> = Vec::new();
     // The browser view's presses, kept apart only so a console app in front can tell
@@ -6129,6 +6205,17 @@ fn panel(
                 "status         battery {}% charging={} eth={:?} wifi={} modem={}",
                 now.battery, now.charging, now.ethernet, now.wifi_connected, now.modem_available
             );
+        }
+        // The Desktop card follows the HDMI cable; read once a second, on the main menu only.
+        if hdmi_at.elapsed() >= Duration::from_secs(1)
+            && screen.get_screen() == Screen::Menu
+            && screen.get_menu_head_card()
+        {
+            hdmi_at = Instant::now();
+            let now = demo::hdmi_info();
+            if screen.get_menu_head_info().as_str() != now {
+                screen.set_menu_head_info(now.as_str().into());
+            }
         }
 
         // The browser view's retry is machine work too: a port busy at startup frees
@@ -7296,7 +7383,8 @@ fn panel(
                     // Not with no button to say so: that is a download showing its
                     // progress, and it is still running.
                     FlipperKey::Escape | FlipperKey::Back
-                        if !dialog.as_ref().unwrap().left.is_empty() =>
+                        if !dialog.as_ref().unwrap().left.is_empty()
+                            || matches!(dialog.as_ref().unwrap().act, DialogAct::Notice(_)) =>
                     {
                         press.button(FlipperKey::Escape, 0, Instant::now() + flash);
                     }
@@ -8981,9 +9069,9 @@ fn panel(
                         demo::Act::Unported | demo::Act::Profile => {
                             dialog = Some(Dialog {
                                 lines: vec![demo::label(row).into(), "Not implemented".into()],
-                                left: "Back",
+                                left: "",
                                 right: "",
-                                act: DialogAct::None,
+                                act: DialogAct::Notice(row.icon),
                             });
                         }
                         demo::Act::UsbPower => {
@@ -9714,10 +9802,20 @@ fn panel(
         );
         if dialog_key != last_dialog {
             last_dialog = dialog_key;
+            let notice =
+                dialog.as_ref().filter(|d| !covered && matches!(d.act, DialogAct::Notice(_)));
+            screen.set_text_page_icon(match notice.map(|d| &d.act) {
+                Some(DialogAct::Notice(i)) => *i,
+                _ => 0,
+            });
+            screen.set_text_page_title(notice.map_or("", |d| d.lines[0].as_str()).into());
+            screen.set_text_page_body(
+                notice.and_then(|d| d.lines.get(1)).map_or("", |l| l.as_str()).into(),
+            );
             screen.set_modal_lines(slint::ModelRc::new(slint::VecModel::from(
                 dialog
                     .as_ref()
-                    .filter(|_| !covered)
+                    .filter(|d| !covered && !matches!(d.act, DialogAct::Notice(_)))
                     .map(|d| {
                         d.lines
                             .iter()
