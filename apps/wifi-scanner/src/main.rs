@@ -30,6 +30,7 @@ mod taxonomy;
 mod ui;
 mod watch;
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use flipctl_app::font::fit;
@@ -89,6 +90,8 @@ struct Wifi {
     beep: Option<beep::Beep>,
     muted: bool,
     steady: locate::Steady,
+    /// The names hidden networks gave away while captured, kept until the app quits.
+    named: HashMap<Mac, String>,
 }
 
 impl Wifi {
@@ -117,16 +120,39 @@ impl Wifi {
             beep: None,
             muted: false,
             steady: locate::Steady::default(),
+            named: HashMap::new(),
+        }
+    }
+
+    /// Keep the name the network being captured gave away, before the capture ends.
+    fn remember(&mut self) {
+        if let Some(w) = &self.watch {
+            if let Some(name) = w.model.lock().unwrap().ssid.clone() {
+                self.named.insert(w.net.bssid, name);
+            }
         }
     }
 
     fn stop(&mut self) {
+        self.remember();
         self.watch = None;
         self.picked = None;
     }
 
+    /// The scanned networks, a hidden one under the name a capture heard for it.
     fn nets(&self) -> Vec<Network> {
-        self.scanner.nets.lock().unwrap().clone()
+        let mut nets = self.scanner.nets.lock().unwrap().clone();
+        let live = self.watch.as_ref().and_then(|w| {
+            let name = w.model.lock().unwrap().ssid.clone()?;
+            Some((w.net.bssid, name))
+        });
+        for n in nets.iter_mut().filter(|n| n.ssid.is_empty()) {
+            let heard = live.as_ref().filter(|(b, _)| *b == n.bssid).map(|(_, s)| s);
+            if let Some(name) = heard.or_else(|| self.named.get(&n.bssid)) {
+                n.ssid = name.clone();
+            }
+        }
+        nets
     }
 
     /// The cursor's row, and its network.
@@ -210,15 +236,14 @@ impl Wifi {
 
     fn analyze(&mut self) -> View {
         let Some(net) = self.net() else { return self.view };
+        self.remember();
         self.watch = Some(Watch::start(net));
         View::Traffic
     }
 
     fn details(&self, n: &Network) -> Page {
-        let ssid =
-            if n.hidden || n.ssid.is_empty() { "(hidden)".to_string() } else { n.ssid.clone() };
         let mut rows: Vec<Row> = vec![
-            heading(fit(&ascii(&ssid), 200), ""),
+            heading(fit_name(&ascii(&name_of(n)), 200), ""),
             pair("BSSID", dot11::fmt(&n.bssid)),
             pair("Vendor", fit(&ascii(&vendor(&n.bssid)), 150)),
         ];
@@ -382,9 +407,12 @@ impl Wifi {
     fn traffic(&self, w: &Watch) -> Page {
         let m = w.model.lock().unwrap();
         let n = &w.net;
-        let ssid = if n.ssid.is_empty() { "(hidden)" } else { &n.ssid };
+        let mut named = n.clone();
+        if named.ssid.is_empty() {
+            named.ssid = m.ssid.clone().unwrap_or_default();
+        }
         let mut rows = vec![
-            heading(fit(&ascii(ssid), 200), ""),
+            heading(fit_name(&ascii(&name_of(&named)), 200), ""),
             pair("Channel", format!("{}, {} MHz", n.channel(), n.width)),
         ];
         match w.state() {
@@ -887,7 +915,7 @@ fn row_of(n: &Network) -> ui::Row {
         format!("{akm} {cipher}").trim().to_string()
     };
     ui::Row {
-        ssid: if n.hidden || n.ssid.is_empty() { "(hidden)".into() } else { n.ssid.clone() },
+        ssid: name_of(n),
         sub: format!("{}  Channel {}  {}MHz", band(n.freq), n.channel(), n.width),
         level: match n.signal {
             s if s >= -60 => 3,
@@ -925,7 +953,7 @@ fn card_of(n: &Network) -> ui::Card {
         Some(_) => "Yes".to_string(),
     };
     ui::Card {
-        ssid: if n.hidden || n.ssid.is_empty() { "(hidden)".into() } else { n.ssid.clone() },
+        ssid: name_of(n),
         lock: n.security != Security::Open,
         signal: n.signal,
         bars: match n.signal {
@@ -949,7 +977,7 @@ fn card_of(n: &Network) -> ui::Card {
 
 /// What the dolphin has to say about a network, worst first. Never empty.
 fn advice(n: &Network) -> Vec<ui::Advice> {
-    let ssid = if n.hidden || n.ssid.is_empty() { "(hidden)".to_string() } else { n.ssid.clone() };
+    let ssid = name_of(n);
     let say = |heading: &str, body: &str| ui::Advice {
         ssid: ssid.clone(),
         heading: heading.into(),
@@ -1035,10 +1063,7 @@ fn siblings(n: &Network, all: &[Network]) -> Vec<String> {
     };
     all.iter()
         .filter(|o| o.bssid != n.bssid && near(&o.bssid, &n.bssid))
-        .map(|o| {
-            let ssid = if o.ssid.is_empty() { "(hidden)" } else { &o.ssid };
-            format!("{ssid} {}", band(o.freq))
-        })
+        .map(|o| format!("{} {}", name_of(o), band(o.freq)))
         .collect()
 }
 
@@ -1112,6 +1137,25 @@ fn uptime(secs: u64) -> String {
         s if s < 3600 => format!("{} min", s / 60),
         s if s < 86400 => format!("{} h {} min", s / 3600, s % 3600 / 60),
         s => format!("{} days", s / 86400),
+    }
+}
+
+/// A network's name, marked when its beacons leave it out.
+fn name_of(n: &Network) -> String {
+    match (n.ssid.is_empty(), n.hidden) {
+        (true, _) => "(hidden)".into(),
+        (false, true) => format!("{}{}", n.ssid, ui::HIDDEN),
+        (false, false) => n.ssid.clone(),
+    }
+}
+
+/// [`fit`] for a network's name, its hidden mark kept whole.
+fn fit_name(t: &str, budget: i32) -> String {
+    match t.strip_suffix(ui::HIDDEN) {
+        Some(name) if !name.is_empty() => {
+            fit(name, budget - flipctl_app::font::tw(ui::HIDDEN)) + ui::HIDDEN
+        }
+        _ => fit(t, budget),
     }
 }
 
@@ -1349,6 +1393,7 @@ mod tests {
             beep: None,
             muted: false,
             steady: locate::Steady::default(),
+            named: HashMap::new(),
         }
     }
 

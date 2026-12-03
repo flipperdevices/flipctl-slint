@@ -198,6 +198,9 @@ pub struct Model {
     pub idents: HashMap<Mac, Ident>,
     /// Fingerprints of the probes of stations not yet seen associating.
     pub probe_prints: HashMap<Mac, u64>,
+    /// The network's name as its probe responses and its stations' association
+    /// requests give it, which a hidden network leaves out of its beacons.
+    pub ssid: Option<String>,
     /// The far ends of four-address frames through the AP: mesh and WDS links.
     pub mesh: HashSet<Mac>,
     /// The station being located, and the signal of each frame it sent: when, and dBm.
@@ -462,11 +465,19 @@ impl Model {
                         .insert(sta, ident::print_hash(&ident::signature("probe", body)));
                 }
             }
+            dot11::PROBE_RESP if from_ap => {
+                if let Some(name) = body.get(12..).and_then(dot11::ssid) {
+                    self.ssid = Some(name);
+                }
+            }
             dot11::ASSOC_REQ | dot11::REASSOC_REQ if to_ap => {
                 let Some(sta) = station else { return };
                 let reassoc = h.sub == dot11::REASSOC_REQ;
                 let caps = dot11::caps(body, reassoc);
                 let ies = body.get(if reassoc { 10 } else { 4 }..).unwrap_or(&[]);
+                if let Some(name) = dot11::ssid(ies) {
+                    self.ssid = Some(name);
+                }
                 let said = ident::from_ies(ies);
                 if !said.is_empty() {
                     self.idents.entry(sta).or_default().merge(said);
@@ -759,6 +770,25 @@ pub mod tests {
         assert!(m.clients.is_empty());
         feed(&mut m, 3, &data(true, 0, 10, 0));
         assert!(m.clients.contains_key(&STA));
+    }
+
+    #[test]
+    fn a_hidden_network_is_named_by_its_probe_response_or_a_join() {
+        let mut m = Model::new(AP);
+        let other: Mac = [2, 0, 0, 0, 0, 1];
+        let mut resp = vec![0; 12];
+        resp.extend_from_slice(&[0, 0]);
+        feed(&mut m, 1, &mgmt(dot11::PROBE_RESP, STA, AP, AP, &resp));
+        resp.truncate(12);
+        resp.extend_from_slice(&[0, 4, b'B', b'a', b'r', b'n']);
+        feed(&mut m, 2, &mgmt(dot11::PROBE_RESP, STA, other, other, &resp));
+        assert_eq!(m.ssid, None, "an empty name, and another AP's");
+        feed(&mut m, 3, &mgmt(dot11::PROBE_RESP, STA, AP, AP, &resp));
+        assert_eq!(m.ssid.as_deref(), Some("Barn"));
+        let mut m = Model::new(AP);
+        let req = [0x31, 0x04, 0x0a, 0x00, 0, 3, b'L', b'o', b'f'];
+        feed(&mut m, 4, &mgmt(dot11::ASSOC_REQ, AP, STA, AP, &req));
+        assert_eq!(m.ssid.as_deref(), Some("Lof"));
     }
 
     #[test]

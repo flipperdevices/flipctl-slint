@@ -117,6 +117,17 @@ pub fn each_ie(mut b: &[u8], mut visit: impl FnMut(u8, &[u8])) {
     }
 }
 
+/// The SSID element of a run of elements, unless it is missing, empty or zeros.
+pub fn ssid(ies: &[u8]) -> Option<String> {
+    let mut name = None;
+    each_ie(ies, |id, v| {
+        if id == 0 && name.is_none() && v.iter().any(|b| *b != 0) {
+            name = Some(String::from_utf8_lossy(v).into_owned());
+        }
+    });
+    name
+}
+
 /// What a station says it can do, from its association request.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Caps {

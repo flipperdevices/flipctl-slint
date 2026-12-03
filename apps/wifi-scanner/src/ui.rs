@@ -100,6 +100,17 @@ pub fn fit(f: &BitmapFont, t: &str, budget: i32) -> String {
     out + ".."
 }
 
+/// What follows the name of a network that hides it.
+pub const HIDDEN: &str = " (hidden)";
+
+/// A network's name cut to `budget`, its hidden mark kept whole.
+pub fn fit_name(f: &BitmapFont, t: &str, budget: i32) -> String {
+    match t.strip_suffix(HIDDEN) {
+        Some(name) if !name.is_empty() => fit(f, name, budget - width(f, HIDDEN)) + HIDDEN,
+        _ => fit(f, t, budget),
+    }
+}
+
 /// The first row shown, so `selected` is among the wholly visible ones.
 pub fn scroll_for(selected: usize, scroll: usize, total: usize) -> usize {
     let mut top = scroll.min(selected);
@@ -153,7 +164,7 @@ fn row(s: &mut Surface, r: &Row, top: i32, selected: bool) {
             sprite(s, &sprites::LOCK, left_of, top + 4, plain);
         }
     }
-    text(s, &ROW_ACTIVE, &fit(&ROW_ACTIVE, &r.ssid, left_of - 36), 32, top + 2, color::BLACK);
+    text(s, &ROW_ACTIVE, &fit_name(&ROW_ACTIVE, &r.ssid, left_of - 36), 32, top + 2, color::BLACK);
     let note_w = width(&TITLE, &r.note);
     if !r.note.is_empty() {
         text(s, &TITLE, &r.note, RIGHT + 1 - note_w, top + 18, color::SCAN_TEXT);
@@ -231,23 +242,26 @@ fn signal_bars(s: &mut Surface, x: i32, bars: u8) {
 /// The network card over `under`.
 pub fn card(under: Surface, c: &Card) -> Surface {
     let mut s = behind(under);
+    let tx = if c.lock { 67 } else { 56 };
+    // A hidden network's mark widens the tab, as far as the card is wide
+    let end = if c.ssid.ends_with(HIDDEN) { 202 } else { 120 };
+    let name = fit_name(&ROW_ACTIVE, &c.ssid, end - tx);
+    let tab = (tx + width(&ROW_ACTIVE, &name) + 4 - 50).max(74);
     // The tab, its top corners cut, and the frame it opens into
     for i in 0..4 {
         let inset = 3 - i;
-        s.rect(50 + inset, 7 + i, 74 - 2 * inset, 1, color::BLACK);
+        s.rect(50 + inset, 7 + i, tab - 2 * inset, 1, color::BLACK);
     }
-    s.rect(50, 11, 74, 15, color::BLACK);
+    s.rect(50, 11, tab, 15, color::BLACK);
     s.round_rect(50, 25, 156, 98, 3, color::WHITE);
     s.round_frame(50, 25, 156, 98, 3, color::BLACK);
     for (x, y) in [(50, 25), (51, 25), (52, 25), (50, 26), (51, 26), (52, 26), (50, 27), (51, 27)] {
         s.pixel(x, y, color::BLACK);
     }
-    let mut tx = 56;
     if c.lock {
         sprite(&mut s, &sprites::LOCK, 56, 11, |v| (v != 255).then_some(color::WHITE));
-        tx = 67;
     }
-    text(&mut s, &ROW_ACTIVE, &fit(&ROW_ACTIVE, &c.ssid, 120 - tx), tx, 8, color::WHITE);
+    text(&mut s, &ROW_ACTIVE, &name, tx, 8, color::WHITE);
     sprite(&mut s, &sprites::ROUTER, 61, 34, plain);
     text(&mut s, &TITLE, "Signal level:", 89, 28, color::SCAN_TEXT);
     signal_bars(&mut s, 139, c.bars);
@@ -281,7 +295,7 @@ pub fn dolphin(under: Surface, a: &Advice, more: bool) -> Surface {
     }
     s.round_frame(119, 24, 117, 89, 4, color::BLACK);
     sprite(&mut s, &sprites::ROUTER, 126, 31, plain);
-    text(&mut s, &ROW_ACTIVE, &fit(&ROW_ACTIVE, &a.ssid, 82), 149, 30, color::BLACK);
+    text(&mut s, &ROW_ACTIVE, &fit_name(&ROW_ACTIVE, &a.ssid, 82), 149, 30, color::BLACK);
     text(&mut s, &HELVB08, &fit(&HELVB08, &a.heading, 106), 125, 56, color::BLACK);
     let lines = font::wrap(&font::ascii(&a.body), 107, 4);
     for (i, line) in lines.iter().take(4).enumerate() {
@@ -381,6 +395,14 @@ pub mod tests {
             "design-dolphin",
             &dolphin(super::list(&rows, 0, 0, "Scanning", ""), &design_advice(), true),
         );
+    }
+
+    #[test]
+    fn a_long_hidden_name_is_cut_before_its_mark() {
+        let t = fit_name(&ROW_ACTIVE, "A_Very_Long_Network_Name (hidden)", 120);
+        assert!(t.ends_with(&format!("..{HIDDEN}")), "{t}");
+        assert!(width(&ROW_ACTIVE, &t) <= 120);
+        assert_eq!(fit_name(&ROW_ACTIVE, "Barn (hidden)", 120), "Barn (hidden)");
     }
 
     #[test]
