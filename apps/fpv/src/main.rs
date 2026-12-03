@@ -690,16 +690,27 @@ fn link_page(address: Option<&(String, std::net::Ipv4Addr)>, at: usize, count: u
         }
         right = x0 + n * scale + 12;
     }
-    let mut medium = stream::medium(interface).to_string();
-    if count > 1 {
-        medium = format!("{medium}, {} of {count}", at + 1);
-    }
-    let texts = vec![
+    let mut texts = vec![
         label(right, 12, "Scan to watch".into(), 0),
         label(right, 36, format!("{ip}:{}", stream::PORT), 1),
-        label(right, 52, medium, 1),
-        label(right, 76, watching, 1),
+        label(right, 52, stream::medium(interface).into(), 1),
     ];
+    let mut y = 76;
+    if count > 1 {
+        // Between chevrons, as a setting Left and Right change is, less the one past an end
+        use flipctl_app::{font::ROW, theme::metric::VALUE_SPACING};
+        let which = format!("{} of {count}", at + 1);
+        let x = right + i32::from(ROW.text_width("<")) + VALUE_SPACING;
+        if at > 0 {
+            texts.push(label(right, 68, "<".into(), 1));
+        }
+        if at + 1 < count {
+            texts.push(label(x + i32::from(ROW.text_width(&which)) + VALUE_SPACING, 68, ">".into(), 1));
+        }
+        texts.push(label(x, 68, which, 1));
+        y = 92;
+    }
+    texts.push(label(right, y, watching, 1));
     Page::canvas(flipctl_app::picture(&surface), texts)
 }
 
@@ -894,8 +905,8 @@ mod tests {
     #[test]
     fn the_link_page_is_drawn_only_in_tokens() {
         let allowed: Vec<u8> = theme::ALL_COLORS.iter().map(|(_, _, r, ..)| *r).collect();
-        let address = ("end0".to_string(), std::net::Ipv4Addr::new(192, 168, 100, 200));
-        let frame = flipctl_pages::shot(Still(Box::new(move || link_page(Some(&address), 0, 2, 1))), Status::default());
+        let address = ("flipusb0".to_string(), std::net::Ipv4Addr::new(169, 254, 0, 1));
+        let frame = flipctl_pages::shot(Still(Box::new(move || link_page(Some(&address), 1, 3, 1))), Status::default());
         if std::env::var_os("FPV_RENDER").is_some() {
             flipctl_app::render::save(std::path::Path::new("target/render/link.png"), &frame);
         }

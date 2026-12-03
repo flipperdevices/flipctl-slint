@@ -274,9 +274,13 @@ fn busy(conn: &mut TcpStream) -> io::Result<()> {
     conn.write_all(format!("HTTP/1.0 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).as_bytes())
 }
 
-/// The device's IPv4 addresses a viewer could use, with their interfaces: every interface
-/// that is up, but not loopback.
+/// The device's IPv4 addresses a viewer can reach, with their interfaces: those of an
+/// interface that is up, not loopback, with a neighbour in the address's subnet that has
+/// answered. An address nobody on its link uses, such as a USB one the PC took no lease
+/// for, is left out.
 pub fn addresses() -> Vec<(String, Ipv4Addr)> {
+    let arp = std::fs::read_to_string("/proc/net/arp").unwrap_or_default();
+    let neighbours = answered(&arp);
     let mut found = Vec::new();
     unsafe {
         let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -286,10 +290,13 @@ pub fn addresses() -> Vec<(String, Ipv4Addr)> {
         let mut at = list;
         while let Some(ifa) = at.as_ref() {
             let up = ifa.ifa_flags & libc::IFF_UP as u32 != 0 && ifa.ifa_flags & libc::IFF_LOOPBACK as u32 == 0;
-            if up && !ifa.ifa_addr.is_null() && i32::from((*ifa.ifa_addr).sa_family) == libc::AF_INET {
-                let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+            if up && !ifa.ifa_addr.is_null() && !ifa.ifa_netmask.is_null() && i32::from((*ifa.ifa_addr).sa_family) == libc::AF_INET {
+                let v4 = |sa: *const libc::sockaddr| u32::from_be((*(sa as *const libc::sockaddr_in)).sin_addr.s_addr);
+                let (address, mask) = (v4(ifa.ifa_addr), v4(ifa.ifa_netmask));
                 let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned();
-                found.push((name, Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr))));
+                if neighbours.iter().any(|(n, a)| *n == name && u32::from(*a) & mask == address & mask) {
+                    found.push((name, Ipv4Addr::from(address)));
+                }
             }
             at = ifa.ifa_next;
         }
@@ -298,10 +305,24 @@ pub fn addresses() -> Vec<(String, Ipv4Addr)> {
     found
 }
 
+/// The neighbours in /proc/net/arp that have answered, with their interfaces: ATF_COM in
+/// the flags, which a FAILED or INCOMPLETE entry lacks.
+fn answered(arp: &str) -> Vec<(&str, Ipv4Addr)> {
+    arp.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let flags = u32::from_str_radix(f.get(2)?.trim_start_matches("0x"), 16).ok()?;
+            (flags & 0x2 != 0).then_some((*f.get(5)?, f[0].parse().ok()?))
+        })
+        .collect()
+}
+
 /// What a person calls the interface an address is on.
 pub fn medium(interface: &str) -> &str {
     match interface {
         i if i.starts_with("end") || i.starts_with("eth") || i.starts_with("enp") => "Ethernet",
+        i if i.starts_with("flipusb") => "USB Ethernet",
         i if i.starts_with("usb") || i.starts_with("ncm") => "USB",
         i => i,
     }
@@ -323,6 +344,16 @@ mod tests {
         assert_eq!(path("GET / HTTP/1.0\r\n\r\n"), Some("/"));
         assert_eq!(path("POST / HTTP/1.1\r\n\r\n"), None);
         assert_eq!(path(""), None);
+    }
+
+    #[test]
+    fn only_neighbours_that_answered_count() {
+        let arp = "IP address       HW type     Flags       HW address            Mask     Device
+10.0.0.2         0x1         0x0         00:00:00:00:00:00     *        flipusb0
+169.254.212.154  0x1         0x2         00:00:00:00:00:00     *        flipusb0
+10.46.30.1       0x1         0x2         74:29:72:08:1a:c0     *        end0
+";
+        assert_eq!(answered(arp), vec![("flipusb0", Ipv4Addr::new(169, 254, 212, 154)), ("end0", Ipv4Addr::new(10, 46, 30, 1))]);
     }
 
     #[test]
