@@ -9,7 +9,7 @@ import { FlipperTheme } from "@theme";
 import { MenuBody, ListItem } from "list.slint";
 import { IdleBody, IdleLine } from "idle.slint";
 import { LogBody } from "log.slint";
-import { Modal } from "modal.slint";
+import { Modal, TextPageWindow } from "modal.slint";
 import { DetailBody, DetailRow } from "detail.slint";
 import { EthernetBody, EthLink, EthDetailRow } from "ethernet.slint";
 import { WifiBody, WifiRow, WifiNetRow, WifiDetailRow } from "wifi.slint";
@@ -110,6 +110,10 @@ export component Root inherits Window {
     // Set to open the menu as a submenu, e.g. "> Network". Empty for the main
     // menu, which anchors 3px higher and draws no trail.
     in property <string> breadcrumb;
+    // The main menu's first row as a card, and its two grey lines.
+    in property <bool> menu_head_card;
+    in property <string> menu_head_info;
+    in property <string> menu_head_right;
     // Which chevron on the selected toggle row is flashing: 0 none, 1 left, 2 right.
     in property <int> arrow_pressed;
 
@@ -243,6 +247,10 @@ export component Root inherits Window {
 
     // Blocking dialog over whatever screen is showing. Non-empty lines open it.
     in property <[string]> modal_lines;
+    // text_page_window, shown while its title is set.
+    in property <string> text_page_title;
+    in property <string> text_page_body;
+    in property <int> text_page_icon;
     in property <string> modal_left;
     in property <string> modal_right;
     in property <int> modal_pressed_slot: -1;
@@ -554,9 +562,18 @@ export component Root inherits Window {
         pressed_slot: root.menu_pressed_slot;
         breadcrumb: root.breadcrumb;
         arrow_pressed: root.arrow_pressed;
+        head_card: root.menu_head_card;
+        head_info: root.menu_head_info;
+        head_right: root.menu_head_right;
     }
 
     // Over everything, including the soft bar: the dialog owns both keys it shows.
+    if root.text_page_title != "": TextPageWindow {
+        title: root.text_page_title;
+        body: root.text_page_body;
+        icon: root.text_page_icon;
+    }
+
     if root.modal_lines.length > 0: Modal {
         lines: root.modal_lines;
         left_label: root.modal_left;

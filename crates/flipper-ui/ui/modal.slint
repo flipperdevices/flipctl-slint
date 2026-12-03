@@ -10,6 +10,7 @@
 // drawn; the middle three stay empty.
 import { FlipperTheme } from "@theme";
 import { SelectorFrame, SoftBar } from "frame.slint";
+import { MenuIcons } from "list.slint";
 
 export component Modal inherits Rectangle {
     in property <[string]> lines;
@@ -67,5 +68,84 @@ export component Modal inherits Rectangle {
     SoftBar {
         buttons: [root.left_label, "", "", "", root.right_label];
         pressed_slot: root.pressed_slot;
+    }
+}
+
+// text_page_window (Figma 6321:54883): grey header with a help icon and a title,
+// a body below, a solid 3px shadow. One body line, centred in the body.
+export component TextPageWindow inherits Rectangle {
+    in property <string> title;
+    in property <string> body;
+    // The opening row's icon number, as MenuIcons numbers them.
+    in property <int> icon;
+
+    width: 100%;
+    height: 100%;
+    background: FlipperTheme.white.with-alpha(FlipperTheme.overlay_alpha);
+
+    property <length> fx: FlipperTheme.text_page_x;
+    property <length> fy: FlipperTheme.text_page_y;
+    property <length> fw: FlipperTheme.text_page_w;
+    property <length> fh: FlipperTheme.text_page_h;
+
+    SelectorFrame {
+        x: root.fx + FlipperTheme.text_page_shadow;
+        y: root.fy + FlipperTheme.text_page_shadow;
+        frame_w: root.fw; frame_h: root.fh;
+        filled: true; stroke: false; shadow: false;
+        fill_color: FlipperTheme.black;
+        radius: FlipperTheme.box;
+    }
+    SelectorFrame {
+        x: root.fx; y: root.fy;
+        frame_w: root.fw; frame_h: root.fh;
+        filled: true; stroke: false; shadow: false;
+        fill_color: FlipperTheme.white;
+        radius: FlipperTheme.box;
+    }
+    SelectorFrame {
+        x: root.fx; y: root.fy;
+        frame_w: root.fw; frame_h: FlipperTheme.text_page_head_h;
+        filled: true; stroke: false; shadow: false;
+        fill_color: FlipperTheme.text_page_head;
+        radius: FlipperTheme.box;
+        round_bl: false; round_br: false;
+    }
+    SelectorFrame {
+        x: root.fx; y: root.fy;
+        frame_w: root.fw; frame_h: root.fh;
+        filled: false; stroke: true; shadow: false;
+        stroke_color: FlipperTheme.black;
+        radius: FlipperTheme.box;
+    }
+
+    Image {
+        x: root.fx + FlipperTheme.text_page_icon_x;
+        y: root.fy + FlipperTheme.text_page_icon_y;
+        width: 14px;
+        height: 14px;
+        source-clip-x: 0;
+        source-clip-y: 0;
+        source-clip-width: 14;
+        source-clip-height: 14;
+        source: MenuIcons.of(root.icon);
+        colorize: FlipperTheme.black;
+    }
+    Text {
+        x: root.fx + FlipperTheme.text_page_title_x;
+        y: root.fy + FlipperTheme.text_page_title_y;
+        text: root.title;
+        font-size: 16px;
+        font-family: "HaxrCorp 4090";
+        color: FlipperTheme.black;
+    }
+    Text {
+        x: root.fx + Math.floor((root.fw - (self.width - 1px)) / 2 / 1px) * 1px;
+        y: root.fy + FlipperTheme.text_page_head_h
+            + Math.floor((root.fh - FlipperTheme.text_page_head_h - FlipperTheme.modal_line_h) / 2 / 1px) * 1px;
+        text: root.body;
+        font-size: 16px;
+        font-family: "HaxrCorp 4090";
+        color: FlipperTheme.black;
     }
 }

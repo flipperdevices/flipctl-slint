@@ -8,6 +8,34 @@ import { SelectorFrame, SoftBar } from "frame.slint";
 import { StatusBar, PanelStatus } from "statusbar.slint";
 import { SplitText } from "dropdown.slint";
 
+// A menu row's icon by number, shared with the windows a row opens.
+export global MenuIcons {
+    public pure function of(i: int) -> image {
+        return i == 1 ? @image-url("../assets/icons/desktop_computer.png")
+        : i == 2 ? @image-url("../assets/icons/flipper_os.png")
+        : i == 3 ? @image-url("../assets/icons/apps_animated.png")
+        : i == 4 ? @image-url("../assets/icons/files_animated.png")
+        : i == 5 ? @image-url("../assets/icons/network_animated.png")
+        : i == 6 ? @image-url("../assets/icons/testing_animated.png")
+        : i == 7 ? @image-url("../assets/icons/settings_animated.png")
+        // Network submenu.
+        : i == 9 ? @image-url("../assets/icons/airplane_mode_animated.png")
+        : i == 10 ? @image-url("../assets/icons/info_icon.png")
+        : i == 11 ? @image-url("../assets/icons/modem_5g.png")
+        : i == 12 ? @image-url("../assets/icons/wifi.png")
+        : i == 13 ? @image-url("../assets/icons/ethernet.png")
+        // A folder in the Apps list without an icon of its own.
+        : i == 14 ? @image-url("../assets/icons/folder.png")
+        // Settings categories (Figma 6553:228879).
+        : i == 15 ? @image-url("../assets/icons/display.png")
+        : i == 16 ? @image-url("../assets/icons/power_settings.png")
+        : i == 17 ? @image-url("../assets/icons/haptics_leds.png")
+        : i == 18 ? @image-url("../assets/icons/system_chip.png")
+        : i == 19 ? @image-url("../assets/icons/about.png")
+        : @image-url("../assets/icons/media.png");
+    }
+}
+
 export struct ListItem {
     label: string,
     // A short word about the row, drawn right after the label in the status tone: the
@@ -212,27 +240,15 @@ component MenuLine inherits Rectangle {
         source-clip-width: 14;
         source-clip-height: 14;
         source: root.has_picture ? root.picture
-            : root.icon == 1 ? @image-url("../assets/icons/desktop_computer.png")
-            : root.icon == 2 ? @image-url("../assets/icons/flipper_os.png")
-            : root.icon == 3 ? @image-url("../assets/icons/apps_animated.png")
-            : root.icon == 4 ? @image-url("../assets/icons/files_animated.png")
-            : root.icon == 5 ? @image-url("../assets/icons/network_animated.png")
-            : root.icon == 6 ? @image-url("../assets/icons/testing_animated.png")
-            : root.icon == 7 ? @image-url("../assets/icons/settings_animated.png")
-            // Network submenu.
-            : root.icon == 9 ? @image-url("../assets/icons/airplane_mode_animated.png")
-            : root.icon == 10 ? @image-url("../assets/icons/info_icon.png")
-            : root.icon == 11 ? @image-url("../assets/icons/modem_5g.png")
-            : root.icon == 12 ? @image-url("../assets/icons/wifi.png")
-            : root.icon == 13 ? @image-url("../assets/icons/ethernet.png")
-            // A folder in the Apps list without an icon of its own.
-            : root.icon == 14 ? @image-url("../assets/icons/folder.png")
-            : @image-url("../assets/icons/media.png");
+            : MenuIcons.of(root.icon);
         colorize: root.content;
     }
 
     label_ref := Text {
-        x: FlipperTheme.icon_pad + 14px + FlipperTheme.icon_text_gap;
+        // A row with no icon starts where the icon would (Figma 6553:229485).
+        x: root.icon > 0 || root.has_picture
+            ? FlipperTheme.icon_pad + 14px + FlipperTheme.icon_text_gap
+            : FlipperTheme.icon_pad;
         y: root.active
             ? FlipperTheme.text_draw_y - 1px
             : FlipperTheme.text_draw_y;
@@ -317,6 +333,49 @@ component MenuLine inherits Rectangle {
     }
 }
 
+// The main menu's first row, a menu line twice as tall (Figma 7047:240431): the
+// usual icon and label, and a grey line under the label.
+component HeadLine inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <string> info;
+    in property <bool> selected;
+    in property <bool> pressed;
+    property <color> content: root.pressed ? FlipperTheme.white : FlipperTheme.black;
+
+    background: transparent;
+
+    Image {
+        x: FlipperTheme.icon_pad;
+        y: FlipperTheme.head_icon_y;
+        width: 14px;
+        height: 14px;
+        source-clip-x: 0;
+        source-clip-y: 0;
+        source-clip-width: 14;
+        source-clip-height: 14;
+        source: root.icon;
+        colorize: root.content;
+    }
+    Text {
+        x: FlipperTheme.icon_pad + 14px + FlipperTheme.icon_text_gap;
+        // Busy9px sits a pixel lower than Born2bSporty, as on any menu line.
+        y: root.selected ? FlipperTheme.head_name_y : FlipperTheme.head_name_y + 1px;
+        text: root.label;
+        font-size: 16px;
+        font-family: root.selected ? "Born2bSportyV2" : "Busy9px";
+        color: root.content;
+    }
+    Text {
+        x: FlipperTheme.icon_pad + 14px + FlipperTheme.icon_text_gap;
+        y: FlipperTheme.head_info_y;
+        text: root.info;
+        font-size: 16px;
+        font-family: "HaxrCorp 4090";
+        color: root.pressed ? FlipperTheme.white : FlipperTheme.scan_text;
+    }
+}
+
 export component MenuBody inherits Rectangle {
     width: 100%;
     height: 100%;
@@ -325,6 +384,18 @@ export component MenuBody inherits Rectangle {
     in property <int> selected;
     // First visible row. Seven items in a five-row viewport, so the list scrolls.
     in property <int> scroll;
+    // Row 0 drawn as a card, with these two grey lines; shown at the top only.
+    in property <bool> head_card;
+    in property <string> head_info;
+    in property <string> head_right;
+    // How much lower every row after the tall first one sits while it is in view.
+    property <length> head_extra: root.head_card && root.scroll == 0
+        ? FlipperTheme.head_row_h - FlipperTheme.menu_line_h
+        : 0;
+    property <length> sel_h: root.on_head
+        ? FlipperTheme.head_row_h + FlipperTheme.selector_h - FlipperTheme.menu_line_h
+        : FlipperTheme.selector_h;
+    property <bool> on_head: root.head_card && root.selected == 0;
     in property <int> tick;
     in property <bool> pressed;
     in property <int> battery: PanelStatus.battery;
@@ -356,6 +427,7 @@ export component MenuBody inherits Rectangle {
 
     property <length> selector_y: root.container_y
         + (root.selected - root.scroll) * (FlipperTheme.menu_line_h + 1px)
+        + (root.selected > 0 ? root.head_extra : 0)
         + FlipperTheme.selector_y_offset;
     // The selector is narrower when the scrollbar is present, so it does not run
     // under it.
@@ -403,7 +475,7 @@ export component MenuBody inherits Rectangle {
         x: FlipperTheme.selector_x;
         y: root.selector_y;
         frame_w: root.selector_w;
-        frame_h: FlipperTheme.selector_h;
+        frame_h: root.sel_h;
         filled: true;
         stroke: false;
     }
@@ -412,7 +484,7 @@ export component MenuBody inherits Rectangle {
         x: FlipperTheme.selector_x;
         y: root.selector_y;
         width: root.selector_w;
-        height: FlipperTheme.selector_h;
+        height: root.sel_h;
         border-radius: FlipperTheme.menu;
         background: FlipperTheme.black;
     }
@@ -425,13 +497,26 @@ export component MenuBody inherits Rectangle {
     for item[i] in root.items: Rectangle {
         x: FlipperTheme.list_container_x;
         y: root.container_y
-            + (i - root.scroll) * (FlipperTheme.menu_line_h + 1px);
-        width: FlipperTheme.list_container_w;
-        height: FlipperTheme.menu_line_h;
+            + (i - root.scroll) * (FlipperTheme.menu_line_h + 1px)
+            + (i > 0 ? root.head_extra : 0);
+        // As wide as the selector, so the status ends 5px inside its frame (Figma)
+        width: root.selector_w;
+        height: root.head_card && i == 0 ? FlipperTheme.head_row_h : FlipperTheme.menu_line_h;
         background: transparent;
         visible: i >= root.scroll && i < root.scroll + FlipperTheme.list_visible_rows;
 
+        if root.head_card && i == 0: HeadLine {
+            width: parent.width;
+            height: parent.height;
+            icon: MenuIcons.of(item.icon);
+            label: item.label;
+            info: root.head_info;
+            selected: i == root.selected;
+            pressed: i == root.selected && root.pressed;
+        }
+
         MenuLine {
+            visible: !(root.head_card && i == 0);
             width: parent.width;
             label: item.label;
             tag: item.tag;
@@ -482,7 +567,7 @@ export component MenuBody inherits Rectangle {
         x: FlipperTheme.selector_x;
         y: root.selector_y;
         width: root.selector_w;
-        height: FlipperTheme.selector_h;
+        height: root.sel_h;
         border-width: 1px;
         border-radius: FlipperTheme.menu;
         border-color: FlipperTheme.black;
@@ -492,7 +577,7 @@ export component MenuBody inherits Rectangle {
         x: FlipperTheme.selector_x;
         y: root.selector_y;
         frame_w: root.selector_w;
-        frame_h: FlipperTheme.selector_h;
+        frame_h: root.sel_h;
         filled: false;
         stroke: true;
     }
