@@ -5675,12 +5675,15 @@ fn panel(
         }};
     }
 
-    // Flip a toggle row. Debug Mode adds or drops Testing in the main menu, so each
-    // level of the stack is pointed back at the row it had selected.
+    // Flip a toggle row. Debug Mode adds or drops rows above it and in the main menu,
+    // so each level of the stack, the open one included, is pointed back at the row
+    // it had selected.
     macro_rules! toggle {
         ($row:expr) => {{
             match $row.act {
                 demo::Act::DebugMode => {
+                    let top = stack.last_mut().unwrap();
+                    (top.1, top.2) = (selected, scroll);
                     let held: Vec<_> = stack
                         .iter()
                         .map(|(menu, sel, _)| demo::rows(menu).get(*sel as usize).copied())
@@ -5698,6 +5701,7 @@ fn panel(
                             *scroll = (*scroll + moved).max(0);
                         }
                     }
+                    (_, selected, scroll) = *stack.last().unwrap();
                     demo::apply_menu(&screen, stack.last().unwrap().0, &net_now);
                 }
                 _ => {
