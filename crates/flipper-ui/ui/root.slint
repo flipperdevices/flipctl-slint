@@ -97,6 +97,19 @@ export component Root inherits Window {
     in property <int> scroll;
     in property <int> total;
     in property <int> tick;
+    in property <bool> idle_anim;
+    in property <bool> idle_mascot;
+    in property <string> idle_joke;
+    in property <string> idle_joke_sub;
+    in property <bool> idle_talk;
+    in property <string> idle_joke_typed;
+    in property <string> idle_joke_sub_typed;
+    in property <bool> idle_mouth;
+    in property <int> idle_anim_frame;
+    in property <int> idle_anim_x;
+    in property <int> idle_anim_y;
+    in property <int> idle_anim_w;
+    in property <int> idle_anim_h;
     // An app that has been started and has not drawn yet. The screen it was opened
     // from stays underneath a wash with the spinner over it, so a second of an
     // interpreter starting reads as the machine working rather than as a screen that
@@ -286,6 +299,20 @@ export component Root inherits Window {
         link_offset: root.link_offset;
         buttons: root.idle_buttons;
         pressed_slot: root.idle_pressed_slot;
+        anim: root.idle_anim;
+        profile_desktop: root.idle_anim;
+        mascot: root.idle_mascot;
+        joke: root.idle_joke;
+        joke_sub: root.idle_joke_sub;
+        talk: root.idle_talk;
+        joke_typed: root.idle_joke_typed;
+        joke_sub_typed: root.idle_joke_sub_typed;
+        mouth: root.idle_mouth;
+        anim_frame: root.idle_anim_frame;
+        anim_x: root.idle_anim_x;
+        anim_y: root.idle_anim_y;
+        anim_w: root.idle_anim_w;
+        anim_h: root.idle_anim_h;
     }
 
     // The app list and an app's form are both lists of label/value rows, so they

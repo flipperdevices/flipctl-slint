@@ -3,6 +3,8 @@
 //! Three consumers: flipperos-installer (size-critical, maskrom-loaded),
 //! flipper-boot-menu (Falcon initramfs) and flipctl, the system launcher.
 
+pub mod anim;
+pub mod mascot;
 pub mod app;
 pub mod battery;
 pub mod boot;

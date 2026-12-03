@@ -628,6 +628,14 @@ times `voltage_now` of `bq257xx-charger`, read every second, but only while the 
 screen is up. The charger announces no current either, so it has to be polled; two
 reads a second, against the gauge's one for `power_avg`, and with no averaging.
 
+## The home screen, 2026-12-03
+
+Not in the prototype (Figma 7048:240517). The idle screen shows two framed widgets on
+the right, CPU Temp and Power flow; desktop.js's readouts, profile, hostname and
+addresses are hidden (`IdleBody.classic`), to move elsewhere. Under the Desktop
+profile it also loops `assets/animations/linux_home_screen_animation`, a strip with a
+position and a timeline that `tools/anim-to-strip.py` makes.
+
 ## The idle screen's addresses, revisited 2026-10-01
 
 `drawEthCard` gives each interface a two-line card, one IPv4 and one IPv6, and the

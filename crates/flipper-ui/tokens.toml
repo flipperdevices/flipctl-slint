@@ -66,6 +66,12 @@ sw_bar_deep = "#6e6e6e"   # TITLE_BAR_BG_DEFAULT
 dialog_body   = "#666666"   # keyboard_test.js discard-modal body line
 field_label   = "#6d6d6d"   # desktop.js field labels: Temperature, Hostname:, IPv4:
 
+# The home screen's widget frames (Figma 7048:240517).
+widget_stroke = "#e1e1e1"
+# The home screen's booted-profile bar under the status bar, and its icon and name.
+profile_bar      = "#eeeeee"
+profile_bar_text = "#696969"
+
 # Status bar defaults. Callers may override the triple; Desktop passes
 # bg = eee / fg = black.
 bar_bg        = "#000000"
@@ -95,6 +101,27 @@ pad_left            = 4     # ui.js PAD_LEFT, status bar and simple-list text
 scrollbar_w         = 3     # ui.js SCROLLBAR_W
 
 status_bar_h        = 13    # ui.js STATUS_BAR_H
+# Home screen widgets, Figma 7048:240517: two 82x36 frames down the right side.
+widget_x            = 165
+widget_y            = 34
+widget_w            = 82
+widget_h            = 36
+widget_pitch        = 38
+widget_text_x       = 24
+# Booted-profile bar, Figma 7049:240834: 13 tall under the status bar, its right edge
+# a stair; the name ends 13 short of the bar's end.
+profile_bar_h       = 13
+profile_bar_pad_r   = 13
+profile_icon_x      = 3
+profile_icon_y      = 2
+profile_text_x      = 16
+# Minimal's home screen, Figma 7049:241198: the dolphin and its speech bubble.
+mascot_y            = 31
+bubble_x            = 140
+bubble_tail_y       = 77    # first row of the tail's diagonal, level with the mouth
+bubble_pad_x        = 8
+bubble_pad_y        = 5
+bubble_line_h       = 12
 status_pad_top      = 3     # ui.js STATUS_BAR_PAD_TOP
 
 item_h              = 12    # ui.js ITEM_H, plain simple-list row

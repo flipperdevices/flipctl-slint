@@ -6,7 +6,7 @@
 // mid-grey for text rather than for a divider.
 import { FlipperTheme } from "@theme";
 import { StatusBar, PanelStatus } from "statusbar.slint";
-import { SoftBar } from "frame.slint";
+import { SoftBar, SelectorFrame } from "frame.slint";
 
 // One line of the address list. An interface's first line carries its name, the
 // lines under it one more address each. `y` comes from Rust, from the top of the
@@ -141,6 +141,34 @@ component EthLine inherits Rectangle {
     }
 }
 
+// A home-screen widget (Figma 7048:240517): a pale chamfered frame, an icon, a grey
+// label and the value under it. Offsets differ a pixel between the two widgets in
+// Figma, so each is passed in.
+component Widget inherits Rectangle {
+    in property <string> label;
+    in property <length> label_y;
+    width: FlipperTheme.widget_w + 1px;
+    height: FlipperTheme.widget_h + 1px;
+    background: transparent;
+
+    SelectorFrame {
+        frame_w: FlipperTheme.widget_w;
+        frame_h: FlipperTheme.widget_h;
+        filled: true;
+        fill_color: FlipperTheme.white;
+        stroke: true;
+        shadow: false;
+        stroke_color: FlipperTheme.widget_stroke;
+    }
+    Text {
+        x: FlipperTheme.widget_text_x;
+        y: root.label_y;
+        text: root.label;
+        color: FlipperTheme.field_label;
+    }
+    @children
+}
+
 export component IdleBody inherits Rectangle {
     width: 100%;
     height: 100%;
@@ -173,6 +201,25 @@ export component IdleBody inherits Rectangle {
     in property <length> link_offset;
     in property <[string]> buttons;
     in property <int> pressed_slot: -1;
+    // The Desktop profile's looping computer: a strip frame at (anim_x, anim_y).
+    in property <bool> anim;
+    // Minimal's dolphin and what it says, in place of everything else on the screen.
+    in property <bool> mascot;
+    in property <string> joke;
+    in property <string> joke_sub;
+    // The bubble is up; what of joke / joke_sub is typed so far; the mouth is open.
+    in property <bool> talk;
+    in property <string> joke_typed;
+    in property <string> joke_sub_typed;
+    in property <bool> mouth;
+    property <length> widget_top: FlipperTheme.widget_y;
+    // The booted profile is a Desktop one: its bar wears the computer icon.
+    in property <bool> profile_desktop;
+    in property <int> anim_frame;
+    in property <int> anim_x;
+    in property <int> anim_y;
+    in property <int> anim_w;
+    in property <int> anim_h;
 
     property <length> bar: FlipperTheme.status_bar_h;
     // What the missing profile row leaves behind: the same 14px the rules are spaced
@@ -196,137 +243,332 @@ export component IdleBody inherits Rectangle {
         modem_quality: root.modem_quality;
     }
 
-    // Three full-width rules: below the readouts, between the profile and
-    // hostname rows, and below the hostname.
-    Rectangle {
-        x: 0; y: root.bar + 34px; width: parent.width; height: 1px;
-        background: FlipperTheme.divider;
-    }
-    if root.has_profile: Rectangle {
-        x: 0; y: root.bar + 48px; width: parent.width; height: 1px;
-        background: FlipperTheme.divider;
-    }
-    Rectangle {
-        x: 0; y: root.bar + 62px - root.lift; width: parent.width; height: 1px;
-        background: FlipperTheme.divider;
-    }
-
-    // Battery temperature: label at x57, glyph at x36. The glyph is 9x16 and sits
-    // 14px below the bar; the CPU and power glyphs sit one pixel lower so all
-    // three bottom-align.
-    //
-    // The glyph goes with the battery. A machine on the mains has none to read, and a
-    // battery drawn beside no number reads as a pack at zero rather than as an absent
-    // one; the CPU keeps its own reading either way, so the label stays.
+    // The old desktop.js readouts, profile, hostname and addresses: off for now, kept
+    // to move elsewhere (home screen rework, Figma 7048:240517).
+    in property <bool> classic: false;
     property <bool> has_battery: root.battery >= 0;
-    Text {
-        x: FlipperTheme.temp_label_x; y: root.bar + 3px;
-        text: "Temperature";
-        color: FlipperTheme.field_label;
-    }
-    if root.has_battery: Image {
-        x: FlipperTheme.battery_icon_x; y: root.bar + 14px; width: 9px; height: 16px;
-        source: @image-url("../assets/icons/battery_vertical.png");
-        colorize: FlipperTheme.black;
-    }
-    // Deliberate divergence from the prototype.
-    //
-    // drawThermalCard centres each reading on its own icon
-    // (`textY = iconY + floor((icon.h - 7) / 2) - 1`), and because the battery
-    // glyph is 9x16 at y+14 while the CPU's is 15x15 at y+15, that lands the two
-    // numbers one pixel apart. The icons bottom-align, so the offset reads as a
-    // misalignment rather than as intent. Both readings sit level here: +4 against
-    // the battery icon and +3 against the CPU's puts both cap rows on 33..39.
-    if root.has_battery: Reading {
-        x: FlipperTheme.battery_icon_x + 9px + FlipperTheme.readout_gap;
-        y: root.bar + 14px + 4px;
-        tenths: root.battery_temp;
-        known: root.battery_temp != -32768;
-    }
-
-    Image {
-        x: FlipperTheme.cpu_icon_x; y: root.bar + 15px; width: 15px; height: 15px;
-        source: @image-url("../assets/icons/cpu_15px.png");
-        colorize: FlipperTheme.black;
-    }
-    cpu := Reading {
-        x: FlipperTheme.cpu_icon_x + 15px + FlipperTheme.readout_gap;
-        y: root.bar + 15px + 3px;
-        tenths: root.cpu_temp;
-        known: root.cpu_temp != -32768;
-    }
-
-    // Power flow. desktop.js places this icon a fixed 34px past where the CPU
-    // reading ends, so the gap holds however wide the number is.
-    Text {
-        x: FlipperTheme.power_label_x; y: root.bar + 3px;
-        text: "Power flow";
-        color: FlipperTheme.field_label;
-    }
-    // Fixed, not derived from the reading's width: see tokens.toml. A digit-width
-    // change would otherwise slide the whole power block sideways.
     property <length> power_x: FlipperTheme.power_icon_x;
-    Image {
-        x: root.power_x; y: root.bar + 15px; width: 14px; height: 15px;
-        source: @image-url("../assets/icons/power_usage.png");
-        colorize: FlipperTheme.black;
-    }
-    if root.power_mw != -32768: Text {
-        x: root.power_x + 14px + FlipperTheme.readout_gap;
-        y: root.bar + 15px + 3px;
-        // Sign convention from drawPowerCard: + into the battery, - out of it,
-        // and a leading space at zero so the column does not jitter as it crosses.
-        // Two decimals, as drawPowerCard's toFixed(2) gives. The hundredths need
-        // a leading zero: 20mW is "0.02", not "0.2".
-        property <int> mw: Math.abs(root.power_mw);
-        property <int> hundredths: Math.round(Math.mod(self.mw, 1000) / 10);
-        text: (root.power_mw > 0 ? "+" : (root.power_mw < 0 ? "-" : " "))
-            + Math.floor(self.mw / 1000)
-            + "."
-            + (self.hundredths < 10 ? "0" : "")
-            + self.hundredths
-            + " W";
-        color: FlipperTheme.black;
-    }
-
-    // Profile and hostname rows, each a centred label/value pair.
-    if root.has_profile: CentredPair {
-        x: 0; y: root.bar + 36px; width: parent.width;
-        label: "Profile:";
-        value: root.profile;
-    }
-    CentredPair {
-        x: 0; y: root.bar + 49px - root.lift; width: parent.width;
-        label: "Hostname:";
-        value: root.hostname;
-        label_dy: 1px;
-        value_dy: 1px;
-    }
-
-    // One line per address. Only the lines wholly inside the room are drawn, and the
-    // keys move the window. A card's first line is drawEthCard's name, label and
-    // address; the lines under it are its second line, once per address after the
-    // first. A divergence: drawEthCard has one IPv4 and one IPv6 line per card, drawn
-    // whether or not the address exists.
-    for line in root.links: Rectangle {
-        x: 0;
-        y: root.links_y + line.y - root.link_offset;
-        width: parent.width;
-        height: FlipperTheme.idle_line_h;
+    if root.classic: Rectangle {
+        width: 100%;
+        height: 100%;
         background: transparent;
-        visible: line.y >= root.link_offset
-            && line.y + FlipperTheme.idle_line_h - root.link_offset <= root.links_h;
-        if line.name != "": EthLine {
-            x: 0; y: 0; width: parent.width;
-            name: line.name;
-            label: line.label;
-            value: line.value;
+
+        // Three full-width rules: below the readouts, between the profile and
+        // hostname rows, and below the hostname.
+        Rectangle {
+            x: 0; y: root.bar + 34px; width: parent.width; height: 1px;
+            background: FlipperTheme.divider;
         }
-        if line.name == "": CentredPair {
-            x: 0; y: 0; width: parent.width;
-            label: line.label;
-            value: line.value;
-            gap: 3px;
+        if root.has_profile: Rectangle {
+            x: 0; y: root.bar + 48px; width: parent.width; height: 1px;
+            background: FlipperTheme.divider;
+        }
+        Rectangle {
+            x: 0; y: root.bar + 62px - root.lift; width: parent.width; height: 1px;
+            background: FlipperTheme.divider;
+        }
+
+        // Battery temperature: label at x57, glyph at x36. The glyph is 9x16 and sits
+        // 14px below the bar; the CPU and power glyphs sit one pixel lower so all
+        // three bottom-align.
+        //
+        // The glyph goes with the battery. A machine on the mains has none to read, and a
+        // battery drawn beside no number reads as a pack at zero rather than as an absent
+        // one; the CPU keeps its own reading either way, so the label stays.
+        Text {
+            x: FlipperTheme.temp_label_x; y: root.bar + 3px;
+            text: "Temperature";
+            color: FlipperTheme.field_label;
+        }
+        if root.has_battery: Image {
+            x: FlipperTheme.battery_icon_x; y: root.bar + 14px; width: 9px; height: 16px;
+            source: @image-url("../assets/icons/battery_vertical.png");
+            colorize: FlipperTheme.black;
+        }
+        // Deliberate divergence from the prototype.
+        //
+        // drawThermalCard centres each reading on its own icon
+        // (`textY = iconY + floor((icon.h - 7) / 2) - 1`), and because the battery
+        // glyph is 9x16 at y+14 while the CPU's is 15x15 at y+15, that lands the two
+        // numbers one pixel apart. The icons bottom-align, so the offset reads as a
+        // misalignment rather than as intent. Both readings sit level here: +4 against
+        // the battery icon and +3 against the CPU's puts both cap rows on 33..39.
+        if root.has_battery: Reading {
+            x: FlipperTheme.battery_icon_x + 9px + FlipperTheme.readout_gap;
+            y: root.bar + 14px + 4px;
+            tenths: root.battery_temp;
+            known: root.battery_temp != -32768;
+        }
+
+        Image {
+            x: FlipperTheme.cpu_icon_x; y: root.bar + 15px; width: 15px; height: 15px;
+            source: @image-url("../assets/icons/cpu_15px.png");
+            colorize: FlipperTheme.black;
+        }
+        cpu := Reading {
+            x: FlipperTheme.cpu_icon_x + 15px + FlipperTheme.readout_gap;
+            y: root.bar + 15px + 3px;
+            tenths: root.cpu_temp;
+            known: root.cpu_temp != -32768;
+        }
+
+        // Power flow. desktop.js places this icon a fixed 34px past where the CPU
+        // reading ends, so the gap holds however wide the number is.
+        Text {
+            x: FlipperTheme.power_label_x; y: root.bar + 3px;
+            text: "Power flow";
+            color: FlipperTheme.field_label;
+        }
+        // Fixed, not derived from the reading's width: see tokens.toml. A digit-width
+        // change would otherwise slide the whole power block sideways.
+        Image {
+            x: root.power_x; y: root.bar + 15px; width: 14px; height: 15px;
+            source: @image-url("../assets/icons/power_usage.png");
+            colorize: FlipperTheme.black;
+        }
+        if root.power_mw != -32768: Text {
+            x: root.power_x + 14px + FlipperTheme.readout_gap;
+            y: root.bar + 15px + 3px;
+            // Sign convention from drawPowerCard: + into the battery, - out of it,
+            // and a leading space at zero so the column does not jitter as it crosses.
+            // Two decimals, as drawPowerCard's toFixed(2) gives. The hundredths need
+            // a leading zero: 20mW is "0.02", not "0.2".
+            property <int> mw: Math.abs(root.power_mw);
+            property <int> hundredths: Math.round(Math.mod(self.mw, 1000) / 10);
+            text: (root.power_mw > 0 ? "+" : (root.power_mw < 0 ? "-" : " "))
+                + Math.floor(self.mw / 1000)
+                + "."
+                + (self.hundredths < 10 ? "0" : "")
+                + self.hundredths
+                + " W";
+            color: FlipperTheme.black;
+        }
+
+        // Profile and hostname rows, each a centred label/value pair.
+        if root.has_profile: CentredPair {
+            x: 0; y: root.bar + 36px; width: parent.width;
+            label: "Profile:";
+            value: root.profile;
+        }
+        CentredPair {
+            x: 0; y: root.bar + 49px - root.lift; width: parent.width;
+            label: "Hostname:";
+            value: root.hostname;
+            label_dy: 1px;
+            value_dy: 1px;
+        }
+
+        // One line per address. Only the lines wholly inside the room are drawn, and the
+        // keys move the window. A card's first line is drawEthCard's name, label and
+        // address; the lines under it are its second line, once per address after the
+        // first. A divergence: drawEthCard has one IPv4 and one IPv6 line per card, drawn
+        // whether or not the address exists.
+        for line in root.links: Rectangle {
+            x: 0;
+            y: root.links_y + line.y - root.link_offset;
+            width: parent.width;
+            height: FlipperTheme.idle_line_h;
+            background: transparent;
+            visible: line.y >= root.link_offset
+                && line.y + FlipperTheme.idle_line_h - root.link_offset <= root.links_h;
+            if line.name != "": EthLine {
+                x: 0; y: 0; width: parent.width;
+                name: line.name;
+                label: line.label;
+                value: line.value;
+            }
+            if line.name == "": CentredPair {
+                x: 0; y: 0; width: parent.width;
+                label: line.label;
+                value: line.value;
+                gap: 3px;
+            }
+        }
+    }
+
+    // Under the widgets; its frames leave their area blank.
+    if root.anim: Image {
+        x: root.anim_x * 1px;
+        y: root.anim_y * 1px;
+        width: root.anim_w * 1px;
+        height: root.anim_h * 1px;
+        source: @image-url("../assets/animations/linux_home_screen_animation/linux_home_screen_animation_strip.png");
+        source-clip-x: 0;
+        source-clip-y: root.anim_frame * root.anim_h;
+        source-clip-width: root.anim_w;
+        source-clip-height: root.anim_h;
+        image-rendering: pixelated;
+    }
+
+    // Minimal's sea, under the profile bar, the widgets and the dolphin.
+    if root.mascot: Image {
+        x: 0;
+        y: 0;
+        source: @image-url("../assets/mascot/sea.png");
+    }
+
+    // The booted profile under the status bar (Figma 7049:240834): its icon and name
+    // on a grey bar whose right end steps in, as wide as the name.
+    if root.has_profile && root.profile != "": Rectangle {
+        x: 0;
+        y: root.bar;
+        width: parent.width;
+        height: FlipperTheme.profile_bar_h;
+        background: transparent;
+        name_ref := Text {
+            visible: false;
+            text: root.profile;
+        }
+        property <length> end: FlipperTheme.profile_text_x + (name_ref.width - 1px)
+            + FlipperTheme.profile_bar_pad_r;
+        // How far each row stops short of `end`, top to bottom.
+        for cut[i] in [0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 8]: Rectangle {
+            x: 0;
+            y: i * 1px;
+            width: parent.end - cut * 1px;
+            height: 1px;
+            background: FlipperTheme.profile_bar;
+        }
+        if root.profile_desktop: Image {
+            x: FlipperTheme.profile_icon_x;
+            y: FlipperTheme.profile_icon_y;
+            width: 10px;
+            height: 8px;
+            source: @image-url("../assets/icons/desktop_8px.png");
+            colorize: FlipperTheme.profile_bar_text;
+        }
+        if root.mascot: Image {
+            x: FlipperTheme.profile_icon_x;
+            y: FlipperTheme.profile_icon_y;
+            width: 10px;
+            height: 8px;
+            source: @image-url("../assets/icons/minimal_small.png");
+            colorize: FlipperTheme.profile_bar_text;
+        }
+        Text {
+            x: FlipperTheme.profile_text_x;
+            y: 0;
+            text: root.profile;
+            color: FlipperTheme.profile_bar_text;
+        }
+    }
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: transparent;
+
+        // CPU temperature.
+        Widget {
+            x: FlipperTheme.widget_x;
+            y: root.widget_top;
+            label: "CPU Temp";
+            label_y: 7px;
+            Image {
+                x: 5px; y: 11px; width: 15px; height: 15px;
+                source: @image-url("../assets/icons/cpu_15px.png");
+                colorize: FlipperTheme.black;
+            }
+            Reading {
+                x: FlipperTheme.widget_text_x;
+                y: 18px;
+                tenths: root.cpu_temp;
+                known: root.cpu_temp != -32768;
+            }
+        }
+
+        // Power flow, signed as before: + into the battery, - out of it.
+        Widget {
+            x: FlipperTheme.widget_x;
+            y: root.widget_top + FlipperTheme.widget_pitch;
+            label: "Power usage";
+            label_y: 6px;
+            Image {
+                x: 6px; y: 10px; width: 14px; height: 15px;
+                source: @image-url("../assets/icons/power_usage.png");
+                colorize: FlipperTheme.black;
+            }
+            if root.power_mw != -32768: Text {
+                x: FlipperTheme.widget_text_x;
+                y: 17px;
+                property <int> mw: Math.abs(root.power_mw);
+                property <int> hundredths: Math.round(Math.mod(self.mw, 1000) / 10);
+                text: (root.power_mw > 0 ? "+" : (root.power_mw < 0 ? "-" : " "))
+                    + Math.floor(self.mw / 1000)
+                    + "."
+                    + (self.hundredths < 10 ? "0" : "")
+                    + self.hundredths
+                    + " W";
+                color: FlipperTheme.black;
+            }
+        }
+    }
+
+    // Minimal (Figma 7049:241198): the dolphin, and a bubble from its mouth.
+    // Frame 0 mouth shut, frame 1 open.
+    if root.mascot: Image {
+        x: 0;
+        y: FlipperTheme.mascot_y;
+        width: 136px;
+        height: 113px;
+        source: @image-url("../assets/mascot/dolphin_strip.png");
+        source-clip-y: root.mouth ? 113 : 0;
+        source-clip-width: 136;
+        source-clip-height: 113;
+    }
+    // Sized to the whole line from the start, so typing never resizes it.
+    if root.mascot && root.talk && root.joke != "": Rectangle {
+        background: transparent;
+        joke_ref := Text { visible: false; text: root.joke; font-family: "Born2bSportyV2"; }
+        sub_ref := Text { visible: false; text: root.joke_sub; }
+        property <int> lines: root.joke_sub == "" ? 1 : 2;
+        property <length> w: Math.max(joke_ref.width - 1px, root.joke_sub == "" ? 0 : sub_ref.width - 1px)
+            + 2 * FlipperTheme.bubble_pad_x + 1px;
+        property <length> h: self.lines * FlipperTheme.bubble_line_h + 2 * FlipperTheme.bubble_pad_y;
+        // Centred on the tail, whose nine rows start at bubble_tail_y.
+        property <length> top: FlipperTheme.bubble_tail_y + 4px - Math.floor(self.h / 2 / 1px) * 1px;
+
+        SelectorFrame {
+            x: FlipperTheme.bubble_x;
+            y: parent.top;
+            frame_w: parent.w;
+            frame_h: parent.h;
+            filled: true;
+            stroke: true;
+            shadow: false;
+            fill_color: FlipperTheme.white;
+            stroke_color: FlipperTheme.black;
+            radius: FlipperTheme.box;
+        }
+        // The tail: the frame's edge opens over eight rows, a diagonal runs down-left
+        // from it and a foot closes it back to the edge.
+        for i in [0, 1, 2, 3, 4, 5, 6, 7]: Rectangle {
+            x: FlipperTheme.bubble_x - 1px - i * 1px;
+            y: FlipperTheme.bubble_tail_y + i * 1px;
+            width: (i + 2) * 1px;
+            height: 1px;
+            background: FlipperTheme.white;
+            Rectangle { x: 0; width: 1px; background: FlipperTheme.black; }
+        }
+        Rectangle {
+            x: FlipperTheme.bubble_x - 9px;
+            y: FlipperTheme.bubble_tail_y + 8px;
+            width: 10px;
+            height: 1px;
+            background: FlipperTheme.black;
+        }
+        Text {
+            x: FlipperTheme.bubble_x + FlipperTheme.bubble_pad_x;
+            y: parent.top + FlipperTheme.bubble_pad_y - 2px;  // Born2bSporty's cap is 3px under y
+            text: root.joke_typed;
+            font-family: "Born2bSportyV2";
+            color: FlipperTheme.black;
+        }
+        if root.joke_sub != "": Text {
+            x: FlipperTheme.bubble_x + FlipperTheme.bubble_pad_x;
+            y: parent.top + FlipperTheme.bubble_pad_y + FlipperTheme.bubble_line_h - 1px;
+            text: root.joke_sub_typed;
+            color: FlipperTheme.black;
         }
     }
 

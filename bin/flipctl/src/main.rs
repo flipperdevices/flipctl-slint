@@ -4225,6 +4225,17 @@ fn apply_app_list(
     )));
 }
 
+/// Put the Desktop animation on the idle screen, or take it away.
+#[cfg(feature = "slint")]
+fn show_idle_anim(screen: &flipper_ui::ui::Root, on: bool) {
+    let a = &flipper_ui::anim::LINUX_HOME_SCREEN_ANIMATION;
+    screen.set_idle_anim(on);
+    screen.set_idle_anim_x(a.x);
+    screen.set_idle_anim_y(a.y);
+    screen.set_idle_anim_w(a.w);
+    screen.set_idle_anim_h(a.h);
+}
+
 /// Copy the idle screen's own fields across, with the address list scrolled to
 /// `scroll` lines, and return where it ended up once clamped.
 #[cfg(feature = "slint")]
@@ -4241,6 +4252,10 @@ fn apply_idle(
     screen.set_profile(idle.profile.as_str().into());
     // No profiles on this machine means no row for one, and the rest moves up.
     screen.set_has_profile(flipper_ui::boot::available());
+    // The animated computer belongs to the Desktop profile only.
+    show_idle_anim(screen, flipper_ui::boot::icon_key(&idle.profile, "") == "desktop");
+    // Minimal's home screen is the dolphin.
+    screen.set_idle_mascot(flipper_ui::boot::icon_key(&idle.profile, "") == "minimal");
     // Clamped here as well as on a key: a cable coming out shortens the list, and a
     // window left past the end drew every line invisible and an empty screen.
     let lines = flipper_ui::status::idle_lines(&idle.links);
@@ -4433,6 +4448,12 @@ fn png(
     apply_idle(&screen, &flipper_ui::status::Idle::read_all(), 0);
     if let Some(slot) = press {
         screen.set_idle_pressed_slot(slot);
+    }
+
+    // `desktop` is the idle screen as the Desktop profile shows it, `--select` a frame.
+    if which.as_deref() == Some("desktop") {
+        show_idle_anim(&screen, true);
+        screen.set_idle_anim_frame(select.unwrap_or(0));
     }
 
     // Any menu level can be rendered on its own, which is the only way to check a
@@ -5432,6 +5453,8 @@ fn panel(
     // unchanged battery reading never dirties the screen.
     let mut status = flipper_ui::StatusSource::new(Duration::from_secs(1));
     let mut hdmi_at = Instant::now();
+    let mut talk = flipper_ui::mascot::Talk::new(0);
+    let mut talk_fresh = true;
     // Merged queue so panel buttons and browser clicks take the same path.
     let mut pending_input: Vec<flipper_ui::KeyEvent> = Vec::new();
     // The browser view's presses, kept apart only so a console app in front can tell
@@ -7672,6 +7695,20 @@ fn panel(
             // them: a machine with several ports, a gadget and a VPN has more than
             // fits, so the keys move the window. How many fit comes from the screen,
             // which is where the geometry lives.
+            // Back closes the dolphin's bubble on Minimal.
+            if screen.get_screen() == Screen::Idle
+                && matches!(event.key, FlipperKey::Back | FlipperKey::Escape)
+                && screen.get_idle_mascot()
+            {
+                let now = started.elapsed();
+                if talk.close(now.as_millis() as u64, now.as_nanos() as u64 / 1000) {
+                    screen.set_idle_talk(false);
+                    screen.set_idle_mouth(false);
+                    window.request_redraw();
+                    continue;
+                }
+            }
+
             if screen.get_screen() == Screen::Idle
                 && matches!(event.key, FlipperKey::Up | FlipperKey::Down)
             {
@@ -9870,6 +9907,45 @@ fn panel(
             icon_tick = Instant::now();
             tick += 1;
             screen.set_tick(tick);
+        }
+        // Minimal's dolphin: now and then a bubble, typed out while the mouth moves.
+        // Leaving the home screen ends whatever the dolphin was saying, greeting included.
+        if screen.get_screen() != Screen::Idle && !talk_fresh && screen.get_idle_talk() {
+            let now = started.elapsed();
+            talk.close(now.as_millis() as u64, now.as_nanos() as u64 / 1000);
+            screen.set_idle_talk(false);
+            screen.set_idle_mouth(false);
+        }
+        if screen.get_idle_mascot() && screen.get_screen() == Screen::Idle {
+            let now = started.elapsed();
+            // The first arrival on the home screen after start opens with a greeting.
+            if talk_fresh {
+                talk = flipper_ui::mascot::Talk::new(now.as_millis() as u64);
+                talk_fresh = false;
+            }
+            let v = talk.tick(now.as_millis() as u64, now.as_nanos() as u64 / 1000);
+            if v.shown && v.line != screen.get_idle_joke().as_str() {
+                eprintln!("mascot         says {:?}", v.line);
+            }
+            if v.shown != screen.get_idle_talk() || v.line_typed.len() + v.sub_typed.len()
+                != (screen.get_idle_joke_typed().len() + screen.get_idle_joke_sub_typed().len())
+                || v.mouth_open != screen.get_idle_mouth()
+                || v.line != screen.get_idle_joke().as_str()
+            {
+                screen.set_idle_talk(v.shown);
+                screen.set_idle_joke(v.line.into());
+                screen.set_idle_joke_sub(v.sub.into());
+                screen.set_idle_joke_typed(v.line_typed.into());
+                screen.set_idle_joke_sub_typed(v.sub_typed.into());
+                screen.set_idle_mouth(v.mouth_open);
+            }
+        }
+        if screen.get_idle_anim() && screen.get_screen() == Screen::Idle {
+            let frame = flipper_ui::anim::LINUX_HOME_SCREEN_ANIMATION
+                .frame_at(started.elapsed().as_millis());
+            if frame != screen.get_idle_anim_frame() {
+                screen.set_idle_anim_frame(frame);
+            }
         }
         slint::platform::update_timers_and_animations();
 
