@@ -371,10 +371,14 @@ boot_row_h          = 16    # boot_menu.js ROW_H
 # at this row height. Six rows still clear the soft strip: 20 + 6 * 18 = 128.
 boot_row_gap        = 2
 # The loading spinner, from the 22x20 8-frame strip spinner_22x20px. The Wi-Fi
-# page waits on a scan and on a join with it.
+# page waits on a scan and on a join with it, and flipctl's OS Profiles on the
+# profile read.
 spin_w              = 22
 spin_h              = 20
 spin_frames         = 8
+# boot_menu.js centres it horizontally and in what is left of the body below the
+# header, then lifts it 8px. That last part is the boot menu's own.
+boot_spin_lift      = 8
 # The on-screen keyboard and the text-input screen around it, from ui.js
 # (UI.Keyboard), canvas.js (drawKeyboard) and keyboard_test.js (TextInputScreen).
 # The container is centred horizontally; its y is a hand-tuned 75.

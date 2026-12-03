@@ -941,3 +941,7 @@ a boot starts the standalone menu commits nothing more, so the list stays on gla
 until the next kernel draws, and the pl330 transfer the takeover used to make while
 kexec loads is gone with it. The terminal keeps its own "Reading profiles" spinner
 and prints "Booting <name>" as before.
+
+From 2026-12-03 flipctl's OS Profiles has the load spinner back, where the panel is
+already up and an empty body reads as nothing happening. The standalone menu still
+has none, and neither has the takeover.

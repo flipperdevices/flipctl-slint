@@ -462,6 +462,11 @@ export component BootBody inherits Rectangle {
     // The list read is still running. An empty list means two different things,
     // and only one of them is "there are none".
     in property <bool> loading;
+    // Whether a spinner stands in for the list while it is read. flipctl's OS
+    // Profiles has one; the standalone menu has none, so its first frame is the menu.
+    in property <bool> spinner;
+    // Which frame of the load spinner strip to show.
+    in property <int> spin_frame;
 
     width: 100%;
     height: 100%;
@@ -566,8 +571,24 @@ export component BootBody inherits Rectangle {
         stroke: true;
     }
 
-    // Nothing while the read runs, and only once it has come back empty does the
-    // list say so. No spinner: the read is short and the menu is the first frame.
+    // The spinner while the read runs, where there is one, and only once it has come
+    // back empty does the list say so.
+    if root.rows.length == 0 && root.loading && root.spinner: Image {
+        x: Math.floor((root.width - FlipperTheme.spin_w) / 2 / 1px) * 1px;
+        y: FlipperTheme.boot_container_y
+            + Math.floor(
+                (root.height - FlipperTheme.boot_container_y - FlipperTheme.spin_h) / 2 / 1px
+              ) * 1px
+            - FlipperTheme.boot_spin_lift;
+        width: FlipperTheme.spin_w;
+        height: FlipperTheme.spin_h;
+        // One frame out of the vertical strip, so the 8 frames need no 8 files.
+        source: @image-url("../assets/icons/spinner_22x20px.png");
+        source-clip-x: 0;
+        source-clip-y: root.spin_frame * (FlipperTheme.spin_h / 1px);
+        source-clip-width: FlipperTheme.spin_w / 1px;
+        source-clip-height: FlipperTheme.spin_h / 1px;
+    }
     if root.rows.length == 0 && !root.loading: Text {
         x: FlipperTheme.margin_h;
         y: FlipperTheme.boot_container_y + 5px;

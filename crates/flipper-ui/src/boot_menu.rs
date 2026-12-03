@@ -285,7 +285,7 @@ pub struct View {
     pub remaining: i32,
     /// The profile read is still in flight, so the list is empty without saying so.
     pub loading: bool,
-    /// The terminal's load spinner frame; the panel has none.
+    /// The load spinner frame, for the terminal and flipctl's OS Profiles.
     pub spin_frame: i32,
     /// Non-empty while a profile is being booted. The panel keeps the list; the
     /// terminal hands over.
@@ -1379,8 +1379,8 @@ impl BootMenu {
                     self.arm_marked();
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    // The terminal's load spinner picks its frame from the clock, so it
-                    // needs a repaint asked for while the read runs.
+                    // The load spinner picks its frame from the clock, so it needs a
+                    // repaint asked for while the read runs.
                     moved = true;
                 }
                 Err(_) => self.pending = None,
