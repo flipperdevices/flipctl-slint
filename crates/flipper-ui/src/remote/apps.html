@@ -66,6 +66,8 @@
     border: 1px solid var(--line); border-radius: 3px; padding: 0 4px;
   }
   .have { color: var(--amber); }
+  /* Why an action on this row was refused, under its name, where the button was. */
+  .note { display: block; color: var(--bad); font-size: 12px; }
   button {
     flex: none; font: inherit; font-size: 12px; cursor: pointer;
     background: transparent; color: var(--amber);
@@ -126,6 +128,9 @@ let busy = false;
 // The last answer, kept so filtering redraws from it rather than asking the
 // device again: a keystroke should not cost a catalogue fetch.
 let latest = { installed: [], offered: [] };
+// The refusal of the last action, kept with the row it was asked on so a redraw
+// leaves it there. Cleared by the next action.
+let note = null;
 
 function say(text, bad) {
   const stat = el('stat');
@@ -217,6 +222,11 @@ function icon(app) {
   return c;
 }
 
+// A row's identity across redraws: an installed app has a key, an offered one a path.
+function idOf(app) {
+  return app.key !== undefined ? 'k:' + app.key : 'p:' + app.path;
+}
+
 function row(app, tag, tagClass, actions) {
   const li = document.createElement('li');
   // Only an installed app has one to show: the catalogue carries no icons
@@ -232,6 +242,12 @@ function row(app, tag, tagClass, actions) {
     r.textContent = app.runtime;
     n.appendChild(r);
   }
+  if (note && note.id === idOf(app)) {
+    const m = document.createElement('span');
+    m.className = 'note';
+    m.textContent = note.text;
+    n.appendChild(m);
+  }
   const t = document.createElement('span');
   t.className = 'tag' + (tagClass ? ' ' + tagClass : '');
   t.textContent = tag;
@@ -244,19 +260,20 @@ function row(app, tag, tagClass, actions) {
     b.textContent = action.label;
     if (action.label === 'Remove') b.className = 'remove';
     b.disabled = busy;
-    b.addEventListener('click', () => act(action, b, app.name));
+    b.addEventListener('click', () => act(action, b, app));
     box.appendChild(b);
   }
   li.appendChild(box);
   return li;
 }
 
-async function act(action, button, name) {
+async function act(action, button, app) {
   if (busy) return;
   busy = true;
+  note = null;
   for (const b of document.querySelectorAll('button')) b.disabled = true;
   button.textContent = action.doing;
-  say(action.doing + ' ' + name);
+  say(action.doing + ' ' + app.name);
   let answer;
   try {
     const res = await fetch(action.url, {
@@ -269,7 +286,14 @@ async function act(action, button, name) {
     answer = { ok: false, said: 'the device stopped answering' };
   }
   busy = false;
-  say(answer.said, !answer.ok);
+  // A refusal goes on the row whose button was pressed; the header is too far
+  // from it on a wide window. A success has no row to go on after a remove.
+  if (answer.ok) {
+    say(answer.said);
+  } else {
+    say('');
+    note = { id: idOf(app), text: answer.said };
+  }
   // Starting an app is a request to watch it: the panel view is where it appears,
   // and staying here would leave you reading a list while the thing you asked for
   // is on the other page. Only when it actually started; a refusal belongs on the
