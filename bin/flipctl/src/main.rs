@@ -1587,8 +1587,11 @@ mod detail {
             if self.page != Page::Main {
                 return ["", "", "", "", ""];
             }
-            let info = self.items().get(self.selected).is_some_and(|w| w.has_info());
-            ["", if info { "Info" } else { "" }, "", "Config", ""]
+            let items = self.items();
+            let info = items.get(self.selected).is_some_and(|w| w.has_info());
+            // Nothing to configure while there is no modem, or one restarting.
+            let config = if items.is_empty() { "" } else { "Config" };
+            ["", if info { "Info" } else { "" }, "", config, ""]
         }
 
         /// The open page's rows, for the detail screen.
