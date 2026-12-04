@@ -520,7 +520,7 @@ export component IdleBody inherits Rectangle {
     if root.mascot && root.talk && root.joke != "": Rectangle {
         background: transparent;
         joke_ref := Text { visible: false; text: root.joke; font-family: "Born2bSportyV2"; }
-        sub_ref := Text { visible: false; text: root.joke_sub; }
+        sub_ref := Text { visible: false; text: root.joke_sub; font-family: "Born2bSportyV2"; }
         property <int> lines: root.joke_sub == "" ? 1 : 2;
         property <length> w: Math.max(joke_ref.width - 1px, root.joke_sub == "" ? 0 : sub_ref.width - 1px)
             + 2 * FlipperTheme.bubble_pad_x + 1px;
@@ -566,8 +566,9 @@ export component IdleBody inherits Rectangle {
         }
         if root.joke_sub != "": Text {
             x: FlipperTheme.bubble_x + FlipperTheme.bubble_pad_x;
-            y: parent.top + FlipperTheme.bubble_pad_y + FlipperTheme.bubble_line_h - 1px;
+            y: parent.top + FlipperTheme.bubble_pad_y + FlipperTheme.bubble_line_h - 2px;
             text: root.joke_sub_typed;
+            font-family: "Born2bSportyV2";
             color: FlipperTheme.black;
         }
     }
