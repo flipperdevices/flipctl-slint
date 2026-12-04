@@ -426,14 +426,16 @@ mod demo {
         // The main menu's title is empty, which is also how MenuBody knows to use
         // the higher container anchor and draw no trail.
         screen.set_breadcrumb(menu_trail(menu).as_str().into());
-        // The profile's row heads the main menu as a card (Figma 7047:240431).
+        // Desktop's row heads the main menu as a card (Figma 7047:240431). Its line
+        // comes from the loop's HDMI watch and keeps its last value in between.
         let head = std::ptr::eq(menu, &MAIN)
+            && profile_kind() == "desktop"
             && rows(menu).first().is_some_and(|r| matches!(r.act, Act::Profile));
         screen.set_menu_head_card(head);
-        screen.set_menu_head_info(if head { hdmi_info() } else { String::new() }.as_str().into());
     }
 
     /// The Desktop card's line: the HDMI or DP mode, or that nothing is plugged in.
+    /// Opens the DRM devices, so it runs on a watch, not on the render loop.
     pub fn hdmi_info() -> String {
         #[cfg(feature = "device")]
         if let Some(mode) = flipper_ui::kms::external_mode() {
@@ -5454,7 +5456,7 @@ fn panel(
     // The bar polls sysfs on its own cadence and only reports a change, so an
     // unchanged battery reading never dirties the screen.
     let mut status = flipper_ui::StatusSource::new(Duration::from_secs(1));
-    let mut hdmi_at = Instant::now();
+    let mut hdmi_live: Option<flipper_ui::watch::Watch<String>> = None;
     let mut talk = flipper_ui::mascot::Talk::new(0);
     let mut talk_fresh = true;
     // Merged queue so panel buttons and browser clicks take the same path.
@@ -6231,16 +6233,24 @@ fn panel(
                 now.battery, now.charging, now.ethernet, now.wifi_connected, now.modem_available
             );
         }
-        // The Desktop card follows the HDMI cable; read once a second, on the main menu only.
-        if hdmi_at.elapsed() >= Duration::from_secs(1)
-            && screen.get_screen() == Screen::Menu
-            && screen.get_menu_head_card()
-        {
-            hdmi_at = Instant::now();
-            let now = demo::hdmi_info();
-            if screen.get_menu_head_info().as_str() != now {
-                screen.set_menu_head_info(now.as_str().into());
+        // The Desktop card follows the HDMI cable. Started while the card is up, kept
+        // under the deck, dropped anywhere else.
+        match screen.get_screen() {
+            Screen::Menu if screen.get_menu_head_card() => {
+                let w = hdmi_live.get_or_insert_with(|| {
+                    flipper_ui::watch::Watch::spawn(
+                        "watch-hdmi",
+                        Duration::from_secs(1),
+                        String::new(),
+                        demo::hdmi_info,
+                    )
+                });
+                if w.take_dirty() {
+                    screen.set_menu_head_info(w.get().as_str().into());
+                }
             }
+            Screen::Switcher => {}
+            _ => hdmi_live = None,
         }
 
         // The browser view's retry is machine work too: a port busy at startup frees
