@@ -125,7 +125,11 @@ mod tests {
         t.tick(FIRST_MS, 0);
         assert!(t.close(FIRST_MS + 10, 0)); // the greeting closes too
         assert!(!t.close(FIRST_MS + 20, 0));
-        let v = t.tick(FIRST_MS + 10 + QUIET_MS.1, 0);
-        assert_ne!(v.line, "Send inodes!");
+        // The same seed twice would pick the same line; the second is moved on.
+        let at = FIRST_MS + 10 + QUIET_MS.1;
+        let first = t.tick(at, 0).line;
+        assert!(t.close(at + 10, 0));
+        let second = t.tick(at + 10 + QUIET_MS.1, 0).line;
+        assert_ne!(first, second);
     }
 }
