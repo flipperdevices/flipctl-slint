@@ -7458,8 +7458,22 @@ fn panel(
                                         Some(wifi::Modal::Saved(wifi::List::default()))
                                     }
                                     // wifi.js has no flow behind the hidden-network
-                                    // row either. The entry point is there to be
-                                    // seen; pressing it does nothing.
+                                    // row either. Say so, as the menu does for its
+                                    // unported rows: a row that swallows the key
+                                    // looks like a bug.
+                                    Some(wifi::Act::Hidden) => {
+                                        let row = &page[wifi_selected as usize];
+                                        dialog = Some(Dialog {
+                                            lines: vec![
+                                                row.text.clone().into(),
+                                                "Not implemented".into(),
+                                            ],
+                                            left: "Back",
+                                            right: "",
+                                            act: DialogAct::None,
+                                        });
+                                        None
+                                    }
                                     _ => None,
                                 };
                                 wifi_dirty = true;
