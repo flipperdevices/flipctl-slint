@@ -243,9 +243,9 @@ export component IdleBody inherits Rectangle {
         modem_quality: root.modem_quality;
     }
 
-    // The old desktop.js readouts, profile, hostname and addresses: off for now, kept
-    // to move elsewhere (home screen rework, Figma 7048:240517).
-    in property <bool> classic: false;
+    // desktop.js's readouts, profile, hostname and addresses. Every profile but
+    // Desktop and Minimal keeps them; those two have the widgets (Figma 7048:240517).
+    in property <bool> classic: true;
     property <bool> has_battery: root.battery >= 0;
     property <length> power_x: FlipperTheme.power_icon_x;
     if root.classic: Rectangle {
@@ -409,7 +409,7 @@ export component IdleBody inherits Rectangle {
 
     // The booted profile under the status bar (Figma 7049:240834): its icon and name
     // on a grey bar whose right end steps in, as wide as the name.
-    if root.has_profile && root.profile != "": Rectangle {
+    if !root.classic && root.has_profile && root.profile != "": Rectangle {
         x: 0;
         y: root.bar;
         width: parent.width;
@@ -453,7 +453,7 @@ export component IdleBody inherits Rectangle {
         }
     }
 
-    Rectangle {
+    if !root.classic: Rectangle {
         width: 100%;
         height: 100%;
         background: transparent;

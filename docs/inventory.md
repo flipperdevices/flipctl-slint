@@ -630,11 +630,12 @@ reads a second, against the gauge's one for `power_avg`, and with no averaging.
 
 ## The home screen, 2026-12-03
 
-Not in the prototype (Figma 7048:240517). The idle screen shows two framed widgets on
-the right, CPU Temp and Power flow; desktop.js's readouts, profile, hostname and
-addresses are hidden (`IdleBody.classic`), to move elsewhere. Under the Desktop
-profile it also loops `assets/animations/linux_home_screen_animation`, a strip with a
-position and a timeline that `tools/anim-to-strip.py` makes.
+Not in the prototype (Figma 7048:240517). Under the Desktop and Minimal profiles the
+idle screen shows two framed widgets on the right, CPU Temp and Power flow, in place of
+desktop.js's readouts, profile, hostname and addresses; every other profile keeps those
+(`IdleBody.classic`). Desktop also loops `assets/animations/linux_home_screen_animation`,
+a strip with a position and a timeline that `tools/anim-to-strip.py` makes, and Minimal
+shows the dolphin.
 
 ## The idle screen's addresses, revisited 2026-10-01
 

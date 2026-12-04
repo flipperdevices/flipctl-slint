@@ -97,6 +97,8 @@ export component Root inherits Window {
     in property <int> scroll;
     in property <int> total;
     in property <int> tick;
+    // The desktop.js home screen; off for the Desktop and Minimal profiles' own.
+    in property <bool> idle_classic: true;
     in property <bool> idle_anim;
     in property <bool> idle_mascot;
     in property <string> idle_joke;
@@ -299,6 +301,7 @@ export component Root inherits Window {
         link_offset: root.link_offset;
         buttons: root.idle_buttons;
         pressed_slot: root.idle_pressed_slot;
+        classic: root.idle_classic;
         anim: root.idle_anim;
         profile_desktop: root.idle_anim;
         mascot: root.idle_mascot;

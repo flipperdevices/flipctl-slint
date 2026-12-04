@@ -4252,10 +4252,12 @@ fn apply_idle(
     screen.set_profile(idle.profile.as_str().into());
     // No profiles on this machine means no row for one, and the rest moves up.
     screen.set_has_profile(flipper_ui::boot::available());
-    // The animated computer belongs to the Desktop profile only.
-    show_idle_anim(screen, flipper_ui::boot::icon_key(&idle.profile, "") == "desktop");
-    // Minimal's home screen is the dolphin.
-    screen.set_idle_mascot(flipper_ui::boot::icon_key(&idle.profile, "") == "minimal");
+    // Desktop has the animated computer and Minimal the dolphin, both with the
+    // widgets; every other profile keeps the readouts and the address list.
+    let kind = flipper_ui::boot::icon_key(&idle.profile, "");
+    show_idle_anim(screen, kind == "desktop");
+    screen.set_idle_mascot(kind == "minimal");
+    screen.set_idle_classic(!matches!(kind, "desktop" | "minimal"));
     // Clamped here as well as on a key: a cable coming out shortens the list, and a
     // window left past the end drew every line invisible and an empty screen.
     let lines = flipper_ui::status::idle_lines(&idle.links);
@@ -7691,10 +7693,6 @@ fn panel(
                 continue;
             }
 
-            // The idle screen's interface cards, which can outnumber the room for
-            // them: a machine with several ports, a gadget and a VPN has more than
-            // fits, so the keys move the window. How many fit comes from the screen,
-            // which is where the geometry lives.
             // Back closes the dolphin's bubble on Minimal.
             if screen.get_screen() == Screen::Idle
                 && matches!(event.key, FlipperKey::Back | FlipperKey::Escape)
@@ -7709,7 +7707,12 @@ fn panel(
                 }
             }
 
+            // The idle screen's interface cards, which can outnumber the room for
+            // them: a machine with several ports, a gadget and a VPN has more than
+            // fits, so the keys move the window. How many fit comes from the screen,
+            // which is where the geometry lives. Only the classic screen has them.
             if screen.get_screen() == Screen::Idle
+                && screen.get_idle_classic()
                 && matches!(event.key, FlipperKey::Up | FlipperKey::Down)
             {
                 let lines = flipper_ui::status::idle_lines(&idle.links);
