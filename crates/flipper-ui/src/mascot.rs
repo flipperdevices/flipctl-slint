@@ -2,11 +2,7 @@
 //! Plain clock arithmetic in milliseconds, so the panel loop only maps it onto Slint.
 
 /// What it says: a line, and a smaller one under it or "". Printable ASCII only.
-pub const JOKES: &[(&str, &str)] = &[
-    ("Send inodes!", ""),
-    ("Shell yeah!", ""),
-    ("67", ""),
-];
+pub const JOKES: &[(&str, &str)] = &[("Send inodes!", ""), ("Shell yeah!", ""), ("67", "")];
 
 const CHAR_MS: u64 = 70; // one typed character
 const MOUTH_MS: u64 = 140; // mouth open, then shut, while typing
@@ -70,7 +66,14 @@ impl Talk {
                 self.state = State::Saying { joke, since: now };
             }
         }
-        let quiet_view = View { shown: false, line: "", sub: "", line_typed: "", sub_typed: "", mouth_open: false };
+        let quiet_view = View {
+            shown: false,
+            line: "",
+            sub: "",
+            line_typed: "",
+            sub_typed: "",
+            mouth_open: false,
+        };
         let ((line, sub), since) = match self.state {
             State::Quiet { .. } => return quiet_view,
             State::Hello { since } if now < since => return quiet_view,

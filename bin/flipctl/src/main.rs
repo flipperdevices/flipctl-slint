@@ -9960,8 +9960,9 @@ fn panel(
             if v.shown && v.line != screen.get_idle_joke().as_str() {
                 eprintln!("mascot         says {:?}", v.line);
             }
-            if v.shown != screen.get_idle_talk() || v.line_typed.len() + v.sub_typed.len()
-                != (screen.get_idle_joke_typed().len() + screen.get_idle_joke_sub_typed().len())
+            if v.shown != screen.get_idle_talk()
+                || v.line_typed.len() + v.sub_typed.len()
+                    != (screen.get_idle_joke_typed().len() + screen.get_idle_joke_sub_typed().len())
                 || v.mouth_open != screen.get_idle_mouth()
                 || v.line != screen.get_idle_joke().as_str()
             {

@@ -459,7 +459,8 @@ pub fn external_mode() -> Option<String> {
         if status.trim() != "connected" {
             continue;
         }
-        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(format!("/dev/dri/{card}"))
+        let Ok(file) =
+            std::fs::OpenOptions::new().read(true).write(true).open(format!("/dev/dri/{card}"))
         else {
             continue;
         };
@@ -472,8 +473,7 @@ pub fn external_mode() -> Option<String> {
                 connector::Interface::DisplayPort => "DP",
                 _ => continue,
             };
-            if kind != port || info.state() != connector::State::Connected
-            {
+            if kind != port || info.state() != connector::State::Connected {
                 continue;
             }
             let crtc = info
