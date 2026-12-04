@@ -72,6 +72,12 @@ sw_bar_deep = "#6e6e6e"   # TITLE_BAR_BG_DEFAULT
 dialog_body   = "#666666"   # keyboard_test.js discard-modal body line
 field_label   = "#6d6d6d"   # desktop.js field labels: Temperature, Hostname:, IPv4:
 
+# The home screen's widget frames (Figma 7048:240517).
+widget_stroke = "#e1e1e1"
+# The home screen's booted-profile bar under the status bar, and its icon and name.
+profile_bar      = "#eeeeee"
+profile_bar_text = "#696969"
+
 # Status bar defaults. Callers may override the triple; Desktop passes
 # bg = eee / fg = black.
 bar_bg        = "#000000"
@@ -80,6 +86,9 @@ bar_fg        = "#ffffff"
 header_bg     = "#d9d9d9"   # boot_menu.js header fill
 bar_bg_light  = "#eeeeee"   # Desktop override
 bar_fg_light  = "#000000"
+
+# text_page_window header band (Figma 6321:54883).
+text_page_head = "#e4e4e4"
 
 # Modal scrim. Composited at overlay_alpha over whatever is behind it.
 overlay       = "#ffffff"
@@ -98,6 +107,27 @@ pad_left            = 4     # ui.js PAD_LEFT, status bar and simple-list text
 scrollbar_w         = 3     # ui.js SCROLLBAR_W
 
 status_bar_h        = 13    # ui.js STATUS_BAR_H
+# Home screen widgets, Figma 7048:240517: two 82x36 frames down the right side.
+widget_x            = 165
+widget_y            = 34
+widget_w            = 82
+widget_h            = 36
+widget_pitch        = 38
+widget_text_x       = 24
+# Booted-profile bar, Figma 7049:240834: 13 tall under the status bar, its right edge
+# a stair; the name ends 13 short of the bar's end.
+profile_bar_h       = 13
+profile_bar_pad_r   = 13
+profile_icon_x      = 3
+profile_icon_y      = 2
+profile_text_x      = 16
+# Minimal's home screen, Figma 7049:241198: the dolphin and its speech bubble.
+mascot_y            = 31
+bubble_x            = 140
+bubble_tail_y       = 77    # first row of the tail's diagonal, level with the mouth
+bubble_pad_x        = 8
+bubble_pad_y        = 5
+bubble_line_h       = 12
 status_pad_top      = 3     # ui.js STATUS_BAR_PAD_TOP
 
 item_h              = 12    # ui.js ITEM_H, plain simple-list row
@@ -173,6 +203,11 @@ card_name_y_alone   = 5     # centred when the card holds one line
 card_info_y         = 13
 card_right_y        = 0     # the right column sits on the name's line
 card_pad_r          = 6
+# The main menu's first row, a tall menu line (Figma 7047:240431).
+head_row_h          = 30    # its selector is 32, two taller as a row's is
+head_icon_y         = 8
+head_name_y         = 1
+head_info_y         = 17
 
 # The cards page's own rows: the title, the rule under it, and the bar a page shows
 # while its app is still working. The bar is the gauge every other screen draws, so
@@ -347,6 +382,17 @@ modal_y             = 40
 modal_w             = 224
 modal_h             = 60
 modal_line_h        = 11
+# text_page_window, Figma 6321:54883: a 152x46 frame, 3px solid shadow, 21px header.
+text_page_x         = 50
+text_page_y         = 39
+text_page_w         = 152
+text_page_h         = 46
+text_page_head_h    = 21
+text_page_shadow    = 3
+text_page_icon_x    = 5
+text_page_icon_y    = 4
+text_page_title_x   = 23
+text_page_title_y   = 5
 # A dialog that asks for one of a few options, over anything on the panel: the
 # modal's frame and width, its height grown to the list. A centred title, the
 # options on the dropdown picker's pitch with its rules and selector, and one line

@@ -628,6 +628,15 @@ times `voltage_now` of `bq257xx-charger`, read every second, but only while the 
 screen is up. The charger announces no current either, so it has to be polled; two
 reads a second, against the gauge's one for `power_avg`, and with no averaging.
 
+## The home screen, 2026-12-03
+
+Not in the prototype (Figma 7048:240517). Under the Desktop and Minimal profiles the
+idle screen shows two framed widgets on the right, CPU Temp and Power flow, in place of
+desktop.js's readouts, profile, hostname and addresses; every other profile keeps those
+(`IdleBody.classic`). Desktop also loops `assets/animations/linux_home_screen_animation`,
+a strip with a position and a timeline that `tools/anim-to-strip.py` makes, and Minimal
+shows the dolphin.
+
 ## The idle screen's addresses, revisited 2026-10-01
 
 `drawEthCard` gives each interface a two-line card, one IPv4 and one IPv6, and the
@@ -945,3 +954,10 @@ and prints "Booting <name>" as before.
 From 2026-12-03 flipctl's OS Profiles has the load spinner back, where the panel is
 already up and an empty body reads as nothing happening. The standalone menu still
 has none, and neither has the takeover.
+
+## Menu row width, 2026-12-03
+
+menu.js lays rows in a 224px container, so a row's status ended at x223 while the
+selector and the dividers run to x251/x247. The Figma menus (e.g. 6553:228905) end
+the value 5px inside the selector, at x247. A row is now the selector's width (247,
+or 244 beside the scrollbar); `list_container_w` is no longer read.

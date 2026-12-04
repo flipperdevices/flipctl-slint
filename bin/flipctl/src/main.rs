@@ -190,9 +190,12 @@ usage: flipctl [--panel [--kms-device PATH]] [--png PATH]
                  shows by default
   --assets DIR   where device.png lives (default: crates/flipper-ui/assets/remote)
   --png PATH     render one frame headlessly and write an 8-bit greyscale PNG
-  --screen NAME  with --png, render a menu level: main, network, settings or leds;
-                 a detail screen by name (system, ethernet, routing, disk,
-                 battery, modem, update); or manager and manager-info
+  --screen NAME  with --png, render a menu level: main, network, settings,
+                 power, haptics, system-menu or leds; a detail screen by name
+                 (system, ethernet, routing, disk, battery, modem, update);
+                 manager and manager-info; or the Desktop and Minimal home
+                 screens, desktop (--select is the animation frame) and minimal
+                 (--select 1 shows the bubble, 2 with the mouth open)
   --select N     with --screen, which row is selected
   --modal        with --png, draw the airplane-block dialog over the screen
   --press SLOT   with --png, draw soft slot SLOT in its pressed state. The real
@@ -283,20 +286,22 @@ mod demo {
     /// which a clone or a kept build shares with the profile it came from; one of no
     /// kind keeps the row's own label, as the prototype's menu.js does.
     pub fn label(row: &Row) -> &'static str {
-        static PROFILE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
         if !matches!(row.act, Act::Profile) {
             return row.label;
         }
-        PROFILE.get_or_init(|| {
-            let booted = flipper_ui::status::booted_profile();
-            match flipper_ui::boot::icon_key(&booted, "") {
-                "media" => "TV Media Box",
-                "router" => "Router",
-                "minimal" => "Minimal",
-                "graphics" => "No Graphics",
-                _ => row.label,
-            }
-        })
+        match profile_kind() {
+            "media" => "TV Media Box",
+            "router" => "Router",
+            "minimal" => "Minimal",
+            "graphics" => "No Graphics",
+            _ => row.label,
+        }
+    }
+
+    /// The booted profile's kind, read once.
+    fn profile_kind() -> &'static str {
+        static KIND: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+        KIND.get_or_init(|| flipper_ui::boot::icon_key(&flipper_ui::status::booted_profile(), ""))
     }
 
     /// The rows of `menu` this machine has: everything, less what it cannot do.
@@ -315,14 +320,21 @@ mod demo {
             .iter()
             .filter(|r| match r.act {
                 Act::Boot => flipper_ui::boot::available(),
+                // Minimal has nothing of its own to open there
+                Act::Profile => profile_kind() != "minimal",
                 Act::Apps | Act::Manager => can_host_apps(),
                 Act::Flipctl2 => {
                     flipper_ui::settings::debug_mode()
                         && flipper_ui::old_flipctl_loader::available()
                 }
-                Act::Sub(m) if std::ptr::eq(m, &LEDS) => flipper_ui::leds::available(),
-                Act::Anim(_) | Act::AnimReset => flipper_ui::settings::debug_mode(),
-                Act::Detail(Detail::Update) => flipper_ui::settings::debug_mode(),
+                Act::Sub(m) if std::ptr::eq(m, &LEDS) || std::ptr::eq(m, &HAPTICS) => {
+                    flipper_ui::leds::available()
+                }
+                Act::Anim(_)
+                | Act::AnimReset
+                | Act::Reboot
+                | Act::Shutdown
+                | Act::Detail(Detail::Update) => flipper_ui::settings::debug_mode(),
                 _ => true,
             })
             .flat_map(|r| {
@@ -416,11 +428,47 @@ mod demo {
         screen.set_items(slint::ModelRc::new(slint::VecModel::from(items)));
         // The main menu's title is empty, which is also how MenuBody knows to use
         // the higher container anchor and draw no trail.
-        screen.set_breadcrumb(
-            if menu.title.is_empty() { String::new() } else { format!("> {}", menu.title) }
-                .as_str()
-                .into(),
-        );
+        screen.set_breadcrumb(menu_trail(menu).as_str().into());
+        // Desktop's row heads the main menu as a card (Figma 7047:240431). Its line
+        // comes from the loop's HDMI watch and keeps its last value in between.
+        let head = std::ptr::eq(menu, &MAIN)
+            && profile_kind() == "desktop"
+            && rows(menu).first().is_some_and(|r| matches!(r.act, Act::Profile));
+        screen.set_menu_head_card(head);
+    }
+
+    /// The Desktop card's line: the HDMI or DP mode, or that nothing is plugged in.
+    /// Opens the DRM devices, so it runs on a watch, not on the render loop.
+    pub fn hdmi_info() -> String {
+        #[cfg(feature = "device")]
+        if let Some(mode) = flipper_ui::kms::external_mode() {
+            return mode;
+        }
+        "Waiting for connection...".into()
+    }
+
+    /// "> Settings > Power": every title from the main menu down to this one.
+    pub fn menu_trail(menu: &'static Menu) -> String {
+        fn path(from: &'static Menu, to: &'static Menu, out: &mut Vec<&'static str>) -> bool {
+            if std::ptr::eq(from, to) {
+                return true;
+            }
+            for row in from.rows {
+                if let Act::Sub(next) = row.act {
+                    out.push(next.title);
+                    if path(next, to, out) {
+                        return true;
+                    }
+                    out.pop();
+                }
+            }
+            false
+        }
+        let mut parts = Vec::new();
+        if menu.title.is_empty() || !path(&MAIN, menu, &mut parts) {
+            return if menu.title.is_empty() { String::new() } else { format!("> {}", menu.title) };
+        }
+        format!("> {}", parts.join(" > "))
     }
 
     /// The idle screen's soft keys: none. Ok opens the menu, where desktop.js also
@@ -596,16 +644,45 @@ mod demo {
         [&NETWORK, &SETTINGS].into_iter().find(|menu| menu.title == title)
     }
 
+    /// Settings in the MCU's categories (Figma 6553:228879). Display and About have
+    /// nothing on this side yet and say so when opened.
     #[rustfmt::skip]
     pub static SETTINGS: Menu = Menu {
         title: "Settings",
         rows: &[
-            Row { label: "System Info", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::System) },
+            Row { label: "Display", icon: 15, frames: 1, stat: Stat::None, act: Act::Unported },
+            Row { label: "Power", icon: 16, frames: 1, stat: Stat::None, act: Act::Sub(&POWER) },
+            Row { label: "Haptics & LEDs", icon: 17, frames: 1, stat: Stat::None, act: Act::Sub(&HAPTICS) },
+            Row { label: "System", icon: 18, frames: 1, stat: Stat::None, act: Act::Sub(&SYSTEM) },
+            Row { label: "About", icon: 19, frames: 1, stat: Stat::None, act: Act::Unported },
+            Row { label: "App Manager", icon: 0, frames: 1, stat: Stat::None, act: Act::Manager },
+        ],
+    };
+
+    #[rustfmt::skip]
+    pub static POWER: Menu = Menu {
+        title: "Power",
+        rows: &[
             Row { label: "Battery Info", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Battery) },
             Row { label: "USB-C1 Power Out", icon: 0, frames: 1, stat: Stat::UsbPower, act: Act::UsbPower },
+        ],
+    };
+
+    #[rustfmt::skip]
+    pub static HAPTICS: Menu = Menu {
+        title: "Haptics & LEDs",
+        rows: &[
             Row { label: "LED Brightness", icon: 0, frames: 1, stat: Stat::None, act: Act::Sub(&LEDS) },
+        ],
+    };
+
+    /// Reboot and Shutdown only in Debug Mode: the power button does both.
+    #[rustfmt::skip]
+    pub static SYSTEM: Menu = Menu {
+        title: "System",
+        rows: &[
+            Row { label: "System Info", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::System) },
             Row { label: "Disk Info", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Disk) },
-            Row { label: "App Manager", icon: 0, frames: 1, stat: Stat::None, act: Act::Manager },
             Row { label: "OS Profiles", icon: 0, frames: 1, stat: Stat::None, act: Act::Boot },
             Row { label: "Update FlipperOS", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Profile) },
             Row { label: "Reinstall FlipperOS", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Update) },
@@ -4163,6 +4240,17 @@ fn apply_app_list(
     )));
 }
 
+/// Put the Desktop animation on the idle screen, or take it away.
+#[cfg(feature = "slint")]
+fn show_idle_anim(screen: &flipper_ui::ui::Root, on: bool) {
+    let a = &flipper_ui::anim::LINUX_HOME_SCREEN_ANIMATION;
+    screen.set_idle_anim(on);
+    screen.set_idle_anim_x(a.x);
+    screen.set_idle_anim_y(a.y);
+    screen.set_idle_anim_w(a.w);
+    screen.set_idle_anim_h(a.h);
+}
+
 /// Copy the idle screen's own fields across, with the address list scrolled to
 /// `scroll` lines, and return where it ended up once clamped.
 #[cfg(feature = "slint")]
@@ -4179,6 +4267,12 @@ fn apply_idle(
     screen.set_profile(idle.profile.as_str().into());
     // No profiles on this machine means no row for one, and the rest moves up.
     screen.set_has_profile(flipper_ui::boot::available());
+    // Desktop has the animated computer and Minimal the dolphin, both with the
+    // widgets; every other profile keeps the readouts and the address list.
+    let kind = flipper_ui::boot::icon_key(&idle.profile, "");
+    show_idle_anim(screen, kind == "desktop");
+    screen.set_idle_mascot(kind == "minimal");
+    screen.set_idle_classic(!matches!(kind, "desktop" | "minimal"));
     // Clamped here as well as on a key: a cable coming out shortens the list, and a
     // window left past the end drew every line invisible and an empty screen.
     let lines = flipper_ui::status::idle_lines(&idle.links);
@@ -4373,9 +4467,33 @@ fn png(
         screen.set_idle_pressed_slot(slot);
     }
 
+    // The Desktop and Minimal home screens, under that profile's name whatever this
+    // machine booted.
+    match which.as_deref() {
+        Some("desktop") => {
+            screen.set_idle_classic(false);
+            screen.set_has_profile(true);
+            screen.set_profile("Desktop Computer".into());
+            show_idle_anim(&screen, true);
+            screen.set_idle_anim_frame(select.unwrap_or(0));
+        }
+        Some("minimal") => {
+            let (line, _) = flipper_ui::mascot::JOKES[0];
+            screen.set_idle_classic(false);
+            screen.set_has_profile(true);
+            screen.set_profile("Minimal".into());
+            screen.set_idle_mascot(true);
+            screen.set_idle_talk(select.unwrap_or(0) > 0);
+            screen.set_idle_mouth(select == Some(2));
+            screen.set_idle_joke(line.into());
+            screen.set_idle_joke_typed(line.into());
+        }
+        _ => {}
+    }
+
     // Any menu level can be rendered on its own, which is the only way to check a
     // submenu's geometry without a device in front of you.
-    if let Some(name) = which.as_deref() {
+    if let Some(name) = which.as_deref().filter(|n| !matches!(*n, "desktop" | "minimal")) {
         let net = flipper_ui::net::NetSource::spawn().get();
         // The Network menu's 5G Modem entries come from ModemManager, which the
         // watcher reads on a thread of its own: give it its first reading.
@@ -4390,6 +4508,9 @@ fn png(
             "network" => &demo::NETWORK,
             "settings" => &demo::SETTINGS,
             "leds" => &demo::LEDS,
+            "power" => &demo::POWER,
+            "haptics" => &demo::HAPTICS,
+            "system-menu" => &demo::SYSTEM,
             _ => &demo::MAIN,
         };
         demo::apply_menu(&screen, menu, &net);
@@ -4520,7 +4641,8 @@ fn png(
             // Settings, which is what the real breadcrumb derives from the stack.
             let parent = match want {
                 demo::Detail::Routing | demo::Detail::Modem | demo::Detail::Ethernet => "Network",
-                _ => "Settings",
+                demo::Detail::Battery => "Settings > Power",
+                _ => "Settings > System",
             };
             let leaf = match want {
                 demo::Detail::Revisions => {
@@ -4961,6 +5083,8 @@ fn panel(
     #[derive(PartialEq)]
     enum DialogAct {
         None,
+        /// No buttons drawn, Back closes it (the Not implemented stub). The opening row's icon.
+        Notice(i32),
         ClearAirplane,
         InstallDeps,
         /// Remove the app at this index of the list, once the person has said so.
@@ -5200,11 +5324,7 @@ fn panel(
         () => {{
             let menu = stack.last().unwrap().0;
             demo::apply_menu(&screen, menu, &net_now);
-            screen.set_breadcrumb(
-                if menu.title.is_empty() { String::new() } else { format!("> {}", menu.title) }
-                    .as_str()
-                    .into(),
-            );
+            screen.set_breadcrumb(demo::menu_trail(menu).as_str().into());
             screen.set_screen(Screen::Menu);
         }};
     }
@@ -5367,6 +5487,9 @@ fn panel(
     // The bar polls sysfs on its own cadence and only reports a change, so an
     // unchanged battery reading never dirties the screen.
     let mut status = flipper_ui::StatusSource::new(Duration::from_secs(1));
+    let mut hdmi_live: Option<flipper_ui::watch::Watch<String>> = None;
+    let mut talk = flipper_ui::mascot::Talk::new(0);
+    let mut talk_fresh = true;
     // Merged queue so panel buttons and browser clicks take the same path.
     let mut pending_input: Vec<flipper_ui::KeyEvent> = Vec::new();
     // The browser view's presses, kept apart only so a console app in front can tell
@@ -6144,6 +6267,25 @@ fn panel(
                 "status         battery {}% charging={} eth={:?} wifi={} modem={}",
                 now.battery, now.charging, now.ethernet, now.wifi_connected, now.modem_available
             );
+        }
+        // The Desktop card follows the HDMI cable. Started while the card is up, kept
+        // under the deck, dropped anywhere else.
+        match screen.get_screen() {
+            Screen::Menu if screen.get_menu_head_card() => {
+                let w = hdmi_live.get_or_insert_with(|| {
+                    flipper_ui::watch::Watch::spawn(
+                        "watch-hdmi",
+                        Duration::from_secs(1),
+                        String::new(),
+                        demo::hdmi_info,
+                    )
+                });
+                if w.take_dirty() {
+                    screen.set_menu_head_info(w.get().as_str().into());
+                }
+            }
+            Screen::Switcher => {}
+            _ => hdmi_live = None,
         }
 
         // The browser view's retry is machine work too: a port busy at startup frees
@@ -7311,7 +7453,8 @@ fn panel(
                     // Not with no button to say so: that is a download showing its
                     // progress, and it is still running.
                     FlipperKey::Escape | FlipperKey::Back
-                        if !dialog.as_ref().unwrap().left.is_empty() =>
+                        if !dialog.as_ref().unwrap().left.is_empty()
+                            || matches!(dialog.as_ref().unwrap().act, DialogAct::Notice(_)) =>
                     {
                         press.button(FlipperKey::Escape, 0, Instant::now() + flash);
                     }
@@ -7468,9 +7611,10 @@ fn panel(
                                                 row.text.clone().into(),
                                                 "Not implemented".into(),
                                             ],
-                                            left: "Back",
+                                            left: "",
                                             right: "",
-                                            act: DialogAct::None,
+                                            // The Wi-Fi row's icon.
+                                            act: DialogAct::Notice(12),
                                         });
                                         None
                                     }
@@ -7609,11 +7753,26 @@ fn panel(
                 continue;
             }
 
+            // Back closes the dolphin's bubble on Minimal.
+            if screen.get_screen() == Screen::Idle
+                && matches!(event.key, FlipperKey::Back | FlipperKey::Escape)
+                && screen.get_idle_mascot()
+            {
+                let now = started.elapsed();
+                if talk.close(now.as_millis() as u64, now.as_nanos() as u64 / 1000) {
+                    screen.set_idle_talk(false);
+                    screen.set_idle_mouth(false);
+                    window.request_redraw();
+                    continue;
+                }
+            }
+
             // The idle screen's interface cards, which can outnumber the room for
             // them: a machine with several ports, a gadget and a VPN has more than
             // fits, so the keys move the window. How many fit comes from the screen,
-            // which is where the geometry lives.
+            // which is where the geometry lives. Only the classic screen has them.
             if screen.get_screen() == Screen::Idle
+                && screen.get_idle_classic()
                 && matches!(event.key, FlipperKey::Up | FlipperKey::Down)
             {
                 let lines = flipper_ui::status::idle_lines(&idle.links);
@@ -8462,9 +8621,10 @@ fn panel(
                                             if ipv6 { "IPv6" } else { "IPv4" }.into(),
                                             "Not implemented".into(),
                                         ],
-                                        left: "Back",
+                                        left: "",
                                         right: "",
-                                        act: DialogAct::None,
+                                        // The Wi-Fi row's icon.
+                                        act: DialogAct::Notice(12),
                                     });
                                 }
                                 _ => {}
@@ -9023,9 +9183,9 @@ fn panel(
                         demo::Act::Unported | demo::Act::Profile => {
                             dialog = Some(Dialog {
                                 lines: vec![demo::label(row).into(), "Not implemented".into()],
-                                left: "Back",
+                                left: "",
                                 right: "",
-                                act: DialogAct::None,
+                                act: DialogAct::Notice(row.icon),
                             });
                         }
                         demo::Act::UsbPower => {
@@ -9756,10 +9916,20 @@ fn panel(
         );
         if dialog_key != last_dialog {
             last_dialog = dialog_key;
+            let notice =
+                dialog.as_ref().filter(|d| !covered && matches!(d.act, DialogAct::Notice(_)));
+            screen.set_text_page_icon(match notice.map(|d| &d.act) {
+                Some(DialogAct::Notice(i)) => *i,
+                _ => 0,
+            });
+            screen.set_text_page_title(notice.map_or("", |d| d.lines[0].as_str()).into());
+            screen.set_text_page_body(
+                notice.and_then(|d| d.lines.get(1)).map_or("", |l| l.as_str()).into(),
+            );
             screen.set_modal_lines(slint::ModelRc::new(slint::VecModel::from(
                 dialog
                     .as_ref()
-                    .filter(|_| !covered)
+                    .filter(|d| !covered && !matches!(d.act, DialogAct::Notice(_)))
                     .map(|d| {
                         d.lines
                             .iter()
@@ -9814,6 +9984,46 @@ fn panel(
             icon_tick = Instant::now();
             tick += 1;
             screen.set_tick(tick);
+        }
+        // Minimal's dolphin: now and then a bubble, typed out while the mouth moves.
+        // Leaving the home screen ends whatever the dolphin was saying, greeting included.
+        if screen.get_screen() != Screen::Idle && !talk_fresh && screen.get_idle_talk() {
+            let now = started.elapsed();
+            talk.close(now.as_millis() as u64, now.as_nanos() as u64 / 1000);
+            screen.set_idle_talk(false);
+            screen.set_idle_mouth(false);
+        }
+        if screen.get_idle_mascot() && screen.get_screen() == Screen::Idle {
+            let now = started.elapsed();
+            // The first arrival on the home screen after start opens with a greeting.
+            if talk_fresh {
+                talk = flipper_ui::mascot::Talk::new(now.as_millis() as u64);
+                talk_fresh = false;
+            }
+            let v = talk.tick(now.as_millis() as u64, now.as_nanos() as u64 / 1000);
+            if v.shown && v.line != screen.get_idle_joke().as_str() {
+                eprintln!("mascot         says {:?}", v.line);
+            }
+            if v.shown != screen.get_idle_talk()
+                || v.line_typed.len() + v.sub_typed.len()
+                    != (screen.get_idle_joke_typed().len() + screen.get_idle_joke_sub_typed().len())
+                || v.mouth_open != screen.get_idle_mouth()
+                || v.line != screen.get_idle_joke().as_str()
+            {
+                screen.set_idle_talk(v.shown);
+                screen.set_idle_joke(v.line.into());
+                screen.set_idle_joke_sub(v.sub.into());
+                screen.set_idle_joke_typed(v.line_typed.into());
+                screen.set_idle_joke_sub_typed(v.sub_typed.into());
+                screen.set_idle_mouth(v.mouth_open);
+            }
+        }
+        if screen.get_idle_anim() && screen.get_screen() == Screen::Idle {
+            let frame = flipper_ui::anim::LINUX_HOME_SCREEN_ANIMATION
+                .frame_at(started.elapsed().as_millis());
+            if frame != screen.get_idle_anim_frame() {
+                screen.set_idle_anim_frame(frame);
+            }
         }
         slint::platform::update_timers_and_animations();
 

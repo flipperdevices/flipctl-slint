@@ -146,9 +146,10 @@ changes screen.
 
 1. **Every pixel must hold a design-token value.** `tests/render.rs` and
    `tests/wifi.rs` render each screen and fail on any grey absent from
-   `tokens.toml`, naming coordinates. Two exemptions: sprite boxes (the icons are
-   6-bit greyscale so their edges survive) and a modal scrim, where only the exact
-   75%-white composite of a token is allowed.
+   `tokens.toml`, naming coordinates. Three exemptions: sprite boxes (the icons are
+   6-bit greyscale so their edges survive), a modal scrim, where only the exact
+   75%-white composite of a token is allowed, and the Desktop and Minimal home
+   screens' drawn art, less whatever is drawn over it.
 2. **Font size is always 16px** and `SLINT_FONT_SIZES` is pinned to it. The pixel
    fonts rasterise with zero partial coverage at 16 and antialias at 15 or 17.
 3. **`font-family` takes the family name.** `"HaxrCorp 4090"`, not

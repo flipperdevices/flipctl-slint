@@ -473,6 +473,119 @@ fn a_pressed_soft_button_inverts() {
 
 /// The power-flow block must not move when the CPU reading's width changes.
 ///
+/// The Desktop and Minimal home screens hold only design tokens outside their
+/// illustrations.
+///
+/// The computer, the sea and the dolphin are drawn art, as many greys as their
+/// designer gave them, and are exempt as the icon sprites are. What is drawn over
+/// them is not: the widgets, the profile bar and the speech bubble are ordinary
+/// frames and text, so their area is checked even where the art lies underneath.
+#[test]
+fn home_screen_illustrations_are_the_only_free_greys() {
+    use flipper_ui::theme::metric as m;
+    let allowed: Vec<u8> = theme::ALL_COLORS.iter().map(|(_, _, r, ..)| *r).collect();
+    let stride = usize::from(theme::PANEL_W);
+    let anim = flipper_ui::anim::LINUX_HOME_SCREEN_ANIMATION;
+
+    let window = FlipperSlintPlatform::install();
+    let screen = Root::new().unwrap();
+    screen.set_screen(Screen::Idle);
+    screen.set_idle_classic(false);
+    screen.set_has_profile(true);
+    screen.set_cpu_temp(613);
+    screen.set_power_mw(-1250);
+    screen.show().unwrap();
+
+    // Status bar sprites, then the art, then what is drawn over the art.
+    let bar =
+        [(0, 0, 48, m::STATUS_BAR_H), (i32::from(theme::PANEL_W) - 20, 0, 20, m::STATUS_BAR_H)];
+    // The profile bar's stair ends where its name does, so its rows from row 23,
+    // where the sea starts, are left to the art.
+    let over = [
+        (m::WIDGET_X, m::WIDGET_Y, m::WIDGET_W, m::WIDGET_H),
+        (m::WIDGET_X, m::WIDGET_Y + m::WIDGET_PITCH, m::WIDGET_W, m::WIDGET_H),
+        (0, m::STATUS_BAR_H, i32::from(theme::PANEL_W), 23 - m::STATUS_BAR_H),
+    ];
+    let inside = |b: &[(i32, i32, i32, i32)], x: i32, y: i32| {
+        b.iter().any(|(bx, by, bw, bh)| x >= *bx && x < bx + bw && y >= *by && y < by + bh)
+    };
+    // A widget's chamfered corners leave the art showing, so they are not over it.
+    let covered = |x: i32, y: i32| {
+        let r = theme::radius::MENU;
+        let corner = (0..2).any(|i| {
+            let (wx, wy) = (m::WIDGET_X, m::WIDGET_Y + i * m::WIDGET_PITCH);
+            let dx = (x - wx).min(wx + m::WIDGET_W - 1 - x);
+            let dy = (y - wy).min(wy + m::WIDGET_H - 1 - y);
+            inside(&[(wx, wy, m::WIDGET_W, m::WIDGET_H)], x, y) && dx + dy < r
+        });
+        inside(&over, x, y) && !corner
+    };
+    let check = |what: &str, art: &[(i32, i32, i32, i32)]| {
+        let frame = render_frame(&window).expect("frame");
+        let bad: Vec<String> = frame
+            .iter()
+            .enumerate()
+            .filter(|(i, px)| {
+                let (x, y) = ((i % stride) as i32, (i / stride) as i32);
+                !allowed.contains(&px.0)
+                    && !inside(&bar, x, y)
+                    && !(inside(art, x, y) && !covered(x, y))
+            })
+            .take(8)
+            .map(|(i, px)| format!("({}, {}) = {}", i % stride, i / stride, px.0))
+            .collect();
+        assert!(bad.is_empty(), "{what}: greys that are not design tokens at {}", bad.join(", "));
+        frame
+    };
+
+    // Every frame of the computer.
+    screen.set_profile("Desktop Computer".into());
+    screen.set_idle_anim(true);
+    screen.set_idle_anim_x(anim.x);
+    screen.set_idle_anim_y(anim.y);
+    screen.set_idle_anim_w(anim.w);
+    screen.set_idle_anim_h(anim.h);
+    let frames = anim.timeline.iter().map(|&(f, _)| i32::from(f)).max().unwrap() + 1;
+    for f in 0..frames {
+        screen.set_idle_anim_frame(f);
+        check(&format!("Desktop frame {f}"), &[(anim.x, anim.y, anim.w, anim.h)]);
+    }
+    screen.set_idle_anim(false);
+
+    // The dolphin over the sea, quiet and then talking with its mouth open.
+    let (line, _) = flipper_ui::mascot::JOKES[0];
+    screen.set_profile("Minimal".into());
+    screen.set_idle_mascot(true);
+    screen.set_idle_joke(line.into());
+    screen.set_idle_joke_typed(line.into());
+    let sea = (0, 0, i32::from(theme::PANEL_W), i32::from(theme::PANEL_H));
+    let dolphin = (0, m::MASCOT_Y, 136, 113);
+    check("Minimal", &[sea, dolphin]);
+    screen.set_idle_talk(true);
+    screen.set_idle_mouth(true);
+    let frame = check("Minimal talking", &[sea, dolphin]);
+
+    // The bubble is not art: inside its frame, found from the pixels and less the
+    // chamfered corners, it holds tokens only.
+    let mid = usize::try_from(m::BUBBLE_TAIL_Y + 4).unwrap();
+    let left = usize::try_from(m::BUBBLE_X).unwrap();
+    let right = (left + 1..stride).find(|&x| frame[mid * stride + x].0 == 0).expect("bubble edge");
+    let top = (0..mid).rev().find(|&y| frame[y * stride + left + 4].0 == 0).expect("bubble top");
+    let bottom = (mid + 1..usize::from(theme::PANEL_H))
+        .find(|&y| frame[y * stride + left + 4].0 == 0)
+        .expect("bubble bottom");
+    let r = usize::try_from(theme::radius::BOX).unwrap();
+    for y in top..=bottom {
+        for x in left..=right {
+            if (x - left).min(right - x) + (y - top).min(bottom - y) < r {
+                continue;
+            }
+            let v = frame[y * stride + x].0;
+            assert!(allowed.contains(&v), "bubble ({x}, {y}) = {v} is not a design token");
+        }
+    }
+}
+
 /// In HaxrCorp `1` has an advance of 3 while every other digit has 6, so a reading
 /// of 61.0 is three pixels narrower than 60.0. desktop.js positions the power block
 /// from the reading's measured width (`cpuTempEndX(...) + 34`), which makes the
@@ -682,8 +795,8 @@ fn status_columns(frame: &[flipper_ui::Gray8], row: usize, threshold: u8) -> Vec
     let stride = usize::from(theme::PANEL_W);
     let top = SUB_TOP + row * (ROW_H + 1);
     // Stop short of the selector's right edge and corner stairs, which are ink but
-    // not status: with no scrollbar the frame runs to x250.
-    (140..246).filter(|x| (top..top + ROW_H).any(|y| frame[y * stride + x].0 < threshold)).collect()
+    // not status: with no scrollbar the frame's edge is x249..251.
+    (140..248).filter(|x| (top..top + ROW_H).any(|y| frame[y * stride + x].0 < threshold)).collect()
 }
 
 /// The chevrons of a `< ON >` status hold still when the value changes width.
@@ -715,11 +828,11 @@ fn toggle_chevrons_do_not_move_with_the_value() {
     let off = ends("< OFF >");
     let on = ends("< ON >");
     assert_eq!(off, on, "the chevrons moved when the value changed width");
-    // And they land where MenuLine.js's arithmetic puts them: the row is 224 wide
-    // at x5, '>' sits against x224 - status_pad_r, and '<' is
-    // spacing + textWidth("OFF") + spacing further left.
-    assert_eq!(off.0, 165, "left chevron starts");
-    assert_eq!(off.1, 223, "right chevron ends");
+    // And they land where MenuLine.js's arithmetic puts them, on a row as wide as
+    // the selector (247 at x5, see docs/inventory.md): '>' sits against
+    // x252 - status_pad_r, and '<' is spacing + textWidth("OFF") + spacing further left.
+    assert_eq!(off.0, 188, "left chevron starts");
+    assert_eq!(off.1, 246, "right chevron ends");
 }
 
 /// An unfocused toggle shows the bare value, right-aligned, with no chevrons.
@@ -738,7 +851,7 @@ fn unfocused_toggle_drops_its_chevrons() {
     // Unfocused status is the dim tone, so anything not white counts.
     let cols = status_columns(&frame, 0, 255);
     let (first, last) = (*cols.first().unwrap(), *cols.last().unwrap());
-    assert_eq!(last, 223, "the value must be flush with status_pad_r");
+    assert_eq!(last, 246, "the value must be flush with status_pad_r");
     assert_eq!(last - first + 1, 21, "only \"OFF\" should be drawn, 21px wide");
 }
 
