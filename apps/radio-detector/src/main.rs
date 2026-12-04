@@ -3,7 +3,8 @@
 //!
 //! The screen is the prototype's FlipSDR (fake-flipctl2, js/apps/flipsdr_demo.js): a
 //! spectrum over a waterfall, the cursor's frequency in a pill on the strip between
-//! them. Left and Right move the cursor a column, faster while held; Up and Down zoom,
+//! them. Left and Right step the cursor 0.1 MHz, or a round step a column or wider on a
+//! wide view, faster while held; Up and Down zoom,
 //! from the whole band to a megahertz. The soft keys switch between the 2.4 and the 5
 //! GHz range, and between all of it and the Wi-Fi channels in it; Bookmark makes Left
 //! and Right go from bookmark to bookmark.
@@ -56,8 +57,10 @@ const TP_ZOOM: i32 = 120;
 /// Motor effects: the press of push-to-talk, and a tick.
 const PTT_BUZZ: i16 = 2;
 const TICK: i16 = 3;
-/// The span a range opens at.
-const DEFAULT_SPAN: f64 = 20e6;
+/// The span a range opens at, and goes back to when the preset changes: Full shows
+/// much of the chip's range, Wi-Fi a channel or so.
+const FULL_SPAN: f64 = 400e6;
+const WIFI_SPAN: f64 = 20e6;
 /// The dolphin's "Looks like" hint, off at the user's request.
 const DOLPHIN_HINT: bool = false;
 /// The dolphin's mouth: open and closed for a while each, in turn.
@@ -359,16 +362,16 @@ impl Detector {
             _ => 0,
         };
         self.held = Some((key, n, now));
-        let cols = if n >= FASTER_AFTER {
+        let steps = if n >= FASTER_AFTER {
             16.0
         } else if n >= FAST_AFTER {
             4.0
         } else {
             1.0
         };
-        let col = self.grid().col_hz;
-        // Onto the grid, so a step lands on a column's middle
-        let at = ((self.cursor() / col).round() + dir * cols) * col;
+        let step = band::tuning_step(self.grid().col_hz);
+        // Onto the step's grid, so the frequency stays round
+        let at = ((self.cursor() / step).round() + dir * steps) * step;
         if !self.set_cursor(at) && n == 0 {
             self.buzz(TICK, 0);
         }
@@ -397,18 +400,21 @@ impl Detector {
         self.after_band_change();
     }
 
-    /// The zoom both ranges open at.
+    /// The zoom both ranges open at under `preset`.
     fn default_zoom(preset: Preset) -> [usize; 2] {
-        let at = |range: Range| band::spans(range.band(preset)).iter().position(|s| *s == DEFAULT_SPAN).unwrap_or(0);
+        let span = match preset {
+            Preset::Full => FULL_SPAN,
+            Preset::WiFi => WIFI_SPAN,
+        };
+        let at = |range: Range| band::spans(range.band(preset)).iter().position(|s| *s == span).unwrap_or(0);
         [at(Range::Low), at(Range::High)]
     }
 
     fn after_band_change(&mut self) {
         let b = self.band();
         let r = self.r();
-        if !b.contains(self.cursor[r]) {
-            self.cursor[r] = (b.lo + b.hi) / 2.0;
-        }
+        // The cursor keeps its frequency, or the nearest the band has
+        self.cursor[r] = self.cursor[r].clamp(b.lo, b.hi);
         self.zoom[r] = self.zoom[r].min(self.spans().len() - 1);
         self.history.clear();
         self.spectrum = None;
@@ -533,7 +539,7 @@ impl Detector {
         }
         self.readings.clear();
         self.steady = locate::Steady::default();
-        self.beep = Some(beep::Beep::start());
+        self.beep = (!self.muted).then(beep::Beep::start);
         self.view = View2::Locate;
     }
 
@@ -573,7 +579,7 @@ impl Detector {
                 }
             }
         }
-        let rows: Vec<Vec<Option<f32>>> = self.history.rows().map(|l| rel(l.on(&grid))).collect();
+        let rows: Vec<Vec<Option<f32>>> = self.history.rows().map(|l| l.on(&grid)).collect();
         let b = self.band();
         let message = match &self.state {
             State::Starting(_) => Some(format!("Configuring the Wi-Fi device{}", &"..."[..self.ticks / 4 % 4])),
@@ -701,9 +707,9 @@ impl Detector {
         }
         let grid = self.grid();
         let x = grid.x(self.cursor());
-        let (Some(floor), Some(row)) = (self.history.floor(), self.history.newest()) else { return };
+        let Some(row) = self.history.newest() else { return };
         let row = row.on(&grid);
-        let lit = (x - 1..=x + 1).filter_map(|i| usize::try_from(i).ok().and_then(|i| row.get(i).copied().flatten())).any(|v| v - floor >= locate::HEARD_DB);
+        let lit = (x - 1..=x + 1).filter_map(|i| usize::try_from(i).ok().and_then(|i| row.get(i).copied().flatten())).any(|v| v >= locate::HEARD_DB);
         if lit {
             self.view = View2::Dolphin(0);
             self.talk = (true, Instant::now());
@@ -847,7 +853,7 @@ impl App for Detector {
         match (&self.state, self.view) {
             (State::Failed(_), _) => ["Close", "Retry", "", "", ""],
             (_, View2::Entry(_)) => ["", "", "", "", "Select"],
-            (_, View2::Locate) => ["", "", "", if self.muted { "Unmute" } else { "Mute" }, ""],
+            (_, View2::Locate) => ["", if self.muted { "Unmute" } else { "Mute" }, "", "Gain -", "Gain +"],
             (_, View2::Menu(..) | View2::Dolphin(_)) => ["", "", "", "", ""],
             _ => ["Close", self.range.other().label(), "", self.preset.other().label(), "Bookmark"],
         }
@@ -923,7 +929,7 @@ impl App for Detector {
             }
             View2::Locate => {
                 match key {
-                    Key::Edit => {
+                    Key::View => {
                         self.muted = !self.muted;
                         if self.muted {
                             self.beep = None;
@@ -931,9 +937,9 @@ impl App for Detector {
                             self.beep = Some(beep::Beep::start());
                         }
                     }
-                    Key::Up | Key::Down => {
+                    Key::Up | Key::Down | Key::Edit | Key::Run => {
                         if let Some(r) = self.radio() {
-                            r.step_gain(key == Key::Up);
+                            r.step_gain(matches!(key, Key::Up | Key::Run));
                         }
                     }
                     Key::Back | Key::Escape => self.close_locate(),
@@ -1014,6 +1020,9 @@ impl App for Detector {
 
     fn tick(&mut self, _: &mut Ui) {
         self.ticks += 1;
+        // The range can narrow while running, when the radio finds the oscillator's rail
+        let (b, r) = (self.band(), self.r());
+        self.cursor[r] = self.cursor[r].clamp(b.lo, b.hi);
         if let State::Starting(rx) = &self.state {
             match rx.try_recv() {
                 Ok(Ok(r)) => {
@@ -1044,7 +1053,7 @@ impl App for Detector {
         if self.view == View2::Locate {
             let r = locate::reading(&self.readings, self.now(), 0);
             if let Some(b) = &self.beep {
-                b.set(self.steady.update(r.now).map(|d| r.level(d)));
+                b.set(self.steady.update(r.now).map(locate::beep_level));
             }
         }
     }

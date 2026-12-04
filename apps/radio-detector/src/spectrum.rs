@@ -51,7 +51,9 @@ impl Line {
     }
 }
 
-/// The waterfall's rows, newest first, as many as it has room for.
+/// The waterfall's rows, newest first, as many as it has room for, each in dB over the
+/// floor when it was measured: a later change of gain moves the floor, and a row
+/// shaded against the floor of the moment would change with it.
 pub struct History {
     rows: VecDeque<Line>,
     keep: usize,
@@ -59,15 +61,21 @@ pub struct History {
     floor: Option<f32>,
 }
 
+/// A floor this far from the smoothed one is a change of gain, taken at once rather
+/// than eased into over rows shaded wrongly meanwhile.
+const FLOOR_JUMP_DB: f32 = 3.0;
+
 impl History {
     pub fn new(keep: usize) -> History {
         History { rows: VecDeque::new(), keep, floor: None }
     }
 
-    pub fn push(&mut self, line: Line) {
+    pub fn push(&mut self, mut line: Line) {
         if let Some(f) = line.floor() {
-            self.floor = Some(self.floor.map_or(f, |old| 0.8 * old + 0.2 * f));
+            self.floor = Some(self.floor.filter(|old| (f - old).abs() <= FLOOR_JUMP_DB).map_or(f, |old| 0.8 * old + 0.2 * f));
         }
+        let Some(floor) = self.floor else { return };
+        line.db.iter_mut().for_each(|v| *v -= floor);
         self.rows.push_front(line);
         self.rows.truncate(self.keep);
     }
@@ -85,6 +93,7 @@ impl History {
         self.rows.front()
     }
 
+    /// The floor now, dBFS: what the live spectrum line is measured against.
     pub fn floor(&self) -> Option<f32> {
         self.floor
     }
@@ -123,15 +132,23 @@ mod tests {
     }
 
     #[test]
-    fn history_keeps_the_newest() {
+    fn history_keeps_the_newest_and_a_row_keeps_its_shade() {
         let v = View::new(Range::Low.band(Preset::WiFi), 100e6, 2450e6);
-        let mut h = History::new(2);
-        for d in [-1.0, -2.0, -3.0] {
+        let row = |noise: f32, signal: f32| {
             let mut l = Line::empty(&v);
-            l.db[0] = d;
-            h.push(l);
-        }
+            l.db.iter_mut().for_each(|d| *d = noise);
+            l.db[0] = signal;
+            l
+        };
+        let mut h = History::new(2);
+        h.push(row(-90.0, -60.0));
+        assert_eq!(h.newest().unwrap().db[0], 30.0);
+        // The gain drops 12 dB: the old row stays 30 over its floor, the new one is
+        // measured against the new floor at once
+        h.push(row(-102.0, -62.0));
         let firsts: Vec<f32> = h.rows().map(|l| l.db[0]).collect();
-        assert_eq!(firsts, [-3.0, -2.0]);
+        assert_eq!(firsts, [40.0, 30.0]);
+        h.push(row(-102.0, -92.0));
+        assert_eq!(h.rows().count(), 2);
     }
 }

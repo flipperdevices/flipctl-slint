@@ -88,6 +88,14 @@ fn the_channel_bookmarks_are_drawn_only_in_tokens() {
 }
 
 #[test]
+fn the_pill_stays_whole_with_the_cursor_at_an_edge() {
+    let mut a = app(2);
+    a.cursor[0] = 2400e6;
+    let frame = shot("main-edge", a);
+    only_tokens("main-edge", &frame, &[ABOVE_FADE]);
+}
+
+#[test]
 fn the_other_screens_are_drawn_only_in_tokens() {
     let mut a = app(3);
     a.view = View2::Entry(band::FIRST_DIGIT);
@@ -130,7 +138,7 @@ fn the_other_screens_are_drawn_only_in_tokens() {
     let mut a = app(3);
     a.view = View2::Locate;
     for i in 0..200u64 {
-        a.readings.push_back(radio::Reading { t: i * 20_000, db: -80.0 + (i as f32 / 10.0), floor: -92.0, top: 0.0 });
+        a.readings.push_back(radio::Reading { t: i * 20_000, db: -80.0 + (i as f32 / 10.0), floor: -92.0 });
     }
     only_tokens("locate", &shot("locate", a), &[(0, 13, 256, 120)]);
 }
@@ -138,10 +146,9 @@ fn the_other_screens_are_drawn_only_in_tokens() {
 #[test]
 fn the_cursor_walks_the_grid_and_stops_at_the_edge() {
     let mut a = app(2);
-    let col = a.grid().col_hz;
     let before = a.cursor();
     a.step(Key::Right, 1.0);
-    assert!((a.cursor() - before - col).abs() < 1.0 || (a.cursor() / col).round() * col == a.cursor());
+    assert!((a.cursor() - before - 0.1e6).abs() < 1.0, "{}", a.cursor());
     a.cursor[0] = 2500e6;
     assert!(!a.set_cursor(2600e6));
     assert_eq!(a.cursor(), 2500e6);
@@ -183,13 +190,29 @@ fn the_decoder_window_wants_the_channel() {
 }
 
 #[test]
-fn both_ranges_open_at_twenty_megahertz() {
+fn wifi_opens_at_twenty_megahertz_full_at_four_hundred_and_the_cursor_stays() {
     let mut d = Detector::idle();
     assert_eq!(d.span(), 20e6);
     d.switch_range();
     assert_eq!(d.span(), 20e6);
+    d.cursor[1] = 5180e6;
+    d.switch_preset();
+    assert_eq!(d.span(), 400e6);
+    assert_eq!(d.cursor(), 5180e6);
+    d.switch_range();
+    assert_eq!(d.span(), 400e6);
+    // Out of the Wi-Fi band, back at its nearest edge
+    d.cursor[0] = 2300e6;
     d.switch_preset();
     assert_eq!(d.span(), 20e6);
-    d.switch_range();
-    assert_eq!(d.span(), 20e6);
+    assert_eq!(d.cursor(), 2400e6);
+}
+
+#[test]
+fn mute_lasts_past_leaving_locate() {
+    let mut a = app(3);
+    a.muted = true;
+    a.open_locate();
+    assert!(a.beep.is_none(), "muted stays silent on the way back in");
+    a.close_locate();
 }

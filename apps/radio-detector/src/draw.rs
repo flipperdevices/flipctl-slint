@@ -168,6 +168,12 @@ fn pill(s: &mut Surface, cx: i32, y: i32, w: i32, h: i32, t: &str, selected: boo
     text(s, &TITLE, t, cx - 1 - (ink - 1).div_euclid(2), mid - 5, color::WHITE);
 }
 
+/// The centre for something `w` wide meant to be centred on `cx`, moved as little as
+/// keeps it whole on the screen: the cursor goes to the edge, its pill stops short.
+fn on_screen(cx: i32, w: i32) -> i32 {
+    cx.clamp((w - 1) / 2, W - 1 - (w - 1) / 2)
+}
+
 fn odd(w: i32) -> i32 {
     if w % 2 == 0 {
         w + 1
@@ -271,7 +277,7 @@ pub fn main(sc: &Scene) -> Surface {
         let w = odd(PILL_W.max(pw(&TITLE, &sc.pill) - 1 + 2 * FLAG_PAD)) + 2 * gx;
         let full = gy == (PILL_BIG_H - PILL_H) / 2;
         let sel = !sc.bookmark_mode || gy > 0;
-        pill(&mut s, cx, PILL_Y - gy, w, PILL_H + 2 * gy, &sc.pill, sel, sel && sc.can_down, sel && sc.can_up, full);
+        pill(&mut s, on_screen(cx, w), PILL_Y - gy, w, PILL_H + 2 * gy, &sc.pill, sel, sel && sc.can_down, sel && sc.can_up, full);
     }
 
     // White fade over the bottom of the waterfall, the rows dissolving under the keys
@@ -336,6 +342,7 @@ fn bookmarks(s: &mut Surface, sc: &Scene, view: &View, cx: i32) -> i32 {
 fn entry_pill(s: &mut Surface, cx: i32, t: &str, digit: usize, up: bool, down: bool) {
     let mid = PILL_Y + 4;
     let w = odd(PILL_EDIT_W.max(pw(&TITLE, t) + 20));
+    let cx = on_screen(cx, w);
     pill(s, cx, mid - (PILL_EDIT_H - 1) / 2, w, PILL_EDIT_H, "", true, false, false, false);
     let ink = pw(&TITLE, t) - 1;
     let x0 = cx - 1 - (ink - 1).div_euclid(2);

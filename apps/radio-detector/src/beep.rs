@@ -19,9 +19,11 @@ const RATE: u32 = 48_000;
 /// One beep, and its fade in and out, so it clicks neither way.
 const TONE_MS: u32 = 40;
 const FADE_MS: u32 = 4;
-/// The gap after a beep, from the weakest signal heard to the strongest.
-const SLOWEST_MS: f32 = 900.0;
-const FASTEST_MS: f32 = 40.0;
+/// From one beep to the next, at level 0 and at level 1. In between it shrinks by the
+/// same factor for each step of level, so the rate climbs evenly rather than all at
+/// the end.
+const SLOWEST_MS: f32 = 1500.0;
+const FASTEST_MS: f32 = 80.0;
 /// The tone's pitch over the same span.
 const LOW_HZ: f32 = 900.0;
 const HIGH_HZ: f32 = 1800.0;
@@ -101,7 +103,8 @@ impl Tone {
         let fade = RATE * FADE_MS / 1000;
         let gap = |level: u32| {
             let l = level as f32 / 1000.0;
-            (RATE as f32 * (SLOWEST_MS + (FASTEST_MS - SLOWEST_MS) * l) / 1000.0) as u32
+            let period = SLOWEST_MS * (FASTEST_MS / SLOWEST_MS).powf(l);
+            (RATE as f32 * period / 1000.0) as u32 - tone
         };
         for _ in 0..n {
             // A new level cuts the gap short at once, so a stronger signal is heard
@@ -257,10 +260,13 @@ mod tests {
 
     #[test]
     fn stronger_beeps_faster_and_silent_is_silent() {
+        // One every 1.5 s, six a second three quarters up, twelve and more at the top
         let weak = beeps(0, 4000);
+        let busy = beeps(750, 4000);
         let strong = beeps(1000, 4000);
-        assert!((4..=5).contains(&weak), "{weak}");
-        assert!(strong >= 40, "{strong}");
+        assert_eq!(weak, 3);
+        assert!((22..=26).contains(&busy), "{busy}");
+        assert!(strong >= 48, "{strong}");
         assert_eq!(beeps(SILENT, 2000), 0);
     }
 

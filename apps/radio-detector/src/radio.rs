@@ -6,14 +6,16 @@
 //!
 //! - The spectrum of the view. A view narrower than 64 MHz is one capture at the
 //!   smallest rate that holds it in the inner 80% of its span, which is the part the
-//!   chip's filters leave flat; a wider one is a sweep at 80 Msps, 64 MHz a step, and a
-//!   row of the waterfall is one sweep. Each step waits out the retune, then keeps the
+//!   chip's filters leave flat, and on one side of the tuned centre where the rate
+//!   allows, so the chip's DC notch falls outside it; a wider one is a sweep at 80
+//!   Msps, 64 MHz a step, and a row of the waterfall is one sweep. Each step waits out the retune, then keeps the
 //!   strongest of a few averaged FFTs per bin, so a burst a few hundred microseconds
 //!   long still shows.
 //! - Locate: the power in a narrow band around one frequency, fifty times a second.
-//!   The gain is held and stepped: down when the samples near full scale, up again
-//!   while they stay small, or by hand. The readings are moved by each step, so the
-//!   figure means the same at any gain and goes on climbing near the target.
+//!   The gain is held, opens at `LOCATE_GAIN` and is stepped by hand (or by Locate
+//!   itself, when `LOCATE_AUTO_GAIN` is on: down near full scale, up again while
+//!   quiet). The readings are moved by each step from the gain held, so the figure
+//!   means the same at any gain and goes on climbing near the target.
 //! - The Bluetooth decoder on one advertising channel.
 //! - The Wi-Fi decoder on one 20 MHz channel, at 20 Msps centred on it: the chip's
 //!   own channel filter keeps the neighbours out, and OFDM leaves its DC carrier empty.
@@ -32,7 +34,7 @@ use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
 
 use crate::band::{Band, View, COLUMNS};
-use crate::birria::{Device, Gain, GainTable, ANTENNA_AUTO, BUSY};
+use crate::birria::{Device, Gain, GainTable, ANTENNA_AUTO, BUSY, UNSUPPORTED};
 use crate::ble;
 use crate::pin;
 use crate::spectrum::Line;
@@ -52,14 +54,12 @@ pub enum Want {
 }
 
 /// One Locate reading: when, microseconds from the radio's start, the band's power and
-/// the noise under it, in dB of full scale at the gain Locate started with, and where
-/// the bar tops out: full scale at the lowest gain Locate steps down to.
+/// the noise under it, in dB of full scale at the gain Locate started with.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Reading {
     pub t: u64,
     pub db: f32,
     pub floor: f32,
-    pub top: f32,
 }
 
 /// What the worker has for the screen, taken by it each tick.
@@ -111,12 +111,6 @@ impl HeldGain {
         self.changes = self.changes.wrapping_add(1);
         Ok(true)
     }
-
-    /// Where Locate's bar tops out, dB over full scale at the starting gain: full scale
-    /// at the lowest gain it steps down to.
-    fn top(&self) -> f32 {
-        self.table.map_or(0.0, |_| self.start.clamp(0, AUTO_RANGE) as f32 / 10.0)
-    }
 }
 
 impl Shared {
@@ -137,6 +131,9 @@ const SWEEP_RATE: u32 = 80_000_000;
 /// The part of a capture's span that is flat: the chip's filters and the library's
 /// half-bands both roll off past it.
 const USABLE: f64 = 0.8;
+/// How far a view keeps from the tuned centre when it can: the chip notches DC like a
+/// high-pass with its corner near 50 kHz, 1.4 dB down still at 100 kHz.
+const DC_CLEAR: f64 = 200e3;
 /// Locate and the decoder: 5 Msps, the target a quarter of it off the centre.
 const NARROW_RATE: u32 = 5_000_000;
 /// The Wi-Fi decoder's: a 20 MHz channel, and a 1 Mbps bit twenty samples long.
@@ -154,6 +151,11 @@ const ROW_MS: u64 = 40;
 const READING_SAMPLES: usize = 100_000;
 /// One press of Locate's gain, tenths of a dB.
 const GAIN_STEP: i32 = 30;
+/// Locate's own steps, off at the user's request: the gain stays where Locate opened
+/// it, and Up and Down move it.
+const LOCATE_AUTO_GAIN: bool = false;
+/// The gain Locate opens at, tenths of a dB over all codes 0.
+const LOCATE_GAIN: i32 = 0;
 /// Locate's own steps, tenths of a dB, and how far under the starting gain they go.
 const AUTO_STEP: i32 = 60;
 const AUTO_RANGE: i32 = 300;
@@ -186,6 +188,7 @@ impl Radio {
             Device::open(0).map_err(|e| format!("Could not open the Wi-Fi chip: {e}. Is another SDR app running?"))?,
         );
         device.set_auto_gain().map_err(|e| e.to_string())?;
+        learn_limits(&device);
         let shared = Arc::new(Shared {
             want: Mutex::new(Some(want)),
             out: Mutex::new(Out::default()),
@@ -240,14 +243,16 @@ impl Radio {
                 let total = table.map_or(0, |t| t.total(g));
                 let mut held = self.shared.gain.lock().unwrap();
                 *held = HeldGain { table, start: total, now: total, changes: held.changes.wrapping_add(1), manual: false };
-                drop(held);
                 self.device.set_gain(g)
             })
         } else {
             self.device.set_auto_gain()
         };
+        let r = r.map_err(|e| format!("Gain: {e}"));
+        // Then down to Locate's own, with the figure still at the gain held
+        let r = r.and_then(|()| if hold { self.shared.gain.lock().unwrap().set(&self.device, LOCATE_GAIN).map(|_| ()) } else { Ok(()) });
         if let Err(e) = r {
-            self.shared.fail(format!("Gain: {e}"));
+            self.shared.fail(e);
         }
     }
 
@@ -294,22 +299,31 @@ fn plan_rate(want: &Want) -> u32 {
     match want {
         Want::Spectrum { view, .. } => {
             let span = view.col_hz * COLUMNS as f64;
-            RATES.iter().copied().find(|r| f64::from(*r) * USABLE >= span).unwrap_or(SWEEP_RATE)
+            let beside = RATES.iter().copied().find(|r| f64::from(*r) * USABLE / 2.0 >= span + DC_CLEAR);
+            beside.or_else(|| RATES.iter().copied().find(|r| f64::from(*r) * USABLE >= span)).unwrap_or(SWEEP_RATE)
         }
         Want::Locate { .. } | Want::Ble { .. } => NARROW_RATE,
         Want::Wifi { .. } => WIFI_RATE,
     }
 }
 
-/// The centres a spectrum is measured at: one in the middle of a view the rate holds,
-/// else steps of the usable span across it, each kept where the chip tunes.
+/// The centres a spectrum is measured at: one just below a view half the usable span
+/// holds, or just above it at the bottom of the band, so its DC notch is outside the
+/// view; else one as low as a view the rate holds lets it, so the notch is left of the
+/// middle where the cursor is; else steps of the usable span across it, each kept where
+/// the chip tunes.
 pub fn plan_centres(view: &View, tunable: Band, rate: u32) -> Vec<f64> {
     let usable = f64::from(rate) * USABLE;
     let (lo, hi) = (view.lo().max(tunable.lo), view.hi().min(tunable.hi));
+    if usable / 2.0 >= hi - lo + DC_CLEAR {
+        if let Some(c) = [lo - DC_CLEAR, hi + DC_CLEAR].into_iter().find(|c| tunable.contains(*c)) {
+            return vec![c];
+        }
+    }
     let steps = (((hi - lo) / usable).ceil() as usize).max(1);
     (0..steps)
         .map(|i| (lo + usable / 2.0 + i as f64 * usable).clamp(tunable.lo, tunable.hi))
-        .map(|c| if steps == 1 { ((lo + hi) / 2.0).clamp(tunable.lo, tunable.hi) } else { c })
+        .map(|c| if steps == 1 { (hi - usable / 2.0).clamp(tunable.lo, tunable.hi) } else { c })
         .collect()
 }
 
@@ -322,6 +336,13 @@ pub fn narrow_centre(hz: f64, tunable: Band) -> (f64, f64) {
     } else {
         (hz + q, -q)
     }
+}
+
+/// Take this chip's tuning bands from the library, which narrows the top of 2.4 GHz
+/// when it finds the oscillator's rail below it.
+fn learn_limits(device: &Device) {
+    let bands: Vec<Band> = device.tuning_bands().into_iter().map(|(lo, hi)| Band { lo: lo as f64, hi: hi as f64 }).collect();
+    crate::band::set_limits(&bands);
 }
 
 /// Stream at the shared rate until told to quit; a cancel without quit restarts at the
@@ -357,6 +378,13 @@ fn reader(device: &Device, shared: &Shared, tx: &Sender<Block>, old: &Receiver<B
         if let Err(e) = result {
             if shared.quit.load(Relaxed) {
                 return;
+            }
+            // A centre past the rail: the narrower range moves the view, and the next
+            // read starts within it
+            if e.code == UNSUPPORTED {
+                learn_limits(device);
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
             }
             shared.fail(format!("The stream stopped: {e}"));
             std::thread::sleep(Duration::from_secs(1));
@@ -595,7 +623,7 @@ impl Locate {
                 let under = self.frames.get(self.frames.len() / 2).copied().unwrap_or(beside);
                 let floor = beside.min(under);
                 let up = self.up;
-                reading = Some(Reading { t: now(), db: db(self.best) + up, floor: db(floor) + up, top: up });
+                reading = Some(Reading { t: now(), db: db(self.best) + up, floor: db(floor) + up });
                 self.samples = 0;
                 self.best = 0.0;
                 self.group_best.fill(0.0);
@@ -641,6 +669,9 @@ impl<'a> Worker<'a> {
         for _ in 0..150 {
             match self.device.set_center_freq(hz as u64) {
                 Err(e) if e.code == BUSY => std::thread::sleep(Duration::from_millis(20)),
+                // Past the rail: the library rolled back and narrowed the band, and the
+                // screen follows the narrower one
+                Err(e) if e.code == UNSUPPORTED => return learn_limits(self.device),
                 Err(e) => return self.shared.fail(format!("Tuning to {:.1} MHz: {e}", hz / 1e6)),
                 Ok(()) => {
                     self.settle = (SETTLE_S * f64::from(self.shared.rate.load(Relaxed))) as usize;
@@ -708,7 +739,7 @@ impl<'a> Worker<'a> {
                 self.scan = None;
                 self.locate = None;
                 self.wifi = None;
-                let (centre, offset) = narrow_centre(hz, Band { lo: 2156e6, hi: 2610e6 });
+                let (centre, offset) = narrow_centre(hz, crate::band::Range::Low.tunable());
                 self.ble = Some((ble::Demod::new(ch, offset > 0.0), 0));
                 self.retune(centre);
             }
@@ -806,8 +837,7 @@ impl<'a> Worker<'a> {
             self.settle = (SETTLE_S * f64::from(NARROW_RATE)) as usize;
             return;
         }
-        let Some(mut r) = locate.feed(iq, || shared.now()) else { return };
-        r.top = held.top();
+        let Some(r) = locate.feed(iq, || shared.now()) else { return };
         // Its own steps: down near full scale, back up towards the start while quiet
         let peak = f32::from(locate.last_peak) / 32768.0;
         locate.quiet = if peak < QUIET { locate.quiet + 1 } else { 0 };
@@ -818,7 +848,7 @@ impl<'a> Worker<'a> {
         } else {
             None
         };
-        if let (Some(want), false) = (want, held.manual) {
+        if let (Some(want), false, true) = (want, held.manual, LOCATE_AUTO_GAIN) {
             locate.quiet = 0;
             let mut g = shared.gain.lock().unwrap();
             if let Err(e) = g.set(self.device, want) {
@@ -844,12 +874,21 @@ mod tests {
     fn a_narrow_view_is_one_capture_a_wide_one_a_sweep() {
         let band = Range::Low.band(Preset::WiFi);
         let tunable = Range::Low.tunable();
+        // 20 MHz on one side of the centre takes 80 Msps; the notch is below the view
         let v = View::new(band, 20e6, 2440e6);
         let w = Want::Spectrum { view: v, tunable };
-        assert_eq!(plan_rate(&w), 40_000_000);
-        assert_eq!(plan_centres(&v, tunable, 40_000_000).len(), 1);
+        assert_eq!(plan_rate(&w), 80_000_000);
+        assert_eq!(plan_centres(&v, tunable, 80_000_000), vec![v.lo() - DC_CLEAR]);
+        // At the bottom of the band it goes above
+        let t = Range::Low.tunable();
+        let v = View::new(t, 20e6, t.lo);
+        assert_eq!(plan_centres(&v, t, 80_000_000), vec![v.hi() + DC_CLEAR]);
         let v = View::new(band, 1e6, 2440e6);
-        assert_eq!(plan_rate(&Want::Spectrum { view: v, tunable }), 1_250_000);
+        assert_eq!(plan_rate(&Want::Spectrum { view: v, tunable }), 5_000_000);
+        // 50 MHz holds the notch, as far left as the span allows: 18 MHz in
+        let v = View::new(band, 50e6, 2440e6);
+        assert_eq!(plan_rate(&Want::Spectrum { view: v, tunable }), 80_000_000);
+        assert_eq!(plan_centres(&v, tunable, 80_000_000), vec![v.hi() - 32e6]);
         let v = View::new(band, 100e6, 2440e6);
         assert_eq!(plan_rate(&Want::Spectrum { view: v, tunable }), SWEEP_RATE);
         let c = plan_centres(&v, tunable, SWEEP_RATE);

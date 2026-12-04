@@ -3,11 +3,12 @@
 //! level bar, the best seen, and the strongest reading of each fifth of a second across
 //! the graph.
 //!
-//! The figure is dB of full scale at the gain Locate opened with. The radio steps the
-//! gain down near the target and back up away from it, and moves the readings by each
-//! step, so the figure means the same throughout and goes past 0 close in. The bar and
-//! the beep run from the noise up to full scale at the lowest gain it steps to, which
-//! stays put, and the signal counts as heard while it is `HEARD_DB` over the noise.
+//! The figure is dB of full scale at the gain Locate opened with. Up and Down, or Gain -
+//! and Gain +, step the gain, and the radio moves the readings by each step, so the
+//! figure means the same throughout and goes past 0 close in. The bar and the beep run
+//! from the noise to 0, where they are at their fullest and fastest, as
+//! Wi-Fi Scanner's are at its ceiling, and the signal counts as heard while it is
+//! `HEARD_DB` over the noise.
 
 use std::collections::VecDeque;
 
@@ -29,6 +30,10 @@ const HOLD_US: u64 = 1_000_000;
 /// the middle of its step, so it holds still while the Flipper does.
 const STEP_DB: f32 = 3.0;
 const HOLD_DB: f32 = 3.5;
+/// The beep at its slowest at this figure and under, and at its fastest from this one
+/// on: sparse while far, busy well before the target is reached.
+const BEEP_SLOW_DB: f32 = -65.0;
+const BEEP_FAST_DB: f32 = -25.0;
 /// Over the noise by this much is heard: the squelch line on the spectrum.
 pub const HEARD_DB: f32 = 5.0;
 /// One graph column, as Wi-Fi Scanner's.
@@ -43,8 +48,6 @@ pub struct Reading {
     pub best: Option<f32>,
     /// The noise beside the band, dBFS.
     pub floor: Option<f32>,
-    /// Where the bar tops out: full scale at the lowest gain Locate steps to.
-    pub top: f32,
     /// The strongest reading of each column, newest first.
     pub bins: Vec<Option<f32>>,
 }
@@ -81,17 +84,22 @@ pub fn reading(readings: &VecDeque<radio::Reading>, now: u64, columns: usize) ->
         last: readings.iter().rev().find(heard).map(|r| (now.saturating_sub(r.t), r.db)),
         best: readings.iter().filter(heard).map(|r| r.db).reduce(f32::max),
         floor,
-        top: readings.back().map_or(0.0, |r| r.top),
         bins,
     }
 }
 
 impl Reading {
-    /// Where `db` sits between the noise and the top, 0 to 1.
+    /// Where `db` sits on the bar, between the noise and full scale at the starting
+    /// gain, 0 to 1.
     pub fn level(&self, db: f32) -> f32 {
-        let floor = self.floor.unwrap_or(-100.0).min(self.top - HEARD_DB);
-        ((db - floor) / (self.top - floor)).clamp(0.0, 1.0)
+        let floor = self.floor.unwrap_or(-100.0).min(-HEARD_DB);
+        ((db - floor) / -floor).clamp(0.0, 1.0)
     }
+}
+
+/// The beep's level for the figure `db`, 0 to 1.
+pub fn beep_level(db: f32) -> f32 {
+    ((db - BEEP_SLOW_DB) / (BEEP_FAST_DB - BEEP_SLOW_DB)).clamp(0.0, 1.0)
 }
 
 /// The beep's level, held to steps.
@@ -201,7 +209,7 @@ mod tests {
     use super::*;
 
     fn r(t: u64, db: f32) -> radio::Reading {
-        radio::Reading { t, db, floor: -90.0, top: 0.0 }
+        radio::Reading { t, db, floor: -90.0 }
     }
 
     #[test]
@@ -212,15 +220,15 @@ mod tests {
         assert_eq!(x.best, Some(-58.0));
         assert_eq!(x.last, Some((100_000, -58.0)));
         assert_eq!(x.floor, Some(-90.0));
-        // The bar and the beep reach the top only at full scale
+        // The bar and the beep top out at full scale, and stay there past it
         assert_eq!(x.level(-90.0), 0.0);
         assert_eq!(x.level(-45.0), 0.5);
         assert_eq!(x.level(0.0), 1.0);
-        // With the gain 10 dB down, full scale is 10 dB up
-        let lowered: VecDeque<_> = readings.iter().map(|x| radio::Reading { top: 10.0, ..*x }).collect();
-        let x = reading(&lowered, 1_000_000, 10);
-        assert_eq!(x.level(-40.0), 0.5);
-        assert_eq!(x.level(10.0), 1.0);
+        assert_eq!(x.level(12.0), 1.0);
+        // The beep goes by the figure alone
+        assert_eq!(beep_level(-70.0), 0.0);
+        assert_eq!(beep_level(-35.0), 0.75);
+        assert_eq!(beep_level(-20.0), 1.0);
         // The current fifth of a second has nothing yet; the one before holds both
         assert_eq!(x.bins[0], None);
         assert_eq!(x.bins[1], Some(-58.0));

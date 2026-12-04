@@ -74,6 +74,7 @@ struct Lib {
     open: unsafe extern "C" fn(dev: *mut *mut RawDevice, index: u32) -> c_int,
     close: unsafe extern "C" fn(dev: *mut RawDevice) -> c_int,
     set_center_freq: unsafe extern "C" fn(dev: *mut RawDevice, frequency_hz: u64) -> c_int,
+    get_tuning_band: unsafe extern "C" fn(dev: *mut RawDevice, index: u32, minimum_hz: *mut u64, maximum_hz: *mut u64) -> c_int,
     set_sample_rate: unsafe extern "C" fn(dev: *mut RawDevice, samples_per_second: u32) -> c_int,
     set_tuner_gain_mode: unsafe extern "C" fn(dev: *mut RawDevice, manual: c_int) -> c_int,
     set_gain_codes: unsafe extern "C" fn(dev: *mut RawDevice, gain: *const Gain) -> c_int,
@@ -115,6 +116,7 @@ fn open_lib() -> Result<Lib, String> {
         open: sym!("birriasdr_open"),
         close: sym!("birriasdr_close"),
         set_center_freq: sym!("birriasdr_set_center_freq"),
+        get_tuning_band: sym!("birriasdr_get_tuning_band"),
         set_sample_rate: sym!("birriasdr_set_sample_rate"),
         set_tuner_gain_mode: sym!("birriasdr_set_tuner_gain_mode"),
         set_gain_codes: sym!("birriasdr_set_gain_codes"),
@@ -142,6 +144,8 @@ fn lib() -> &'static Lib {
 
 /// The device is starting, stopping or restarting a read; try again.
 pub const BUSY: i32 = -4;
+/// A frequency the chip cannot tune, or a band this board cannot reach.
+pub const UNSUPPORTED: i32 = -8;
 
 /// set_antenna: both chains receive and the stronger one is captured.
 pub const ANTENNA_AUTO: u8 = 0xff;
@@ -197,6 +201,21 @@ impl Device {
 
     pub fn set_sample_rate(&self, rate: u32) -> Result<(), Error> {
         check(unsafe { (lib().set_sample_rate)(self.raw, rate) }, "set_sample_rate")
+    }
+
+    /// The contiguous bands this chip tunes, Hz, inclusive: narrower than the nominal
+    /// ones once the library has found an oscillator's rail. Safe during a read.
+    pub fn tuning_bands(&self) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        for index in 0.. {
+            let (mut lo, mut hi) = (0, 0);
+            match unsafe { (lib().get_tuning_band)(self.raw, index, &mut lo, &mut hi) } {
+                0.. => out.push((lo, hi)),
+                UNSUPPORTED => {}
+                _ => break,
+            }
+        }
+        out
     }
 
     /// Live: allowed while reading.

@@ -44,6 +44,20 @@ impl Band {
 /// calibration edges (MT_RF_MIN_HZ..MT_RF_5G_MAX_HZ in its mt7921.h).
 pub const TUNABLE: [Band; 2] = [Band { lo: 2156e6, hi: 2610e6 }, Band { lo: 4500e6, hi: 7200e6 }];
 
+/// What this chip tunes, as the library reports it: inside `TUNABLE`, and lower at
+/// the top of 2.4 GHz on a chip whose oscillator reaches its rail first.
+static LIMITS: std::sync::RwLock<[Band; 2]> = std::sync::RwLock::new(TUNABLE);
+
+/// Narrow the ranges to the library's `bands`.
+pub fn set_limits(bands: &[Band]) {
+    *LIMITS.write().unwrap() = narrowed(bands);
+}
+
+/// Each range within the band of `bands` it overlaps, or as it is without one.
+fn narrowed(bands: &[Band]) -> [Band; 2] {
+    TUNABLE.map(|t| bands.iter().find(|b| b.lo < t.hi && b.hi > t.lo).map_or(t, |b| Band { lo: t.lo.max(b.lo), hi: t.hi.min(b.hi) }))
+}
+
 impl Range {
     pub fn other(self) -> Range {
         match self {
@@ -62,8 +76,8 @@ impl Range {
 
     pub fn tunable(self) -> Band {
         match self {
-            Range::Low => TUNABLE[0],
-            Range::High => TUNABLE[1],
+            Range::Low => LIMITS.read().unwrap()[0],
+            Range::High => LIMITS.read().unwrap()[1],
         }
     }
 
@@ -95,7 +109,7 @@ impl Preset {
 }
 
 /// The spans narrower than a whole band, widest first.
-const SPANS_MHZ: [f64; 10] = [1000.0, 500.0, 200.0, 100.0, 50.0, 20.0, 10.0, 5.0, 2.0, 1.0];
+const SPANS_MHZ: [f64; 10] = [1000.0, 400.0, 200.0, 100.0, 50.0, 20.0, 10.0, 5.0, 2.0, 1.0];
 
 /// The spans `band` can be shown at, widest first: the whole of it, then every
 /// round span narrower than that.
@@ -191,6 +205,13 @@ pub fn mhz(hz: f64, decimals: usize) -> String {
 /// The span in the title strip, in whole MHz.
 pub fn span_text(view: &View) -> String {
     format!("Span {} MHz", (view.col_hz * COLUMNS as f64 / 1e6).round())
+}
+
+/// One press of Left or Right: 0.1 MHz, or on a view too wide for that to move the
+/// cursor a column, the smallest round step that does.
+pub fn tuning_step(col_hz: f64) -> f64 {
+    const STEPS_MHZ: [f64; 10] = [0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0];
+    STEPS_MHZ.iter().map(|m| m * 1e6).find(|s| *s >= col_hz).unwrap_or(100e6)
 }
 
 /// The cursor as the pill shows it: in MHz, with as many places as a column can tell
@@ -299,6 +320,21 @@ mod tests {
         assert_eq!(b[1], (2412e6, "CH1".into()));
         assert!(b.contains(&(2480e6, "BLE 39".into())));
         assert!(b.contains(&(5745e6, "CH149".into())) && b.contains(&(6695e6, "6G CH149".into())));
+    }
+
+    #[test]
+    fn the_cursor_steps_a_tenth_of_a_megahertz_or_a_column() {
+        assert_eq!(tuning_step(20e6 / COLUMNS as f64), 0.1e6);
+        assert_eq!(tuning_step(1e6 / COLUMNS as f64), 0.1e6);
+        assert_eq!(tuning_step(50e6 / COLUMNS as f64), 0.2e6);
+        assert_eq!(tuning_step(400e6 / COLUMNS as f64), 2e6);
+    }
+
+    #[test]
+    fn the_library_narrows_the_ranges() {
+        let n = narrowed(&[Band { lo: 2156e6, hi: 2603e6 }, Band { lo: 4500e6, hi: 7200e6 }]);
+        assert_eq!(n, [Band { lo: 2156e6, hi: 2603e6 }, TUNABLE[1]]);
+        assert_eq!(narrowed(&[]), TUNABLE);
     }
 
     #[test]

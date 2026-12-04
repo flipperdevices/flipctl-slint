@@ -6,8 +6,8 @@
 #
 # The library is the versioned file, not the .so.0 link to it, which tar cannot hand
 # over by name; src/birria.rs opens it by that name.
-usr/lib/aarch64-linux-gnu/libbirriasdr.so.0.1.0 file:///mnt/flipper/SDR/release-2026-11-30/flipperone-sdrpp-arm64.tar.gz 2d646bc6bc8ea6d864fc4b1e574ec3d7c36452eded1f4f2c839cfe8f67ad5e2f
-usr/bin/birria_burst file:///mnt/flipper/SDR/release-2026-11-30/flipperone-sdrpp-arm64.tar.gz 2d646bc6bc8ea6d864fc4b1e574ec3d7c36452eded1f4f2c839cfe8f67ad5e2f
-usr/share/doc/birriasdr/LICENSE file:///mnt/flipper/SDR/release-2026-11-30/flipperone-sdrpp-arm64.tar.gz 2d646bc6bc8ea6d864fc4b1e574ec3d7c36452eded1f4f2c839cfe8f67ad5e2f
-usr/share/doc/birriasdr/BSD-3-Clause-Clear.txt file:///mnt/flipper/SDR/release-2026-11-30/flipperone-sdrpp-arm64.tar.gz 2d646bc6bc8ea6d864fc4b1e574ec3d7c36452eded1f4f2c839cfe8f67ad5e2f
-usr/share/doc/birriasdr/NOTICE file:///mnt/flipper/SDR/release-2026-11-30/flipperone-sdrpp-arm64.tar.gz 2d646bc6bc8ea6d864fc4b1e574ec3d7c36452eded1f4f2c839cfe8f67ad5e2f
+usr/lib/aarch64-linux-gnu/libbirriasdr.so.0.1.0 file:///mnt/flipper/SDR/release-2026-12-04/flipperone-sdrpp-arm64.tar.gz 2701c4ec181f6e4969c2f64e958aca2d58ac3d31bbd14d6bb55b94091b40c7d1
+usr/bin/birria_burst file:///mnt/flipper/SDR/release-2026-12-04/flipperone-sdrpp-arm64.tar.gz 2701c4ec181f6e4969c2f64e958aca2d58ac3d31bbd14d6bb55b94091b40c7d1
+usr/share/doc/birriasdr/LICENSE file:///mnt/flipper/SDR/release-2026-12-04/flipperone-sdrpp-arm64.tar.gz 2701c4ec181f6e4969c2f64e958aca2d58ac3d31bbd14d6bb55b94091b40c7d1
+usr/share/doc/birriasdr/BSD-3-Clause-Clear.txt file:///mnt/flipper/SDR/release-2026-12-04/flipperone-sdrpp-arm64.tar.gz 2701c4ec181f6e4969c2f64e958aca2d58ac3d31bbd14d6bb55b94091b40c7d1
+usr/share/doc/birriasdr/NOTICE file:///mnt/flipper/SDR/release-2026-12-04/flipperone-sdrpp-arm64.tar.gz 2701c4ec181f6e4969c2f64e958aca2d58ac3d31bbd14d6bb55b94091b40c7d1
