@@ -2592,14 +2592,14 @@ mod detail {
         let builds = match u.on_channel() {
             Ok(builds) => builds,
             Err(why) => {
-                let mut out = vec![row("Channel", u.channel.name()), divider()];
+                let mut out = vec![no_version(), row("Channel", u.channel.name()), divider()];
                 out.extend(wrapped(&why));
                 return out;
             }
         };
         let Some(image) = builds.get(u.at) else {
             let none = format!("no {} build to install", u.channel.name());
-            return vec![row("Channel", u.channel.name()), divider(), text(&none)];
+            return vec![no_version(), row("Channel", u.channel.name()), divider(), text(&none)];
         };
         let version = if *applying == Applying::No {
             chevron("Version", &image.version)
@@ -2649,6 +2649,12 @@ mod detail {
             "system" => "System files changed",
             _ => "Unknown",
         }
+    }
+
+    /// The Version row of a channel with nothing to offer, kept so that Channel does
+    /// not move when the channel changes.
+    fn no_version() -> DetailRow {
+        dim("Version", "-")
     }
 
     fn profile_rows(p: &ProfileScreen) -> Vec<DetailRow> {
@@ -2729,6 +2735,7 @@ mod detail {
                     }
                     None if p.forced() => out.push(text("no build for these profiles")),
                     None => {
+                        out.push(no_version());
                         out.push(row("Channel", p.channel.name()));
                         let none = format!("no newer {} build", p.channel.name());
                         out.push(text(&none));
