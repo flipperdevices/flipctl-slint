@@ -682,8 +682,8 @@ fn status_columns(frame: &[flipper_ui::Gray8], row: usize, threshold: u8) -> Vec
     let stride = usize::from(theme::PANEL_W);
     let top = SUB_TOP + row * (ROW_H + 1);
     // Stop short of the selector's right edge and corner stairs, which are ink but
-    // not status: with no scrollbar the frame runs to x250.
-    (140..246).filter(|x| (top..top + ROW_H).any(|y| frame[y * stride + x].0 < threshold)).collect()
+    // not status: with no scrollbar the frame's edge is x249..251.
+    (140..248).filter(|x| (top..top + ROW_H).any(|y| frame[y * stride + x].0 < threshold)).collect()
 }
 
 /// The chevrons of a `< ON >` status hold still when the value changes width.
@@ -715,11 +715,11 @@ fn toggle_chevrons_do_not_move_with_the_value() {
     let off = ends("< OFF >");
     let on = ends("< ON >");
     assert_eq!(off, on, "the chevrons moved when the value changed width");
-    // And they land where MenuLine.js's arithmetic puts them: the row is 224 wide
-    // at x5, '>' sits against x224 - status_pad_r, and '<' is
-    // spacing + textWidth("OFF") + spacing further left.
-    assert_eq!(off.0, 165, "left chevron starts");
-    assert_eq!(off.1, 223, "right chevron ends");
+    // And they land where MenuLine.js's arithmetic puts them, on a row as wide as
+    // the selector (247 at x5, see docs/inventory.md): '>' sits against
+    // x252 - status_pad_r, and '<' is spacing + textWidth("OFF") + spacing further left.
+    assert_eq!(off.0, 188, "left chevron starts");
+    assert_eq!(off.1, 246, "right chevron ends");
 }
 
 /// An unfocused toggle shows the bare value, right-aligned, with no chevrons.
@@ -738,7 +738,7 @@ fn unfocused_toggle_drops_its_chevrons() {
     // Unfocused status is the dim tone, so anything not white counts.
     let cols = status_columns(&frame, 0, 255);
     let (first, last) = (*cols.first().unwrap(), *cols.last().unwrap());
-    assert_eq!(last, 223, "the value must be flush with status_pad_r");
+    assert_eq!(last, 246, "the value must be flush with status_pad_r");
     assert_eq!(last - first + 1, 21, "only \"OFF\" should be drawn, 21px wide");
 }
 
