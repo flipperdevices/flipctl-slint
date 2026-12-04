@@ -253,7 +253,7 @@ if [ "$CROSS" = yes ]; then
     # rebuild what the other left, forever.
     HERE=$(cd "$(dirname "$0")" && pwd)
     XT="$HERE/target/cross"
-    mkdir -p "$XT/home"
+    mkdir -p "$XT"
     # Which command builds the image: BuildKit is what docker means by a builder from
     # 23 on, and the CLI reaches it through the buildx plugin. Without that plugin
     # `docker build` falls back to the classic builder and says so on every run, and
@@ -272,12 +272,14 @@ if [ "$CROSS" = yes ]; then
         exit 1
     fi
     started=$SECONDS
-    # As the invoking user, so nothing in the tree comes back owned by root. The
-    # profile overrides are the device build's, so the two produce the same binary.
+    # The profile overrides are the device build's, so the two produce the same binary.
     # target/ and the cargo home live in docker volumes: a bind mount from macOS
     # truncates mtimes, so cargo took every crate for changed and rebuilt it all.
+    # The container runs as root to write those volumes, so the one file it puts in
+    # the tree is handed back to the invoking user.
     docker run --rm \
         -v "$HERE:/src" -w /src \
+        -e HOST_OWNER="$(id -u):$(id -g)" \
         -v flipctl-cross-target:/target -e CARGO_TARGET_DIR=/target \
         -v flipctl-cargo-home:/cargo -e CARGO_HOME=/cargo \
         -e CARGO_PROFILE_RELEASE_LTO=false -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
@@ -285,7 +287,8 @@ if [ "$CROSS" = yes ]; then
         flipctl-cross \
         sh -ec 'cargo build --release --target aarch64-unknown-linux-gnu \
             -p flipctl --features device,slint,remote,wayland,gpu
-            cp /target/aarch64-unknown-linux-gnu/release/flipctl /src/target/cross/flipctl'
+            cp /target/aarch64-unknown-linux-gnu/release/flipctl /src/target/cross/flipctl
+            chown "$HOST_OWNER" /src/target/cross/flipctl'
     echo "== cross-built in $((SECONDS - started))s =="
     # Pushed as a file rather than built there, so the install below is the same
     # rename either way.
