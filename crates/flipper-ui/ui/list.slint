@@ -384,10 +384,9 @@ export component MenuBody inherits Rectangle {
     in property <int> selected;
     // First visible row. Seven items in a five-row viewport, so the list scrolls.
     in property <int> scroll;
-    // Row 0 drawn as a card, with these two grey lines; shown at the top only.
+    // Row 0 drawn as a card, with this grey line; shown at the top only.
     in property <bool> head_card;
     in property <string> head_info;
-    in property <string> head_right;
     // How much lower every row after the tall first one sits while it is in view.
     property <length> head_extra: root.head_card && root.scroll == 0
         ? FlipperTheme.head_row_h - FlipperTheme.menu_line_h
