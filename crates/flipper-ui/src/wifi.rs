@@ -1007,8 +1007,8 @@ pub enum DetailAct {
     /// holding OK on it, so there is nothing for a press to do and it does not
     /// flash.
     Password,
-    /// A card. Selectable, and pressing it flashes and does nothing: the
-    /// prototype leaves the address editor for later and this is its handle.
+    /// A card. Selectable, and pressing it says Not implemented: the prototype
+    /// leaves the address editor for later and this is its handle.
     Card,
 }
 

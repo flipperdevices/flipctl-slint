@@ -8451,9 +8451,22 @@ fn panel(
                                 // A toggle flips on ok as well as on left and right,
                                 // matching the onToggle branch there.
                                 Some(wifi::DetailAct::AutoJoin) => d.set_autoconnect(),
-                                // A card is reachable and pressing it flashes; the
-                                // address editor behind it is not written yet, there
-                                // or here.
+                                // The address editor behind a card is not written
+                                // yet, there or here.
+                                Some(wifi::DetailAct::Card) => {
+                                    let ipv6 = view.rows[..d.selected as usize]
+                                        .iter()
+                                        .any(|r| r.act == wifi::DetailAct::Card);
+                                    dialog = Some(Dialog {
+                                        lines: vec![
+                                            if ipv6 { "IPv6" } else { "IPv4" }.into(),
+                                            "Not implemented".into(),
+                                        ],
+                                        left: "Back",
+                                        right: "",
+                                        act: DialogAct::None,
+                                    });
+                                }
                                 _ => {}
                             }
                             wifi_dirty = true;
