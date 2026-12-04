@@ -60,7 +60,9 @@
   .show .zone span { display: block; }
   /* Over the panel and under the photo, so the bezel frames it like the glass. The
      panel goes dark rather than keeping its last frame, which would read as a
-     device that is up and simply not changing. */
+     device that is up and simply not changing. The same glass says it is waiting
+     until the first frame lands, since the bare amber ground reads as a blank
+     screen. */
   #nosignal {
     position: absolute; z-index: 1; display: none;
     align-items: center; justify-content: center;
@@ -69,7 +71,19 @@
   #nosignal span {
     font: bold 11cqw monospace; letter-spacing: .08em; color: #FF8200;
   }
-  body.nosignal #nosignal { display: flex; }
+  #nosignal .wait { display: none; }
+  body.waiting #nosignal, body.nosignal #nosignal { display: flex; }
+  body.waiting #nosignal .wait { display: inline; }
+  /* Thirteen characters where NO SIGNAL has nine, so smaller to fit the glass. */
+  #nosignal .wait { font-size: 8cqw; }
+  body.waiting #nosignal .lost { display: none; }
+  /* The dots step in over a width kept for all three, so the word does not move. */
+  #nosignal .dots { display: inline-block; width: 3ch; text-align: left; }
+  #nosignal .dots::after {
+    content: '...'; display: inline-block; overflow: hidden; vertical-align: bottom;
+    width: 0; animation: dots 1.2s steps(4, end) infinite;
+  }
+  @keyframes dots { to { width: 4ch; } }
   /* The page's controls and its status, one above the other under the tab bar. */
   #hud {
     position: fixed; top: 60px; left: 24px; z-index: 10;
@@ -104,13 +118,14 @@
 <div id="wrap">
   <div id="glow"></div>
   <canvas id="panel" width="256" height="144"></canvas>
-  <div id="nosignal"><span>NO SIGNAL</span></div>
+  <div id="nosignal"><span class="lost">NO SIGNAL</span><span class="wait">CONNECTING<span class="dots"></span></span></div>
   <img id="photo" src="device.png" alt="">
 </div>
 
 <script src="remote.js"></script>
 <script>
 flipperTabs();
+document.body.classList.add('waiting');
 
 const SCREEN = { l: 33.94, t: 28.89, w: 28.76, h: 30.65 };
 
@@ -175,9 +190,22 @@ document.getElementById('toggle').addEventListener('change', e => {
   document.body.classList.toggle('show', e.target.checked);
 });
 
-flipperStream((grey, x, y, w, h) => blitter.draw(grey, x, y, w, h),
+// The glass stays up until a frame is drawn, not until the stream answers: a
+// connection that only carries heartbeats has nothing to show yet.
+let drawn = false;
+flipperStream((grey, x, y, w, h) => {
+                blitter.draw(grey, x, y, w, h);
+                if (!drawn) {
+                  drawn = true;
+                  document.body.classList.remove('waiting', 'nosignal');
+                }
+              },
               (text, ok) => {
                 stat.textContent = text;
-                document.body.classList.toggle('nosignal', ok === false);
+                if (ok === false) {
+                  drawn = false;
+                  document.body.classList.remove('waiting');
+                  document.body.classList.add('nosignal');
+                }
               });
 </script>
