@@ -190,9 +190,12 @@ usage: flipctl [--panel [--kms-device PATH]] [--png PATH]
                  shows by default
   --assets DIR   where device.png lives (default: crates/flipper-ui/assets/remote)
   --png PATH     render one frame headlessly and write an 8-bit greyscale PNG
-  --screen NAME  with --png, render a menu level: main, network, settings, power, haptics, system or leds;
-                 a detail screen by name (system, ethernet, routing, disk,
-                 battery, modem, update); or manager and manager-info
+  --screen NAME  with --png, render a menu level: main, network, settings,
+                 power, haptics, system-menu or leds; a detail screen by name
+                 (system, ethernet, routing, disk, battery, modem, update);
+                 manager and manager-info; or the Desktop and Minimal home
+                 screens, desktop (--select is the animation frame) and minimal
+                 (--select 1 shows the bubble, 2 with the mouth open)
   --select N     with --screen, which row is selected
   --modal        with --png, draw the airplane-block dialog over the screen
   --press SLOT   with --png, draw soft slot SLOT in its pressed state. The real
@@ -4453,15 +4456,33 @@ fn png(
         screen.set_idle_pressed_slot(slot);
     }
 
-    // `desktop` is the idle screen as the Desktop profile shows it, `--select` a frame.
-    if which.as_deref() == Some("desktop") {
-        show_idle_anim(&screen, true);
-        screen.set_idle_anim_frame(select.unwrap_or(0));
+    // The Desktop and Minimal home screens, under that profile's name whatever this
+    // machine booted.
+    match which.as_deref() {
+        Some("desktop") => {
+            screen.set_idle_classic(false);
+            screen.set_has_profile(true);
+            screen.set_profile("Desktop Computer".into());
+            show_idle_anim(&screen, true);
+            screen.set_idle_anim_frame(select.unwrap_or(0));
+        }
+        Some("minimal") => {
+            let (line, _) = flipper_ui::mascot::JOKES[0];
+            screen.set_idle_classic(false);
+            screen.set_has_profile(true);
+            screen.set_profile("Minimal".into());
+            screen.set_idle_mascot(true);
+            screen.set_idle_talk(select.unwrap_or(0) > 0);
+            screen.set_idle_mouth(select == Some(2));
+            screen.set_idle_joke(line.into());
+            screen.set_idle_joke_typed(line.into());
+        }
+        _ => {}
     }
 
     // Any menu level can be rendered on its own, which is the only way to check a
     // submenu's geometry without a device in front of you.
-    if let Some(name) = which.as_deref() {
+    if let Some(name) = which.as_deref().filter(|n| !matches!(*n, "desktop" | "minimal")) {
         let net = flipper_ui::net::NetSource::spawn().get();
         // The Network menu's 5G Modem entries come from ModemManager, which the
         // watcher reads on a thread of its own: give it its first reading.
@@ -4478,7 +4499,7 @@ fn png(
             "leds" => &demo::LEDS,
             "power" => &demo::POWER,
             "haptics" => &demo::HAPTICS,
-            "system" => &demo::SYSTEM,
+            "system-menu" => &demo::SYSTEM,
             _ => &demo::MAIN,
         };
         demo::apply_menu(&screen, menu, &net);
