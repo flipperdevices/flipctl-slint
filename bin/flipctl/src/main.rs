@@ -501,9 +501,7 @@ mod demo {
         Shutdown,
         /// Open one of the detail screens.
         Detail(Detail),
-        /// The boot menu, which lists the bootable profiles. No row opens it since
-        /// OS Profiles left Settings; kept to put back.
-        #[allow(dead_code)]
+        /// The boot menu, which lists the bootable profiles.
         Boot,
         /// The Wi-Fi page: the radio, the network in use, and the lists a person
         /// joins one from.
@@ -682,6 +680,7 @@ mod demo {
         rows: &[
             Row { label: "System Info", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::System) },
             Row { label: "Disk Info", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Disk) },
+            Row { label: "OS Profiles", icon: 0, frames: 1, stat: Stat::None, act: Act::Boot },
             Row { label: "Update FlipperOS", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Profile) },
             Row { label: "Reinstall FlipperOS", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Update) },
             Row { label: "Debug Mode", icon: 0, frames: 1, stat: Stat::DebugMode, act: Act::DebugMode },
