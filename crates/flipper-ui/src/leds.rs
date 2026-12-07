@@ -3,10 +3,12 @@
 //!
 //! The MCU scales every LED in a group by a group setting, 0 (off) to 255 (full),
 //! which the LED driver exposes on its controller device. A change is written as it
-//! is made, off the render loop, since the write goes through sudo, and saved in
-//! flipctl's settings, which flipctl puts back on the MCU when it starts: 50% until
-//! one is saved. The MCU's own menu can change the setting too, with no notice to
-//! the host, so a group with nothing waiting is always read back from the MCU.
+//! is made, off the render loop, since the write goes through sudo, and saved as a
+//! percentage in the metadata partition, `leds.net` and `leds.pwr`, which every
+//! profile shares. flipctl puts it back on the MCU when it starts: 50% until one is
+//! saved, or what an older flipctl saved in the profile's own settings. The MCU's
+//! own menu can change the setting too, with no notice to the host, so a group with
+//! nothing waiting is always read back from the MCU.
 
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -32,7 +34,15 @@ impl Group {
         }
     }
 
-    /// Where the setting is saved, as a percentage.
+    /// Its key under `leds` in the metadata partition, holding a percentage.
+    fn meta(self) -> &'static str {
+        match self {
+            Group::Link => "net",
+            Group::Power => "pwr",
+        }
+    }
+
+    /// Where an older flipctl saved it, in the profile's settings.
     fn key(self) -> &'static str {
         match self {
             Group::Link => "led_link_percent",
@@ -70,33 +80,48 @@ pub fn read(group: Group) -> Option<u8> {
 
 /// Write `value` for `group` and save it.
 pub fn set(group: Group, value: u8) {
-    hold(group, value);
-    crate::settings::set(group.key(), &percent(value).to_string());
+    hold(group, value, true);
 }
 
 /// Put the saved settings, or 50%, back on the MCU. A group already there is not
-/// written, since each write costs the MCU a flash write.
+/// written, since each write costs the MCU a flash write. Reads the metadata
+/// partition, which takes sudo and a fifth of a second: call it off the render loop.
 pub fn restore() {
     if !available() {
         return;
     }
+    let meta = crate::boot::sudo(&["flipmeta", "get", "leds"]).unwrap_or_default();
     for group in Group::ALL {
-        let want = crate::settings::get(group.key())
-            .and_then(|v| v.parse::<u8>().ok())
-            .map_or(raw(DEFAULT_PERCENT), raw);
-        if read(group) != Some(want) {
-            hold(group, want);
+        let (want, migrate) = match saved(&meta, group) {
+            Some(p) => (raw(p), false),
+            // A setting the profile kept goes to the partition once, from here.
+            None => match crate::settings::get(group.key()).and_then(|v| v.parse::<u8>().ok()) {
+                Some(p) => (raw(p), true),
+                None => (raw(DEFAULT_PERCENT), false),
+            },
+        };
+        if read(group) != Some(want) || migrate {
+            hold(group, want, migrate);
         }
     }
+}
+
+/// A group's saved percentage out of `flipmeta get leds`.
+fn saved(meta: &str, group: Group) -> Option<u8> {
+    let p = crate::update::json::number(meta, group.meta())?;
+    u8::try_from(p).ok().filter(|p| *p <= 100)
 }
 
 /// The percentage a group starts at until one is saved.
 const DEFAULT_PERCENT: u8 = 50;
 
-/// Hand `value` to the writer.
-fn hold(group: Group, value: u8) {
+/// Hand `value` to the writer, and with `save` have it saved once written.
+fn hold(group: Group, value: u8, save: bool) {
     let w = writer();
-    w.held.lock().unwrap().values[group.index()] = Some(value);
+    let mut held = w.held.lock().unwrap();
+    held.values[group.index()] = Some(value);
+    held.save[group.index()] |= save;
+    drop(held);
     w.wake.notify_one();
 }
 
@@ -135,6 +160,8 @@ pub fn label(raw: u8) -> String {
 
 struct Held {
     values: [Option<u8>; 2],
+    /// Save the group's value once it is written.
+    save: [bool; 2],
 }
 
 struct Writer {
@@ -148,7 +175,10 @@ fn writer() -> &'static Writer {
     let mut fresh = false;
     let w = WRITER.get_or_init(|| {
         fresh = true;
-        Writer { held: Mutex::new(Held { values: [None; 2] }), wake: Condvar::new() }
+        Writer {
+            held: Mutex::new(Held { values: [None; 2], save: [false; 2] }),
+            wake: Condvar::new(),
+        }
     });
     if fresh {
         thread::spawn(move || flush(w));
@@ -156,8 +186,10 @@ fn writer() -> &'static Writer {
     w
 }
 
-/// Write held values. A value stays held until it is written, so a read in between
-/// does not show the old one, and presses made during a write go out as one.
+/// Write held values, then save the ones asked to be. A value stays held until it is
+/// written, so a read in between does not show the old one, and presses made during
+/// a write or a save go out as one: the partition is written once a run of presses
+/// settles, not once per press.
 fn flush(w: &'static Writer) {
     let mut held = w.held.lock().unwrap();
     loop {
@@ -175,11 +207,25 @@ fn flush(w: &'static Writer) {
             }
         }
         held = w.held.lock().unwrap();
-        for (slot, written) in held.values.iter_mut().zip(values) {
-            if *slot == written {
-                *slot = None;
+        let mut save = Vec::new();
+        for (i, written) in values.iter().enumerate() {
+            if held.values[i] != *written {
+                continue;
+            }
+            held.values[i] = None;
+            if let Some(v) = written.filter(|_| std::mem::take(&mut held.save[i])) {
+                save.push((Group::ALL[i], v));
             }
         }
+        drop(held);
+        for (group, v) in save {
+            let key = format!("leds.{}", group.meta());
+            let p = percent(v).to_string();
+            if crate::boot::sudo(&["flipmeta", "set", "--json", &key, &p]).is_none() {
+                eprintln!("leds           cannot save {key} in the metadata partition");
+            }
+        }
+        held = w.held.lock().unwrap();
     }
 }
 
@@ -208,6 +254,15 @@ mod tests {
         assert_eq!(label(140), "55%");
         assert_eq!(label(step(140, true)), "60%");
         assert_eq!(label(step(140, false)), "50%");
+    }
+
+    #[test]
+    fn the_saved_percentages_are_read_out_of_the_metadata() {
+        let meta = r#"{ "net": 30, "pwr": 100 }"#;
+        assert_eq!(saved(meta, Group::Link), Some(30));
+        assert_eq!(saved(meta, Group::Power), Some(100));
+        assert_eq!(saved(r#"{ "net": 300 }"#, Group::Link), None);
+        assert_eq!(saved("", Group::Power), None);
     }
 
     #[test]

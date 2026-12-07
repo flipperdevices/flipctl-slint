@@ -5000,9 +5000,13 @@ fn panel(
     let mut buzz = if headless || wayland { None } else { flipper_ui::haptic::Haptic::open().ok() };
     // The LEDs are ours for the life of the process, on the same terms: the group
     // settings first, since the network LEDs' colours are worked out under them.
+    // On a thread: the saved settings are in the metadata partition, which takes
+    // sudo and a fifth of a second to read.
     if !headless && !wayland {
-        flipper_ui::leds::restore();
-        flipper_ui::net_leds::start();
+        let _ = std::thread::Builder::new().name("leds-restore".into()).spawn(|| {
+            flipper_ui::leds::restore();
+            flipper_ui::net_leds::start();
+        });
     }
 
     // The browser view is a second sink over the same frames and a second source
