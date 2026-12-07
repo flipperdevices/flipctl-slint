@@ -368,6 +368,7 @@ fn offered(part: Part, source: &Source, directory: &str, target: &str) -> Result
 pub fn check(part: Part, source: &Source, directory: &str) -> Status {
     let state = match target(part) {
         None => State::Absent,
+        Some(target) if !updatable(&target) => State::Unknown("no I2C updater".into()),
         Some(target) => {
             let board = match &target {
                 Target::Mcu(t) => t.as_str(),
@@ -381,6 +382,17 @@ pub fn check(part: Part, source: &Source, directory: &str) -> Status {
         }
     };
     Status { part, state }
+}
+
+/// Whether the MCU's running firmware takes an image over I2C. One that does not,
+/// such as the first release, makes the driver answer EOPNOTSUPP and refuse the
+/// upload, so it is updated over USB instead.
+fn updatable(target: &Target) -> bool {
+    match target {
+        Target::Block(..) => true,
+        Target::Mcu(_) => std::fs::read_to_string(Path::new(MCU_CLASS).join("device/boot_slot"))
+            .map_or_else(|e| e.kind() != std::io::ErrorKind::Unsupported, |_| true),
+    }
 }
 
 /// A file's size as the server states it, for what a check reads back.
