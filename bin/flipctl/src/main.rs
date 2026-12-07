@@ -818,6 +818,7 @@ mod detail {
     use std::time::Duration;
 
     use flipper_ui::boot;
+    use flipper_ui::component;
     use flipper_ui::profile_update::{self, Listing, Offer, Profile, Step};
     use flipper_ui::sysinfo::{self, Battery, Disk, Route, System};
     use flipper_ui::ui::DetailRow;
@@ -1224,6 +1225,10 @@ mod detail {
         only: Option<String>,
         /// PTT taps so far, and when the first of them was.
         taps: std::cell::Cell<(u8, Option<std::time::Instant>)>,
+        /// Boot Menu, Recovery and MCU Firmware against the channel, each read on a
+        /// thread of its own.
+        parts: std::cell::RefCell<Vec<component::Status>>,
+        parts_rx: std::cell::RefCell<Option<std::sync::mpsc::Receiver<component::Status>>>,
         dirty: std::cell::Cell<bool>,
     }
 
@@ -1244,10 +1249,44 @@ mod detail {
                 .map(|_| rx)
         }
 
+        /// Read where every part stands against `source`, a thread per part once the
+        /// update directory is read.
+        fn spawn_parts(source: component::Source) -> std::sync::mpsc::Receiver<component::Status> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = std::thread::Builder::new().name("part-check".into()).spawn(move || {
+                let directory = match source {
+                    component::Source::Directory(_) => component::directory(),
+                    component::Source::Builders(_) => String::new(),
+                };
+                let directory = std::sync::Arc::new(directory);
+                for part in component::Part::ALL {
+                    let (tx, source, directory) = (tx.clone(), source.clone(), directory.clone());
+                    let _ =
+                        std::thread::Builder::new().name("part-check".into()).spawn(move || {
+                            let _ = tx.send(component::check(part, &source, &directory));
+                        });
+                }
+            });
+            rx
+        }
+
+        /// The parts from the update directory's channel, or unlocked by PTT, from the
+        /// newest dev build of each on the build server.
+        fn check_parts(&self) {
+            let source = if self.forced() {
+                component::Source::Builders("dev".into())
+            } else {
+                component::Source::channel(self.channel)
+            };
+            *self.parts.borrow_mut() =
+                component::Part::ALL.iter().map(|p| component::Status::checking(*p)).collect();
+            *self.parts_rx.borrow_mut() = Some(Self::spawn_parts(source));
+        }
+
         fn open() -> Self {
             let listing = Self::spawn_list(false);
             let started = listing.is_some();
-            Self {
+            let screen = Self {
                 channel: Channel::default(),
                 at: 0,
                 listing: std::cell::RefCell::new(
@@ -1260,13 +1299,26 @@ mod detail {
                 force: std::cell::Cell::new(false),
                 only: None,
                 taps: std::cell::Cell::new((0, None)),
+                parts: std::cell::RefCell::new(Vec::new()),
+                parts_rx: std::cell::RefCell::new(None),
                 dirty: std::cell::Cell::new(true),
-            }
+            };
+            screen.check_parts();
+            screen
         }
 
         /// Take the listing once it is read, and every report the run has made since
         /// the last frame, keeping the newest.
         fn collect(&self) {
+            if let Some(rx) = self.parts_rx.borrow().as_ref() {
+                while let Ok(status) = rx.try_recv() {
+                    let mut parts = self.parts.borrow_mut();
+                    if let Some(slot) = parts.iter_mut().find(|s| s.part == status.part) {
+                        *slot = status;
+                    }
+                    self.dirty.set(true);
+                }
+            }
             let mut loading = self.loading.borrow_mut();
             if let Some(rx) = loading.as_ref() {
                 match rx.try_recv() {
@@ -1389,6 +1441,28 @@ mod detail {
             (self.going(&listing, &offer) > 0).then_some(offer)
         }
 
+        /// Some part is still being read.
+        pub fn checking_parts(&self) -> bool {
+            self.parts.borrow().iter().any(|s| s.state == component::State::Checking)
+        }
+
+        /// The parts this machine has, as the screen lists them.
+        fn parts(&self) -> Vec<component::Status> {
+            let parts = self.parts.borrow();
+            parts.iter().filter(|s| s.state != component::State::Absent).cloned().collect()
+        }
+
+        /// The parts Update writes after the profiles.
+        fn pending_parts(&self) -> Vec<(component::Part, component::Build)> {
+            let parts = self.parts.borrow();
+            parts.iter().filter_map(|s| Some((s.part, s.offer()?.clone()))).collect()
+        }
+
+        /// Update has something to do.
+        fn can_update(&self) -> bool {
+            self.chosen().is_some() || !self.pending_parts().is_empty()
+        }
+
         /// The number of the build Update would start.
         pub fn chosen_number(&self) -> Option<u32> {
             self.chosen().map(|o| o.number)
@@ -1419,6 +1493,7 @@ mod detail {
             let Some(rx) = Self::spawn_list(true) else { return false };
             *self.loading.borrow_mut() = Some(rx);
             self.force.set(true);
+            self.check_parts();
             self.dirty.set(true);
             true
         }
@@ -1444,6 +1519,7 @@ mod detail {
         pub fn step_channel(&mut self) {
             self.channel = self.channel.step(true);
             self.at = 0;
+            self.check_parts();
             self.dirty.set(true);
         }
 
@@ -1474,11 +1550,52 @@ mod detail {
         /// Update every profile that goes to the chosen build, or the one it is
         /// narrowed to. Nothing happens while a run is under way.
         pub fn start_update(&self) -> bool {
-            let Some(offer) = self.chosen().filter(|_| !self.busy()) else { return false };
+            let offer = self.chosen();
+            let parts = self.pending_parts();
+            if self.busy() || (offer.is_none() && parts.is_empty()) {
+                return false;
+            }
             self.goal.borrow_mut().clear();
             let force = self.forced();
             let only = self.only_profile();
-            self.spawn(move |tx| profile_update::update(offer.number, force, only.as_ref(), tx));
+            self.spawn(move |tx| {
+                let mut said = Vec::new();
+                if let Some(offer) = offer {
+                    // The profiles' reports pass through. Their end is ours only when
+                    // it is a failure: the parts come after a success.
+                    let (ptx, prx) = std::sync::mpsc::channel();
+                    let run = std::thread::spawn(move || {
+                        profile_update::update(offer.number, force, only.as_ref(), &ptx)
+                    });
+                    for step in prx {
+                        match step {
+                            Step::Done(results) => said.extend(results),
+                            Step::Failed(e) => {
+                                let _ = tx.send(Step::Failed(e));
+                                return;
+                            }
+                            working => {
+                                let _ = tx.send(working);
+                            }
+                        }
+                    }
+                    let _ = run.join();
+                }
+                for (part, build) in parts {
+                    let _ = tx.send(Step::Working(0, part.doing().into()));
+                    let mut say = |pct, step| {
+                        let _ = tx.send(Step::Working(pct, step));
+                    };
+                    match component::apply(part, &build, &mut say) {
+                        Ok(line) => said.push(line),
+                        Err(e) => {
+                            eprintln!("component: {} failed: {e}", part.key());
+                            said.push(format!("{} failed", part.label()));
+                        }
+                    }
+                }
+                let _ = tx.send(Step::Done(said));
+            });
             true
         }
 
@@ -1979,7 +2096,7 @@ mod detail {
                         _ => "",
                     };
                     let rollback = if p.kept().is_some() { "Rollback" } else { "" };
-                    let update = if p.chosen().is_some() { "Update" } else { "" };
+                    let update = if p.can_update() { "Update" } else { "" };
                     ["", channel, "", rollback, update]
                 }
                 // A long page, read a section at a time, or taken away whole as a
@@ -2772,6 +2889,9 @@ mod detail {
         }
         if let Some(kept) = listing.kept {
             out.push(row("Previous", &kept.to_string()));
+        }
+        for part in p.parts() {
+            out.push(row(part.part.label(), &part.value()));
         }
         out.push(divider());
         match p.step.borrow().clone() {
@@ -4611,7 +4731,7 @@ fn png(
             // answer, bounded: a server that is down still gets its frame.
             let loading = |open: &detail::Live| match open {
                 detail::Live::Update(u) => u.loading(),
-                detail::Live::Profile(p) => p.loading(),
+                detail::Live::Profile(p) => p.loading() || p.checking_parts(),
                 _ => false,
             };
             let until = std::time::Instant::now() + Duration::from_secs(30);

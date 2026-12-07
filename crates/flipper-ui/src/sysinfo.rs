@@ -1516,6 +1516,18 @@ fn ufs_data_lun(host: &std::path::Path) -> Option<(String, u64)> {
         .max_by_key(|(_, size)| *size)
 }
 
+/// The disk the UFS host serves as data LUN `lun`, e.g. `/dev/sdd` for the recovery
+/// LU. The SCSI device is named `host:channel:target:lun`.
+pub fn ufs_lun_disk(lun: u32) -> Option<String> {
+    let host = fs::canonicalize(ufs_host()?).ok()?;
+    fs::read_dir("/sys/block").ok()?.flatten().find_map(|e| {
+        let dev = fs::canonicalize(e.path().join("device")).ok()?;
+        let name = dev.file_name()?.to_string_lossy().into_owned();
+        (dev.starts_with(&host) && name.rsplit(':').next()? == lun.to_string())
+            .then(|| format!("/dev/{}", e.file_name().to_string_lossy()))
+    })
+}
+
 /// The block name of the mmc device whose `type` is `kind`.
 fn mmc_disk(kind: &str) -> Option<String> {
     let block = fs::read_dir(mmc_device(kind)?.join("block")).ok()?.next()?.ok()?;
