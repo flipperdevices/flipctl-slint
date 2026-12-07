@@ -2263,6 +2263,7 @@ mod detail {
             "rootfs" => "Root FS",
             "boot-menu" => "Boot menu",
             "recovery" => "Recovery",
+            "mcu-firmware" => "MCU",
             _ => "Install",
         }
     }
@@ -2285,13 +2286,24 @@ mod detail {
         }
     }
 
+    /// What an update put on a part: the update directory's version, or the build's
+    /// number off the build server.
+    fn update_version(u: &sysinfo::Installed) -> String {
+        if u.version.is_empty() {
+            u.number.map(|n| format!("#{n}")).unwrap_or_default()
+        } else {
+            u.version.clone()
+        }
+    }
+
     /// How the machine was installed, under Installed: a bundle by its number, or a
     /// custom install followed by the number of each build in it. `current`, the
     /// running profile and its build, goes after the install type, before the builds.
-    /// The dates are on Software Revisions.
+    /// Then what has been updated since, each part's latest. The dates are on
+    /// Software Revisions.
     fn install_rows(install: &sysinfo::Install, current: Vec<DetailRow>) -> Vec<DetailRow> {
         let number = |b: &sysinfo::Installed| b.number.map(|n| format!("#{n}")).unwrap_or_default();
-        match &install.bundle {
+        let mut out: Vec<DetailRow> = match &install.bundle {
             Some(b) => std::iter::once(row("Install Type", format!("Bundle {}", number(b)).trim()))
                 .chain(current)
                 .collect(),
@@ -2300,7 +2312,14 @@ mod detail {
                 .chain(current)
                 .chain(install.parts.iter().map(|p| row(part_label(&p.name), &number(p))))
                 .collect(),
+        };
+        if !install.updates.is_empty() {
+            out.push(row("Updated", ""));
+            for u in &install.updates {
+                out.extend(long(part_label(&u.name), &update_version(u)));
+            }
         }
+        out
     }
 
     /// Software Revisions: what each installed build was made from, a section per
@@ -2309,7 +2328,7 @@ mod detail {
     fn revisions_table(
         install: &sysinfo::Install,
     ) -> Vec<(&'static str, Vec<(DetailRow, String)>)> {
-        builds(install)
+        let mut sections: Vec<_> = builds(install)
             .into_iter()
             .map(|(label, summary, build)| {
                 let mut out: Vec<_> =
@@ -2319,7 +2338,27 @@ mod detail {
                 }
                 (label, out)
             })
-            .collect()
+            .collect();
+        // Every update in one section: a build off the build server with its sources,
+        // a version of the update directory with its channel and file's hash.
+        let mut out = Vec::new();
+        for u in &install.updates {
+            let summary = if u.version.is_empty() { build_text(u) } else { u.version.clone() };
+            out.extend(long(part_label(&u.name), &summary).into_iter().map(|r| (r, String::new())));
+            if !u.channel.is_empty() {
+                out.push((row("Channel", &u.channel), String::new()));
+                out.extend(table_row("sha256", "", &u.sha256));
+            }
+            for s in &u.sources {
+                out.extend(table_row(&s.codebase, &s.branch, &s.revision));
+            }
+        }
+        if !out.is_empty() {
+            // The section's first row is its title, which no one update is.
+            out.insert(0, (row("Updated", ""), String::new()));
+            sections.push(("Updated", out));
+        }
+        sections
     }
 
     /// Software Revisions' sections, rows alone.
@@ -2350,6 +2389,17 @@ mod detail {
             out.push(format!("{label}: {summary}"));
             out.extend(
                 build.sources.iter().map(|s| format!("{} {} {}", s.codebase, s.branch, s.revision)),
+            );
+        }
+        for u in &install.updates {
+            let label = part_label(&u.name);
+            if u.version.is_empty() {
+                out.push(format!("{label} update: {}", build_text(u)));
+            } else {
+                out.push(format!("{label} update: {} {} {}", u.channel, u.version, u.sha256));
+            }
+            out.extend(
+                u.sources.iter().map(|s| format!("{} {} {}", s.codebase, s.branch, s.revision)),
             );
         }
         out

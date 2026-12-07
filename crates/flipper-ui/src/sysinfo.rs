@@ -712,18 +712,21 @@ pub struct Install {
     pub bundle: Option<Installed>,
     /// A custom install's components, in [`PARTS`] order.
     pub parts: Vec<Installed>,
+    /// What has been written to a part since, the latest of each, in [`PARTS`]
+    /// order. The install record itself is never changed.
+    pub updates: Vec<Installed>,
 }
 
 impl Install {
     /// Whether there is a record at all.
     pub fn is_empty(&self) -> bool {
-        self.bundle.is_none() && self.parts.is_empty()
+        self.bundle.is_none() && self.parts.is_empty() && self.updates.is_empty()
     }
 }
 
 /// The components of a custom install, in the order they are shown: the system
 /// first, then what boots it.
-pub const PARTS: [&str; 4] = ["rootfs", "u-boot", "boot-menu", "recovery"];
+pub const PARTS: [&str; 5] = ["rootfs", "u-boot", "boot-menu", "recovery", "mcu-firmware"];
 
 /// A build the installer wrote and the sources it was made from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -734,6 +737,11 @@ pub struct Installed {
     /// When it was built, as the build server stamps it: `2026-10-10T02:19:12Z`.
     pub built: String,
     pub sources: Vec<Source>,
+    /// An update from the update directory: its channel, version and file's sha256.
+    /// Empty for a build off the build server, which has a number instead.
+    pub channel: String,
+    pub version: String,
+    pub sha256: String,
 }
 
 /// One codebase a build was made from.
@@ -744,44 +752,71 @@ pub struct Source {
     pub revision: String,
 }
 
-/// The installer's record, as the metadata partition holds it now. It takes root
-/// and a subprocess, so it is not part of [`system`]: read it once per look, not
-/// every poll. Empty without one, or without the tool to read it.
+/// The installer's record and the updates since, as the metadata partition holds
+/// them now. It takes root and a subprocess, so it is not part of [`system`]: read it
+/// once per look, not every poll. Empty without one, or without the tool to read it.
 pub fn install() -> Install {
-    crate::boot::sudo(&["flipmeta", "get", "install"])
-        .map(|json| parse_install(&json))
-        .unwrap_or_default()
+    crate::boot::sudo(&["flipmeta", "get"]).map(|json| parse_metadata(&json)).unwrap_or_default()
+}
+
+/// The whole metadata document: `install` as the installer wrote it, and `updates`,
+/// a record per part flipctl has written since.
+pub fn parse_metadata(text: &str) -> Install {
+    use crate::update::json;
+    let mut install = json::object(text, "install").map(parse_install).unwrap_or_default();
+    if let Some(updates) = json::object(text, "updates") {
+        install.updates = PARTS
+            .iter()
+            .filter_map(|name| json::object(updates, name).map(|u| read_record(name, u)))
+            .collect();
+    }
+    install
+}
+
+/// One build record: `{build, sourcestamps}` off the build server, or a version of
+/// the update directory, `{channel, version, url, sha256}`.
+fn read_record(name: &str, record: &str) -> Installed {
+    use crate::update::json;
+    let build = json::object(record, "build").unwrap_or("");
+    let field = |record: &str, key: &str| json::string(record, key).unwrap_or_default();
+    Installed {
+        name: name.to_string(),
+        number: json::number(build, "number"),
+        built: field(build, "timestamp"),
+        sources: json::records(record, "sourcestamps")
+            .into_iter()
+            .map(|s| Source {
+                codebase: field(s, "codebase"),
+                branch: field(s, "branch"),
+                revision: field(s, "revision"),
+            })
+            .collect(),
+        channel: field(record, "channel"),
+        version: field(record, "version"),
+        sha256: field(record, "sha256"),
+    }
 }
 
 /// `flipmeta get install`: `bundle` for a bundle install, `components` for a custom
 /// one, each holding the `build` and `sourcestamps` records of its manifest.
 pub fn parse_install(text: &str) -> Install {
     use crate::update::json;
-    let read = |name: &str, part: &str| {
-        let build = json::object(part, "build").unwrap_or("");
-        let field = |record: &str, key: &str| json::string(record, key).unwrap_or_default();
-        Installed {
-            name: name.to_string(),
-            number: json::number(build, "number"),
-            built: field(build, "timestamp"),
-            sources: json::records(part, "sourcestamps")
-                .into_iter()
-                .map(|s| Source {
-                    codebase: field(s, "codebase"),
-                    branch: field(s, "branch"),
-                    revision: field(s, "revision"),
-                })
-                .collect(),
-        }
-    };
-    let bundle = json::object(text, "bundle")
-        .map(|b| read(&json::string(b, "channel").unwrap_or_default(), b));
+    let bundle = json::object(text, "bundle").map(|b| Installed {
+        name: json::string(b, "channel").unwrap_or_default(),
+        // The bundle's channel is its name here, not an update's channel.
+        channel: String::new(),
+        version: String::new(),
+        ..read_record("", b)
+    });
     let parts = json::object(text, "components")
         .map(|c| {
-            PARTS.iter().filter_map(|name| json::object(c, name).map(|p| read(name, p))).collect()
+            PARTS
+                .iter()
+                .filter_map(|name| json::object(c, name).map(|p| read_record(name, p)))
+                .collect()
         })
         .unwrap_or_default();
-    Install { bundle, parts }
+    Install { bundle, parts, updates: Vec::new() }
 }
 
 /// The UFS the system runs from.
@@ -1951,6 +1986,47 @@ mod system_tests {
         assert_eq!(bundle.number, Some(15));
         assert_eq!(bundle.sources[0].codebase, "u-boot");
         assert!(parse_install("").is_empty());
+    }
+
+    /// The whole document: the install record as the installer wrote it, and beside
+    /// it the latest update of each part, from either source.
+    #[test]
+    fn updates_read_beside_the_install() {
+        let json = r#"{"usb":{"debug":true},
+            "install":{"mode":"custom","components":{
+                "boot-menu":{"build":{"builder":"falcon-bootmenu","number":82},"sourcestamps":[]},
+                "mcu-firmware":{"build":{"builder":"mcu-firmware","number":700},"sourcestamps":[]}}},
+            "updates":{
+                "mcu-firmware":{"build":{"builder":"mcu-firmware","number":786,
+                    "timestamp":"2026-12-04T21:24:39Z"},"sourcestamps":[
+                    {"codebase":"mcu-firmware","branch":"dev","revision":"61fa612c"}]},
+                "boot-menu":{"channel":"nightly","version":"20261207-71d7136",
+                    "url":"https://cdn/x/bootmenu-falcon.itb","sha256":"daa1ff70"}}}"#;
+        let install = parse_metadata(json);
+        let names: Vec<&str> = install.parts.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["boot-menu", "mcu-firmware"]);
+        assert_eq!(install.parts[0].number, Some(82));
+        let updates: Vec<&str> = install.updates.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(updates, ["boot-menu", "mcu-firmware"], "in PARTS order");
+        let menu = &install.updates[0];
+        assert_eq!((menu.channel.as_str(), menu.version.as_str()), ("nightly", "20261207-71d7136"));
+        assert_eq!(menu.sha256, "daa1ff70");
+        assert_eq!(menu.number, None);
+        let mcu = &install.updates[1];
+        assert_eq!(mcu.number, Some(786));
+        assert_eq!(mcu.sources[0].revision, "61fa612c");
+        assert!(mcu.version.is_empty());
+        assert!(parse_metadata("{}").is_empty());
+    }
+
+    /// A machine updated after an install that left no record still has something
+    /// to say.
+    #[test]
+    fn updates_alone_are_not_empty() {
+        let install =
+            parse_metadata(r#"{"updates":{"recovery":{"channel":"nightly","version":"v"}}}"#);
+        assert!(install.bundle.is_none() && install.parts.is_empty());
+        assert!(!install.is_empty());
     }
 
     #[test]
