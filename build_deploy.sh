@@ -394,7 +394,9 @@ run "sudo tee /etc/sysusers.d/flipctl.conf >/dev/null && sudo systemd-sysusers /
     < "$SYSD/flipctl.sysusers.conf"
 run "sudo tee /etc/udev/rules.d/70-flipctl-devices.rules >/dev/null && \
      sudo udevadm control --reload && \
-     sudo udevadm trigger -s gpio -s usb -s spidev -s leds -c change" \
+     sudo udevadm trigger -s gpio -s usb -s spidev -s leds -c change && \
+     sudo udevadm trigger -s typec -c add && \
+     sudo udevadm trigger -s power_supply -y 'tcpm-source-psy-*' -c add" \
     < "$SYSD/70-flipctl-devices.rules"
 # The user lingers, so /run/user/1000, its bus and PipeWire live without a login:
 # flipctl runs outside one (systemd/flipctl.service).

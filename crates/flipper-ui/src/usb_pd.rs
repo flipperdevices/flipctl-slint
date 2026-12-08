@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::netlink::{Socket, Stop, Stopper, Wake};
 use crate::popup::Choice;
@@ -289,17 +290,38 @@ impl Set {
     }
 }
 
+/// How long a power role swap waits for a negotiation in progress, such as the
+/// one a newly selected set starts.
+const SWAP_WAIT: Duration = Duration::from_secs(3);
+
 /// Carry out `pick` on `port` as it was read. The set is selected before the swap,
 /// so the partner is offered it in the swap's own negotiation. Blocks for as long
-/// as a power role swap takes, up to about a second, so it belongs on a thread of
-/// its own.
+/// as the negotiations and the power role swap take, a few seconds at most, so it
+/// belongs on a thread of its own.
 pub fn apply(port: &Port, pick: &Pick) -> Result<(), String> {
-    let role = |to: &str| crate::system::write_sysfs(&port.path.join("power_role"), to);
+    let error = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+    let write = |attr: &str, value: &str| {
+        let path = port.path.join(attr);
+        crate::system::write_attr(&path, value).map_err(|e| error(&path, e))
+    };
+    // The port takes a swap only between negotiations, and says so with EAGAIN.
+    let role = |to: &str| {
+        let path = port.path.join("power_role");
+        let start = Instant::now();
+        loop {
+            match crate::system::write_attr(&path, to) {
+                Err(e) if e.raw_os_error() == Some(libc::EAGAIN) && start.elapsed() < SWAP_WAIT => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                r => return r.map_err(|e| error(&path, e)),
+            }
+        }
+    };
     match pick {
         Pick::Charge if port.powering() => role("sink"),
         Pick::Charge => Ok(()),
         Pick::Out(set) => {
-            crate::system::write_sysfs(&port.path.join("select_usb_power_delivery"), set)?;
+            write("select_usb_power_delivery", set)?;
             if port.role == Role::Sink && port.partner.is_some() {
                 role("source")?;
             }

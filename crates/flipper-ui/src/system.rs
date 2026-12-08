@@ -101,6 +101,12 @@ pub fn shutdown() -> Receiver<String> {
     spawn_transient("systemctl poweroff")
 }
 
+/// One write to a sysfs attribute that udev opened to one of our groups.
+pub fn write_attr(path: &Path, value: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::OpenOptions::new().write(true).open(path)?.write_all(value.as_bytes())
+}
+
 /// One sysfs write, through sudo: the nodes are root's and flipctl runs as user.
 pub fn write_sysfs(path: &Path, value: &str) -> Result<(), String> {
     let path = path.to_string_lossy();
