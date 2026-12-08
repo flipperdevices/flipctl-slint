@@ -5822,6 +5822,8 @@ fn panel(
     // wants it. The kernel's events are only a signal. The port is read once they
     // settle, which is after the contract is in place.
     let usb_watch = flipper_ui::usb_pd::Watch::spawn();
+    // Steers the source while charging; paused while the popup changes the port.
+    let charging = flipper_ui::charging::Charging::spawn();
     const USB_SETTLE: Duration = Duration::from_millis(500);
     // Off for now: the question is only asked from the Settings row.
     const USB_ASK_ON_PLUG: bool = false;
@@ -8459,8 +8461,16 @@ fn panel(
                         if let Some(pick) = port.pick(choice.selected) {
                             eprintln!("usb power      {pick:?}");
                             let (tx, rx) = std::sync::mpsc::channel();
+                            let charging = charging.handle();
                             std::thread::spawn(move || {
-                                let _ = tx.send(flipper_ui::usb_pd::apply(&port, &pick));
+                                // Past two PD requests, each of which may take 10s.
+                                let applied = if charging.pause(Duration::from_secs(25)) {
+                                    flipper_ui::usb_pd::apply(&port, &pick)
+                                } else {
+                                    Err("the charging policy did not hand the port back".into())
+                                };
+                                charging.resume();
+                                let _ = tx.send(applied);
                             });
                             usb_applying = Some(rx);
                         }

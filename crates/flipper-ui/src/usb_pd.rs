@@ -250,18 +250,23 @@ fn read_partner(partner: &Path) -> Option<Partner> {
 /// their own.
 pub fn read_at(port: &Path, partner: &Path, sets: &Path) -> Option<Port> {
     let state = read_state(port, partner, sets)?;
+    let full = state.sets.iter().map(|(_, mv)| *mv).max().unwrap_or(0);
+    // Sets that cap the sink voltage are the charging policy's, not for powering out.
+    let selected_name = state.sets.get(state.selected).map(|(name, _)| name.clone());
     let sets: Vec<Set> = state
         .sets
         .into_iter()
+        .filter(|(_, mv)| *mv >= full)
         .map(|(name, _)| {
             let pdos = fixed_pdos(&sets.join(&name).join("source-capabilities"));
             Set { name, pdos }
         })
         .collect();
+    let selected = sets.iter().position(|s| Some(&s.name) == selected_name.as_ref()).unwrap_or(0);
     Some(Port {
         path: port.to_path_buf(),
         sets,
-        selected: state.selected,
+        selected,
         role: state.role,
         partner: state.partner,
     })
@@ -618,6 +623,24 @@ mod tests {
         put(&dir.join("3:programmable_supply/maximum_voltage"), "24000mV");
         put(&dir.join("3:programmable_supply/maximum_current"), "3000mA");
         assert_eq!(sink_max_mv(&dir), 12000);
+    }
+
+    #[test]
+    fn charging_sets_are_not_offered_for_power_out() {
+        let root = scratch("charging-sets");
+        let (port, partner, sets) = flipper(&root, "[source] sink");
+        put(&port.join("select_usb_power_delivery"), "pd0 pd1 pd2 [pd3]");
+        for (set, mv) in [("pd0", 24000), ("pd1", 24000), ("pd2", 24000), ("pd3", 9000)] {
+            put(
+                &sets.join(set).join("sink-capabilities/2:variable_supply/maximum_voltage"),
+                &format!("{mv}mV"),
+            );
+        }
+        pdo(&sets.join("pd3/source-capabilities"), 1, 5000, 3000);
+        let read = read_at(&port, &partner, &sets).unwrap();
+        let names: Vec<&str> = read.sets.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["pd0", "pd1", "pd2"]);
+        assert_eq!(read.selected, 0);
     }
 
     #[test]
