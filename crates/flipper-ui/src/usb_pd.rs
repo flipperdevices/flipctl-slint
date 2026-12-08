@@ -12,9 +12,7 @@
 //! Flipper to the source role and back in to the sink role, so it holds only while
 //! the partner stays plugged in: the next one starts out charging the Flipper.
 
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -22,12 +20,29 @@ use std::thread;
 use crate::netlink::{Socket, Stop, Stopper, Wake};
 use crate::popup::Choice;
 
-/// The port, as the typec class names it.
-pub const PORT: &str = "/sys/class/typec/port0";
-/// Whatever is plugged into it, present only while something is.
-pub const PARTNER: &str = "/sys/class/typec/port0-partner";
+const TYPEC: &str = "/sys/class/typec";
 /// Where the capability sets live, by the names `select_usb_power_delivery` lists.
 pub const SETS: &str = "/sys/class/usb_power_delivery";
+
+/// The connector, by its label in the device tree.
+const CONNECTOR: &str = "USB-C1";
+
+/// The port, and where its partner appears while something is plugged in.
+pub fn find_port() -> Option<(PathBuf, PathBuf)> {
+    find_port_in(Path::new(TYPEC), CONNECTOR)
+}
+
+fn find_port_in(class: &Path, label: &str) -> Option<(PathBuf, PathBuf)> {
+    let name = std::fs::read_dir(class)
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.strip_prefix("port").is_some_and(|i| i.parse::<u32>().is_ok()))
+        .find(|n| {
+            read(&class.join(n).join("device/of_node/connector/label")).as_deref() == Some(label)
+        })?;
+    Some((class.join(&name), class.join(format!("{name}-partner"))))
+}
 
 /// Above this a set outruns the battery's cooling: 18W is what the device tree
 /// derates every voltage to so that the pack runs empty before it gets too hot.
@@ -71,6 +86,7 @@ pub struct Partner {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Port {
+    pub path: PathBuf,
     pub sets: Vec<Set>,
     /// Index into `sets`.
     pub selected: usize,
@@ -82,7 +98,8 @@ impl Port {
     /// The port as it stands, or None on a kernel or device tree without
     /// selectable capability sets.
     pub fn read() -> Option<Port> {
-        read_at(Path::new(PORT), Path::new(PARTNER), Path::new(SETS))
+        let (port, partner) = find_port()?;
+        read_at(&port, &partner, Path::new(SETS))
     }
 
     /// Whether to ask which set to offer: a PD partner the Flipper is powering.
@@ -147,8 +164,10 @@ pub fn parse_choice(text: &str) -> Option<(Vec<String>, usize)> {
     Some((names, selected?))
 }
 
+/// An attribute, or a device tree string, which ends in a NUL.
 fn read(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(text.trim_matches(|c: char| c.is_whitespace() || c == '\0').to_string())
 }
 
 /// `5000mV` or `3000mA` as the number.
@@ -202,7 +221,7 @@ pub fn read_at(port: &Path, partner: &Path, sets: &Path) -> Option<Port> {
         (names, at) if names.get(at).is_some_and(|n| n == "source") => Role::Source,
         _ => Role::Sink,
     };
-    Some(Port { sets, selected, role, partner: read_partner(partner) })
+    Some(Port { path: port.to_path_buf(), sets, selected, role, partner: read_partner(partner) })
 }
 
 /// A count of thousandths, as the shortest decimal: 1350 is "1.35", 3000 is "3".
@@ -275,12 +294,12 @@ impl Set {
 /// as a power role swap takes, up to about a second, so it belongs on a thread of
 /// its own.
 pub fn apply(port: &Port, pick: &Pick) -> Result<(), String> {
-    let role = |to: &str| crate::system::write_sysfs(&Path::new(PORT).join("power_role"), to);
+    let role = |to: &str| crate::system::write_sysfs(&port.path.join("power_role"), to);
     match pick {
         Pick::Charge if port.powering() => role("sink"),
         Pick::Charge => Ok(()),
         Pick::Out(set) => {
-            crate::system::write_sysfs(&Path::new(PORT).join("select_usb_power_delivery"), set)?;
+            crate::system::write_sysfs(&port.path.join("select_usb_power_delivery"), set)?;
             if port.role == Role::Sink && port.partner.is_some() {
                 role("source")?;
             }
@@ -485,6 +504,18 @@ mod tests {
         put(&partner.join("supports_usb_power_delivery"), "yes");
         put(&port.join("power_role"), "[source] sink");
         assert_eq!(read_at(&port, &partner, &sets).unwrap().choice().selected, 1);
+    }
+
+    #[test]
+    fn the_port_is_found_by_its_connector_whatever_its_number() {
+        let root = scratch("find");
+        put(&root.join("port0/power_role"), "[source]");
+        std::fs::create_dir_all(root.join("port1/device/of_node/connector")).unwrap();
+        std::fs::write(root.join("port1/device/of_node/connector/label"), "USB-C1\0").unwrap();
+        put(&root.join("port1-partner/supports_usb_power_delivery"), "yes");
+        let found = Some((root.join("port1"), root.join("port1-partner")));
+        assert_eq!(find_port_in(&root, "USB-C1"), found);
+        assert_eq!(find_port_in(&root, "USB-C2"), None);
     }
 
     #[test]
