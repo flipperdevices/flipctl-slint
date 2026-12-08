@@ -166,7 +166,7 @@ pub fn parse_choice(text: &str) -> Option<(Vec<String>, usize)> {
 }
 
 /// An attribute, or a device tree string, which ends in a NUL.
-fn read(path: &Path) -> Option<String> {
+pub(crate) fn read(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     Some(text.trim_matches(|c: char| c.is_whitespace() || c == '\0').to_string())
 }
@@ -176,27 +176,66 @@ fn milli(text: &str) -> Option<u32> {
     text.trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse().ok()
 }
 
-/// The fixed supplies in one `source-capabilities` directory, in PDO order.
-fn fixed_pdos(dir: &Path) -> Vec<Pdo> {
+/// One entry of a capabilities directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Supply {
+    /// With the most current it offers, or as a sink, draws.
+    Fixed {
+        mv: u32,
+        ma: u32,
+    },
+    Variable {
+        max_mv: u32,
+    },
+    Programmable {
+        min_mv: u32,
+        max_mv: u32,
+        ma: u32,
+    },
+}
+
+/// The supplies in a `source-capabilities` or `sink-capabilities` directory,
+/// in PDO order.
+pub(crate) fn supplies(dir: &Path) -> Vec<Supply> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut found: Vec<(u32, Pdo)> = entries
+    let mut found: Vec<(u32, Supply)> = entries
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
             let (index, kind) = name.split_once(':')?;
-            if kind != "fixed_supply" {
-                return None;
-            }
             let path = e.path();
-            let mv = milli(&read(&path.join("voltage"))?)?;
-            let ma = milli(&read(&path.join("maximum_current"))?)?;
-            Some((index.parse().ok()?, Pdo { mv, ma }))
+            let get = |attr: &str| milli(&read(&path.join(attr))?);
+            let supply = match kind {
+                "fixed_supply" => Supply::Fixed {
+                    mv: get("voltage")?,
+                    ma: get("maximum_current").or_else(|| get("operational_current"))?,
+                },
+                "variable_supply" => Supply::Variable { max_mv: get("maximum_voltage")? },
+                "programmable_supply" => Supply::Programmable {
+                    min_mv: get("minimum_voltage")?,
+                    max_mv: get("maximum_voltage")?,
+                    ma: get("maximum_current")?,
+                },
+                _ => return None,
+            };
+            Some((index.parse().ok()?, supply))
         })
         .collect();
     found.sort_by_key(|(index, _)| *index);
-    found.into_iter().map(|(_, pdo)| pdo).collect()
+    found.into_iter().map(|(_, supply)| supply).collect()
+}
+
+/// The fixed supplies in one `source-capabilities` directory, in PDO order.
+fn fixed_pdos(dir: &Path) -> Vec<Pdo> {
+    supplies(dir)
+        .into_iter()
+        .filter_map(|s| match s {
+            Supply::Fixed { mv, ma } => Some(Pdo { mv, ma }),
+            _ => None,
+        })
+        .collect()
 }
 
 fn read_partner(partner: &Path) -> Option<Partner> {
@@ -210,19 +249,60 @@ fn read_partner(partner: &Path) -> Option<Partner> {
 /// `read`, against any three directories, so the tests can build a port of
 /// their own.
 pub fn read_at(port: &Path, partner: &Path, sets: &Path) -> Option<Port> {
-    let (names, selected) = parse_choice(&read(&port.join("select_usb_power_delivery"))?)?;
-    let sets: Vec<Set> = names
+    let state = read_state(port, partner, sets)?;
+    let sets: Vec<Set> = state
+        .sets
         .into_iter()
-        .map(|name| {
+        .map(|(name, _)| {
             let pdos = fixed_pdos(&sets.join(&name).join("source-capabilities"));
             Set { name, pdos }
         })
         .collect();
+    Some(Port {
+        path: port.to_path_buf(),
+        sets,
+        selected: state.selected,
+        role: state.role,
+        partner: state.partner,
+    })
+}
+
+/// The port as both the popup and the charging policy read it.
+pub(crate) struct State {
+    /// Every capability set, with the highest voltage it accepts as a sink.
+    pub sets: Vec<(String, i32)>,
+    pub selected: usize,
+    pub role: Role,
+    pub partner: Option<Partner>,
+}
+
+pub(crate) fn read_state(port: &Path, partner: &Path, sets: &Path) -> Option<State> {
+    let (names, selected) = parse_choice(&read(&port.join("select_usb_power_delivery"))?)?;
     let role = match parse_choice(&read(&port.join("power_role"))?)? {
         (names, at) if names.get(at).is_some_and(|n| n == "source") => Role::Source,
         _ => Role::Sink,
     };
-    Some(Port { path: port.to_path_buf(), sets, selected, role, partner: read_partner(partner) })
+    let sets = names
+        .into_iter()
+        .map(|name| {
+            let mv = sink_max_mv(&sets.join(&name).join("sink-capabilities"));
+            (name, mv)
+        })
+        .collect();
+    Some(State { sets, selected, role, partner: read_partner(partner) })
+}
+
+/// The highest voltage a set's sink capabilities accept.
+fn sink_max_mv(dir: &Path) -> i32 {
+    supplies(dir)
+        .into_iter()
+        .filter_map(|s| match s {
+            Supply::Fixed { mv, .. } => Some(mv),
+            Supply::Variable { max_mv } => Some(max_mv),
+            Supply::Programmable { .. } => None,
+        })
+        .max()
+        .map_or(0, |mv| mv as i32)
 }
 
 /// A count of thousandths, as the shortest decimal: 1350 is "1.35", 3000 is "3".
@@ -526,6 +606,18 @@ mod tests {
         put(&partner.join("supports_usb_power_delivery"), "yes");
         put(&port.join("power_role"), "[source] sink");
         assert_eq!(read_at(&port, &partner, &sets).unwrap().choice().selected, 1);
+    }
+
+    #[test]
+    fn a_set_caps_at_its_highest_sink_voltage() {
+        let dir = scratch("sink");
+        put(&dir.join("1:fixed_supply/voltage"), "5000mV");
+        put(&dir.join("1:fixed_supply/operational_current"), "3000mA");
+        put(&dir.join("2:variable_supply/maximum_voltage"), "12000mV");
+        put(&dir.join("3:programmable_supply/minimum_voltage"), "5000mV");
+        put(&dir.join("3:programmable_supply/maximum_voltage"), "24000mV");
+        put(&dir.join("3:programmable_supply/maximum_current"), "3000mA");
+        assert_eq!(sink_max_mv(&dir), 12000);
     }
 
     #[test]

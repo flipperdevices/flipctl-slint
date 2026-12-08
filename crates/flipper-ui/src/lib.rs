@@ -10,6 +10,7 @@ pub mod boot;
 pub mod boot_menu;
 pub mod bundle;
 pub mod catalogue;
+pub mod charging;
 pub mod claim;
 pub mod component;
 pub mod dropdown;
