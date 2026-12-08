@@ -6,9 +6,12 @@
 //! cap the fixed supply otherwise.
 //!
 //! Acts only while the port sinks from a USB PD source. The port goes back to
-//! fixed supplies and the capability set it had on detach, `pause()` and drop.
+//! fixed supplies and the capability set it had on detach, `pause()`, drop and
+//! system sleep.
 
 pub mod policy;
+#[cfg(feature = "logind")]
+mod sleep;
 pub mod sysfs;
 
 use std::io;
@@ -68,7 +71,10 @@ impl Charging {
             .spawn(move || run(&s))
             .map_err(|e| crate::logline!("charging       no thread: {e}"))
             .ok();
-        Self { handle: Handle { shared }, thread }
+        let handle = Handle { shared };
+        #[cfg(feature = "logind")]
+        sleep::follow(handle.clone());
+        Self { handle, thread }
     }
 
     /// For other threads to pause and resume the policy.
