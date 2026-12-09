@@ -244,6 +244,13 @@ STATE=/run/flipctl-wifi-monitor.state
 /// and needs no root to tune or capture. NetworkManager is told to let go first. The
 /// interface, phy and pid are kept for the release.
 ///
+/// Every interface on the phy goes and a new monitor one is made under the same name.
+/// Another left open, wpa_supplicant's P2P device most often, stops mac80211 making its
+/// virtual monitor, and a monitor channel set then succeeds without tuning. A station
+/// that has been associated, switched to monitor rather than made anew, receives
+/// nothing once its P2P device has gone. The release makes the station again, and the
+/// P2P device comes back with it.
+///
 /// A firmware scan leaves the receive filter dropping unicast between other stations,
 /// and a kernel without "wifi: mt76: mt7921: let monitors see other stations' unicast"
 /// (https://lore.kernel.org/r/20261026220346.601314-1-lucid_duck@justthetip.ca) keeps
@@ -261,8 +268,10 @@ done
 PHY=$(basename "$(readlink "/sys/class/net/$W/phy80211")")
 echo "$W $PHY $2" > $STATE
 nmcli dev set "$W" managed no >/dev/null 2>&1
-ip link set "$W" down
-iw dev "$W" set type monitor || { echo "the Wi-Fi has no monitor mode"; exit 1; }
+for w in $(iw dev | awk -v p="phy#${PHY#phy}" '/^phy#/ {on = $1 == p} on && $1 == "wdev" {print $2}'); do
+    iw wdev "$w" del 2>/dev/null
+done
+iw phy "$PHY" interface add "$W" type monitor || { echo "the Wi-Fi has no monitor mode"; exit 1; }
 iw dev "$W" set monitor fcsfail control otherbss
 ip link set "$W" up || { echo "the Wi-Fi did not come up"; exit 1; }
 D=/sys/kernel/debug/ieee80211/$PHY/mt76

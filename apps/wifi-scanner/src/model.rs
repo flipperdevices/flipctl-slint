@@ -509,19 +509,19 @@ impl Model {
                     Some(from) => EventKind::RoamedIn { from },
                     None => EventKind::Joined,
                 };
-                self.event(sta, kind);
+                // An AP resends a response the station did not acknowledge
+                if !self
+                    .repeated(sta, |k| matches!(k, EventKind::Joined | EventKind::RoamedIn { .. }))
+                {
+                    self.event(sta, kind);
+                }
             }
             dot11::DEAUTH | dot11::DISASSOC if to_ap || from_ap => {
                 let Some(sta) = station.filter(|s| !dot11::is_group(s)) else { return };
                 let reason = if h.protected { None } else { dot11::reason(body) };
                 let left = EventKind::Left { by_ap: from_ap, reason };
                 // A deauth is often sent twice, and both ways
-                let repeat = self.events.iter().rev().take(4).any(|e| {
-                    e.who == sta
-                        && matches!(e.kind, EventKind::Left { .. })
-                        && self.now - e.at < 1_000_000
-                });
-                if !repeat {
+                if !self.repeated(sta, |k| matches!(k, EventKind::Left { .. })) {
                     self.event(sta, left);
                 }
                 if let Some(c) = self.clients.get_mut(&sta) {
@@ -530,6 +530,15 @@ impl Model {
             }
             _ => {}
         }
+    }
+
+    /// `who` had an event of this kind in the last second.
+    fn repeated(&self, who: Mac, kind: impl Fn(&EventKind) -> bool) -> bool {
+        self.events
+            .iter()
+            .rev()
+            .take(4)
+            .any(|e| e.who == who && kind(&e.kind) && self.now - e.at < 1_000_000)
     }
 
     /// The radio's survey, once a second, which closes the second.
@@ -703,11 +712,14 @@ pub mod tests {
     fn joins_roams_and_leaves_are_logged() {
         let mut m = Model::new(AP);
         let other: Mac = [2, 0, 0, 0, 0, 1];
-        // Reassociation from another AP, accepted
+        // Reassociation from another AP
         let mut req = vec![0x31, 0x04, 0x0a, 0x00];
         req.extend_from_slice(&other);
         feed(&mut m, 100, &mgmt(dot11::REASSOC_REQ, AP, STA, AP, &req));
-        feed(&mut m, 200, &mgmt(dot11::REASSOC_RESP, STA, AP, AP, &[0x31, 0x04, 0, 0, 1, 0xc0]));
+        // Accepted, the response resent
+        let resp = [0x31, 0x04, 0, 0, 1, 0xc0];
+        feed(&mut m, 200, &mgmt(dot11::REASSOC_RESP, STA, AP, AP, &resp));
+        feed(&mut m, 250, &mgmt(dot11::REASSOC_RESP, STA, AP, AP, &resp));
         // Deauthenticated by the AP, sent twice
         feed(&mut m, 300, &mgmt(dot11::DEAUTH, STA, AP, AP, &[3, 0]));
         feed(&mut m, 400, &mgmt(dot11::DEAUTH, STA, AP, AP, &[3, 0]));

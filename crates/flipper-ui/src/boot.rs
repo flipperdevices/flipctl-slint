@@ -289,10 +289,20 @@ pub(crate) fn tool(args: &[&str]) -> Command {
         cmd.args(&args[1..]);
         cmd
     };
-    if let Some(path) = tool_path() {
-        cmd.env("PATH", path);
-    }
+    // Without a login.defs, as in recovery, the tools still call each other by name
+    // and live in the admin directories the unit's PATH leaves out.
+    match tool_path() {
+        Some(path) => cmd.env("PATH", path),
+        None => cmd.env("PATH", admin_path()),
+    };
     cmd
+}
+
+/// The inherited PATH with the admin directories `which` also looks in.
+fn admin_path() -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::env::split_paths(&path).chain(ADMIN.map(std::path::PathBuf::from)))
+        .unwrap_or(path)
 }
 
 pub(crate) fn sudo(args: &[&str]) -> Option<String> {
@@ -333,9 +343,12 @@ pub fn available() -> bool {
 /// them, and drew an empty list with nothing to say about it.
 fn which(name: &str) -> Option<std::path::PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let admin = ["/usr/local/sbin", "/usr/sbin", "/sbin"].map(std::path::PathBuf::from);
+    let admin = ADMIN.map(std::path::PathBuf::from);
     std::env::split_paths(&path).chain(admin).map(|dir| dir.join(name)).find(|p| p.is_file())
 }
+
+/// Where the profile tools are installed, whatever PATH flipctl was started with.
+const ADMIN: [&str; 3] = ["/usr/local/sbin", "/usr/sbin", "/sbin"];
 
 /// The partition type every filesystem of ours carries: the Discoverable Partitions
 /// Spec's Linux root for arm64.

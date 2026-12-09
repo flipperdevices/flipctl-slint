@@ -147,7 +147,7 @@ pub fn list(all: bool) -> Result<Listing, String> {
     } else {
         &["update-profile", "--list", "--every"]
     };
-    let out = crate::boot::tool(args)
+    let out = command(args)
         .output()
         .map_err(|e| format!("cannot start update-profile: {e}"))?;
     if !out.status.success() {
@@ -199,7 +199,7 @@ pub fn rollback(tx: &Sender<Step>) {
 fn run(args: &[&str], done: Option<String>, tx: &Sender<Step>) {
     let mut profile = String::new();
     let mut results = Vec::new();
-    let result = crate::app::run_logged(&mut crate::boot::tool(args), &mut |line: String| {
+    let result = crate::app::run_logged(&mut command(args), &mut |line: String| {
         if let Some((pct, step)) = parse_progress(&line) {
             let step = if profile.is_empty() { step } else { format!("{profile}: {step}") };
             let _ = tx.send(Step::Working(pct, step));
@@ -214,6 +214,23 @@ fn run(args: &[&str], done: Option<String>, tx: &Sender<Step>) {
         Ok(()) if results.is_empty() => Step::Done(done.into_iter().collect()),
         _ => Step::Done(results),
     });
+}
+
+/// The tool on `args`, aimed at the machine's own storage when no profile is booted.
+/// The tool defaults to the booted drive, and in recovery the root is the initramfs,
+/// which it refuses as no block device.
+fn command(args: &[&str]) -> std::process::Command {
+    let stores = crate::boot::stores();
+    let dev = (!stores.iter().any(|s| s.booted))
+        .then(|| stores.into_iter().find(|s| s.medium == crate::boot::Medium::Internal))
+        .flatten()
+        .map(|s| s.dev);
+    let mut full = vec![args[0]];
+    if let Some(dev) = &dev {
+        full.extend(["-d", dev.as_str()]);
+    }
+    full.extend(&args[1..]);
+    crate::boot::tool(&full)
 }
 
 #[cfg(test)]

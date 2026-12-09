@@ -8822,9 +8822,12 @@ fn panel(
                     }
                 } else if screen.get_screen() == Screen::Modem {
                     use flipper_ui::modem::{Page, What};
-                    let (what, open) = match live.as_ref() {
-                        Some(detail::Live::Modem(m)) => (m.items().get(m.selected).copied(), true),
-                        _ => (None, false),
+                    let (what, config, open) = match live.as_ref() {
+                        Some(detail::Live::Modem(m)) => {
+                            let items = m.items();
+                            (items.get(m.selected).copied(), !items.is_empty(), true)
+                        }
+                        _ => (None, false, false),
                     };
                     let next = match (key, what) {
                         (FlipperKey::Escape, _) => None,
@@ -8832,7 +8835,8 @@ fn panel(
                         (FlipperKey::View, Some(What::Radio)) => Some(Page::Device),
                         (FlipperKey::Ok, Some(What::Signal)) => Some(Page::Signal),
                         (FlipperKey::Ok, Some(What::Network)) => Some(Page::Network),
-                        (FlipperKey::Edit, _) => Some(Page::Config),
+                        // Only with a modem on screen, as buttons() shows it.
+                        (FlipperKey::Edit, _) if config => Some(Page::Config),
                         // The radio switch: the M.2 slot's rfkill line, where there is
                         // one. The screen follows from sysfs on the redraw.
                         (FlipperKey::Ok, Some(What::Radio)) => {

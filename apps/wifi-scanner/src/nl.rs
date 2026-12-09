@@ -19,6 +19,7 @@ const CTRL_ATTR_FAMILY_NAME: u16 = 2;
 const NLM_F_ACK: u16 = 4;
 
 const CMD_SET_WIPHY: u8 = 2;
+const CMD_GET_INTERFACE: u8 = 5;
 const CMD_SET_INTERFACE: u8 = 6;
 const CMD_GET_SCAN: u8 = 32;
 const CMD_GET_SURVEY: u8 = 50;
@@ -179,6 +180,24 @@ impl Nl80211 {
             ],
             |_| {},
         )
+    }
+
+    /// The frequency the interface is on, MHz; none when the radio has no channel.
+    pub fn freq(&self, ifindex: u32) -> io::Result<Option<u32>> {
+        let mut found = None;
+        self.request(
+            CMD_GET_INTERFACE,
+            NLM_F_ACK,
+            &[(ATTR_IFINDEX, &ifindex.to_ne_bytes())],
+            |body| {
+                each_attr(&body[GENL_HDR.min(body.len())..], |kind, v| {
+                    if kind == ATTR_WIPHY_FREQ {
+                        found = u32_of(v);
+                    }
+                });
+            },
+        )?;
+        Ok(found)
     }
 
     /// The channel in use: active and busy milliseconds since the radio came up, and
