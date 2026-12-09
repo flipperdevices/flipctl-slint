@@ -169,7 +169,18 @@ pub fn run(iface: &str) -> ! {
             let words: Vec<u32> =
                 line.split_whitespace().skip(1).filter_map(|w| w.parse().ok()).collect();
             if let [freq, width, center] = words[..] {
-                match wifi.tune(ifindex, freq, width as u16, center) {
+                // A tune can succeed without the radio moving; see the wifi-monitor claim
+                let tuned =
+                    wifi.tune(ifindex, freq, width as u16, center).and_then(|()| {
+                        match wifi.freq(ifindex)? {
+                            Some(f) if f == freq => Ok(()),
+                            Some(f) => {
+                                Err(io::Error::other(format!("the radio stayed on {f} MHz")))
+                            }
+                            None => Err(io::Error::other("the radio has no channel")),
+                        }
+                    });
+                match tuned {
                     Ok(()) => say(&mut out, TUNED, &freq.to_le_bytes()),
                     Err(e) => say(&mut out, ERROR, format!("tune {freq}: {e}").as_bytes()),
                 }
