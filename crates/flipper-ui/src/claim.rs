@@ -407,9 +407,9 @@ state=/run/flipctl-bt-hid.state
 const BT_LE: &str = r#"
 state=/run/flipctl-bt-le.state
 "#;
-/// How the radio was — powered, pairable, blocked, whether the daemon was started
-/// for the claim, and the adapter's name, which the app may change — noted once,
-/// on the first claim, with the adapter it is all read from in place.
+/// How the radio was (powered, pairable, blocked, whether the daemon was started
+/// for the claim, the adapter's name the app may change), noted once, on the
+/// first claim, with the adapter it is all read from in place.
 const BT_NOTE: &str = r#"
 if [ ! -e $state ]; then
     started=0
@@ -454,13 +454,10 @@ const BT_BACK: &str = r#"
 rm -f $state $state.alias $state.bredr
 exit 0
 "#;
-/// The radio's shape for the LE-only claim, read with btmgmt — which only answers
-/// to a terminal, so it runs under script's pty: an app's sandbox never reaches
-/// the management socket at all. Every other command here assumes hci0, so the
-/// probe names the controller too. yes means the current settings run without
-/// br/edr; no means they run with it, or the probe said nothing at all: the switch
-/// runs on no, the safe choice, and the read-back after the switch fails on no,
-/// because a shape that cannot be told is not one to lend.
+/// The radio's shape for the LE-only claim, read under script's pty (btmgmt only
+/// answers to a terminal) off the first controller: yes when the settings run
+/// without br/edr, no when they run with it or the probe says nothing at all.
+/// The switch runs on no, the safe choice; the read-back after it fails on no.
 const BT_LE_SHAPE: &str = r#"
 command -v script >/dev/null || { echo "no script"; exit 1; }
 le_only() {
@@ -471,9 +468,8 @@ le_only() {
     esac
 }
 shape=$(le_only)
-# Whether BR/EDR was on, for the release to put back. The radio was in the LE-only
-# shape already when the probe says so; a shape that cannot be told notes the
-# common dual-mode one, which is the safe thing to turn back on.
+# Whether BR/EDR was on, for the release to put back: LE-only already when the
+# probe says so, and the common dual-mode shape when the probe said nothing.
 if [ ! -e $state.bredr ]; then
     case "$shape" in
         yes) echo no > $state.bredr ;;
@@ -483,9 +479,8 @@ fi
 "#;
 /// LE-only without stopping the daemon, unless the radio answers LE-only already.
 /// With the adapter powered down over BlueZ, BR/EDR is flipped off on the free
-/// management socket — and the shape read back, because a flip that did not take
-/// would lend a dual-mode radio, which is the pairing problem this claim exists
-/// to prevent.
+/// management socket, and the shape read back: a flip that did not take would
+/// lend a dual-mode radio, the pairing problem this claim exists to prevent.
 const BT_LE_SWITCH: &str = r#"
 [ "$shape" = yes ] || {
     bt power off >/dev/null
@@ -493,16 +488,16 @@ const BT_LE_SWITCH: &str = r#"
     [ "$(le_only)" = yes ] || { echo "Bluetooth would not go LE-only"; exit 1; }
 }
 "#;
-/// BR/EDR back on when it was on: the setting lives in the kernel, and no daemon
-/// restart gives it back, so the release mirrors the hold — the radio is powered
-/// down over BlueZ, BR/EDR is flipped on on the management socket, and the radio
-/// is powered again if it was on. The kernel clears ssp, fast-connectable,
-/// discoverable and link-security along with BR/EDR on the way off and does not
-/// put them back; bluetoothd does, at its next start.
+/// BR/EDR and ssp back on when BR/EDR was on. BR/EDR lives in the kernel and no
+/// daemon restart gives it back, so the release mirrors the hold: the radio is
+/// powered down over BlueZ, both are flipped on on the management socket, and
+/// the radio is powered again if it was on. ssp is among what the flip clears,
+/// and bluetoothd would bring it back only at its next start.
 const BT_BREDR_BACK: &str = r#"
 if [ "$(cat $state.bredr 2>/dev/null)" = yes ]; then
     bt power off >/dev/null
     timeout 5 script -qec 'btmgmt --index 0 bredr on' /dev/null >/dev/null 2>&1 || true
+    timeout 5 script -qec 'btmgmt --index 0 ssp on' /dev/null >/dev/null 2>&1 || true
     [ "$powered" = yes ] && bt power on >/dev/null
 fi
 "#;
