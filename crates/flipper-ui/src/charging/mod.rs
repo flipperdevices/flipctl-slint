@@ -21,7 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use policy::{Fixed, Pps, Tuning};
-use sysfs::{Paths, Port, Sensors};
+use sysfs::{Offer, Paths, Port, Sensors};
 
 const TICK: Duration = Duration::from_secs(1);
 /// Well within the 10s a source waits for the next PPS request.
@@ -162,6 +162,8 @@ struct Engine {
     base: Option<String>,
     pps_written_ms: u64,
     pps_retry_ms: u64,
+    /// What the source offered while PPS last held.
+    pps_offer: Option<Offer>,
     /// The source refused PPS: fixed supplies until it detaches.
     pps_refused: bool,
     fixed_contract_mv: i32,
@@ -184,6 +186,7 @@ impl Engine {
             base: None,
             pps_written_ms: 0,
             pps_retry_ms: 0,
+            pps_offer: None,
             pps_refused: false,
             fixed_contract_mv: 0,
             current_pending: false,
@@ -248,9 +251,18 @@ impl Engine {
         let selected = port.sets.get(port.selected).map(|s| s.name.clone());
         if port.contract.online != 2 {
             if self.pps.requested_mv().is_some() {
-                crate::logline!("charging       PPS lost, retrying in {}s", PPS_RETRY_MS / 1000);
                 self.pps = Pps::new(self.t);
-                self.pps_retry_ms = now + PPS_RETRY_MS;
+                // A source that shares its power among ports re-advertises when
+                // the share changes, which ends PPS but is no reason to wait.
+                if self.pps_offer.take().is_some_and(|o| o != port.offer) {
+                    crate::logline!("charging       PPS lost to a new offer, retrying");
+                } else {
+                    crate::logline!(
+                        "charging       PPS lost, retrying in {}s",
+                        PPS_RETRY_MS / 1000
+                    );
+                    self.pps_retry_ms = now + PPS_RETRY_MS;
+                }
                 return Mode::Fixed { mv: port.contract.mv };
             }
             // PPS starts at the present voltage, which must be inside an APDO.
@@ -284,6 +296,7 @@ impl Engine {
             self.pps.set_requested(port.contract.mv, now);
             self.pps_written_ms = now;
         }
+        self.pps_offer = Some(port.offer.clone());
         let sample = self.sensors.as_ref().and_then(|s| s.sample(port.contract.max_ma));
         let step = sample.and_then(|s| self.pps.step(&s, &port.offer.pps, now));
         let keepalive = now.saturating_sub(self.pps_written_ms) >= KEEPALIVE_MS;
@@ -353,6 +366,7 @@ impl Engine {
         self.fixed = Fixed::new(self.t);
         self.pps_refused = false;
         self.pps_retry_ms = 0;
+        self.pps_offer = None;
         self.fixed_contract_mv = 0;
         self.current_pending = false;
         // Whatever failed may fail again with the next source.
