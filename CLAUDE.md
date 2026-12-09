@@ -148,7 +148,7 @@ changes screen.
    `tests/wifi.rs` render each screen and fail on any grey absent from
    `tokens.toml`, naming coordinates. Three exemptions: sprite boxes (the icons are
    6-bit greyscale so their edges survive), a modal scrim, where only the exact
-   75%-white composite of a token is allowed, and the Desktop and Minimal home
+   75%-white composite of a token is allowed, and the Desktop Computer and Basic home
    screens' drawn art, less whatever is drawn over it.
 2. **Font size is always 16px** and `SLINT_FONT_SIZES` is pinned to it. The pixel
    fonts rasterise with zero partial coverage at 16 and antialias at 15 or 17.

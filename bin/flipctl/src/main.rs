@@ -193,9 +193,9 @@ usage: flipctl [--panel [--kms-device PATH]] [--png PATH]
   --screen NAME  with --png, render a menu level: main, network, settings,
                  power, haptics, system-menu or leds; a detail screen by name
                  (system, ethernet, routing, disk, battery, modem, update);
-                 manager and manager-info; or the Desktop and Minimal home
-                 screens, desktop (--select is the animation frame) and minimal
-                 (--select 1 shows the bubble, 2 with the mouth open)
+                 manager and manager-info; or the Desktop Computer and Basic
+                 home screens, desktop (--select is the animation frame) and
+                 basic (--select 1 shows the bubble, 2 with the mouth open)
   --select N     with --screen, which row is selected
   --modal        with --png, draw the airplane-block dialog over the screen
   --press SLOT   with --png, draw soft slot SLOT in its pressed state. The real
@@ -292,8 +292,7 @@ mod demo {
         match profile_kind() {
             "media" => "TV Media Box",
             "router" => "Router",
-            "minimal" => "Minimal",
-            "graphics" => "No Graphics",
+            "basic" => "Basic",
             _ => row.label,
         }
     }
@@ -320,8 +319,8 @@ mod demo {
             .iter()
             .filter(|r| match r.act {
                 Act::Boot => flipper_ui::boot::available(),
-                // Minimal has nothing of its own to open there
-                Act::Profile => profile_kind() != "minimal",
+                // Basic has nothing of its own to open there
+                Act::Profile => profile_kind() != "basic",
                 Act::Apps | Act::Manager => can_host_apps(),
                 Act::Flipctl2 => {
                     flipper_ui::settings::debug_mode()
@@ -4437,12 +4436,12 @@ fn apply_idle(
     screen.set_profile(idle.profile.as_str().into());
     // No profiles on this machine means no row for one, and the rest moves up.
     screen.set_has_profile(flipper_ui::boot::available());
-    // Desktop has the animated computer and Minimal the dolphin, both with the
+    // Desktop Computer has the animated computer and Basic the dolphin, both with the
     // widgets; every other profile keeps the readouts and the address list.
     let kind = flipper_ui::boot::icon_key(&idle.profile, "");
     show_idle_anim(screen, kind == "desktop");
-    screen.set_idle_mascot(kind == "minimal");
-    screen.set_idle_classic(!matches!(kind, "desktop" | "minimal"));
+    screen.set_idle_mascot(kind == "basic");
+    screen.set_idle_classic(!matches!(kind, "desktop" | "basic"));
     // Clamped here as well as on a key: a cable coming out shortens the list, and a
     // window left past the end drew every line invisible and an empty screen.
     let lines = flipper_ui::status::idle_lines(&idle.links);
@@ -4637,7 +4636,7 @@ fn png(
         screen.set_idle_pressed_slot(slot);
     }
 
-    // The Desktop and Minimal home screens, under that profile's name whatever this
+    // The Desktop Computer and Basic home screens, under that profile's name whatever this
     // machine booted.
     match which.as_deref() {
         Some("desktop") => {
@@ -4647,11 +4646,11 @@ fn png(
             show_idle_anim(&screen, true);
             screen.set_idle_anim_frame(select.unwrap_or(0));
         }
-        Some("minimal") => {
+        Some("basic") => {
             let (line, _) = flipper_ui::mascot::JOKES[0];
             screen.set_idle_classic(false);
             screen.set_has_profile(true);
-            screen.set_profile("Minimal".into());
+            screen.set_profile("Basic".into());
             screen.set_idle_mascot(true);
             screen.set_idle_talk(select.unwrap_or(0) > 0);
             screen.set_idle_mouth(select == Some(2));
@@ -4663,7 +4662,7 @@ fn png(
 
     // Any menu level can be rendered on its own, which is the only way to check a
     // submenu's geometry without a device in front of you.
-    if let Some(name) = which.as_deref().filter(|n| !matches!(*n, "desktop" | "minimal")) {
+    if let Some(name) = which.as_deref().filter(|n| !matches!(*n, "desktop" | "basic")) {
         let net = flipper_ui::net::NetSource::spawn().get();
         // The Network menu's 5G Modem entries come from ModemManager, which the
         // watcher reads on a thread of its own: give it its first reading.
@@ -7929,7 +7928,7 @@ fn panel(
                 continue;
             }
 
-            // Back closes the dolphin's bubble on Minimal.
+            // Back closes the dolphin's bubble on Basic.
             if screen.get_screen() == Screen::Idle
                 && matches!(event.key, FlipperKey::Back | FlipperKey::Escape)
                 && screen.get_idle_mascot()
@@ -10169,7 +10168,7 @@ fn panel(
             tick += 1;
             screen.set_tick(tick);
         }
-        // Minimal's dolphin: now and then a bubble, typed out while the mouth moves.
+        // Basic's dolphin: now and then a bubble, typed out while the mouth moves.
         // Leaving the home screen ends whatever the dolphin was saying, greeting included.
         if screen.get_screen() != Screen::Idle && !talk_fresh && screen.get_idle_talk() {
             let now = started.elapsed();

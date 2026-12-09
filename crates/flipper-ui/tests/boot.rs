@@ -85,10 +85,13 @@ fn a_kept_build_is_named_obsolete() {
 #[test]
 fn the_icon_follows_the_origin() {
     assert_eq!(boot::icon_key("@Desktop__My-Games__", "@Desktop_968_stock"), "desktop");
-    assert_eq!(boot::icon_key("@Minimal", "@Minimal_968_stock"), "minimal");
+    assert_eq!(boot::icon_key("@Basic", "@Basic_968_stock"), "basic");
+    assert_eq!(boot::icon_key("@Desktop-Computer", "@Desktop-Computer_968_stock"), "desktop");
     assert_eq!(boot::icon_key("@TV-Media-Box", "@TV-Media-Box_968_stock"), "media");
     assert_eq!(boot::icon_key("@Router", "@Router_968_stock"), "router");
-    assert_eq!(boot::icon_key("@No-Graphics", "@No-Graphics_968_stock"), "graphics");
+    // What Basic was called before.
+    assert_eq!(boot::icon_key("@Minimal", "@Minimal_968_stock"), "basic");
+    assert_eq!(boot::icon_key("@No-Graphics", "@No-Graphics_968_stock"), "basic");
     // No origin at all: fall back to the name.
     assert_eq!(boot::icon_key("@Router", ""), "router");
     assert_eq!(boot::icon_key("@Whatever", ""), "");

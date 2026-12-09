@@ -1,4 +1,4 @@
-//! Minimal's dolphin: when it speaks, how much of its line is typed, and its mouth.
+//! Basic's dolphin: when it speaks, how much of its line is typed, and its mouth.
 //! Plain clock arithmetic in milliseconds, so the panel loop only maps it onto Slint.
 
 /// What it says: a line, and a second one under it or "". Printable ASCII only.

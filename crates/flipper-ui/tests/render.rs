@@ -473,7 +473,7 @@ fn a_pressed_soft_button_inverts() {
 
 /// The power-flow block must not move when the CPU reading's width changes.
 ///
-/// The Desktop and Minimal home screens hold only design tokens outside their
+/// The Desktop Computer and Basic home screens hold only design tokens outside their
 /// illustrations.
 ///
 /// The computer, the sea and the dolphin are drawn art, as many greys as their
@@ -554,16 +554,16 @@ fn home_screen_illustrations_are_the_only_free_greys() {
 
     // The dolphin over the sea, quiet and then talking with its mouth open.
     let (line, _) = flipper_ui::mascot::JOKES[0];
-    screen.set_profile("Minimal".into());
+    screen.set_profile("Basic".into());
     screen.set_idle_mascot(true);
     screen.set_idle_joke(line.into());
     screen.set_idle_joke_typed(line.into());
     let sea = (0, 0, i32::from(theme::PANEL_W), i32::from(theme::PANEL_H));
     let dolphin = (0, m::MASCOT_Y, 136, 113);
-    check("Minimal", &[sea, dolphin]);
+    check("Basic", &[sea, dolphin]);
     screen.set_idle_talk(true);
     screen.set_idle_mouth(true);
-    let frame = check("Minimal talking", &[sea, dolphin]);
+    let frame = check("Basic talking", &[sea, dolphin]);
 
     // The bubble is not art: inside its frame, found from the pixels and less the
     // chamfered corners, it holds tokens only.
