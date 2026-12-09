@@ -12,22 +12,38 @@
 //! Flipper to the source role and back in to the sink role, so it holds only while
 //! the partner stays plugged in: the next one starts out charging the Flipper.
 
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::netlink::{Socket, Stop, Stopper, Wake};
 use crate::popup::Choice;
 
-/// The port, as the typec class names it.
-pub const PORT: &str = "/sys/class/typec/port0";
-/// Whatever is plugged into it, present only while something is.
-pub const PARTNER: &str = "/sys/class/typec/port0-partner";
+const TYPEC: &str = "/sys/class/typec";
 /// Where the capability sets live, by the names `select_usb_power_delivery` lists.
 pub const SETS: &str = "/sys/class/usb_power_delivery";
+
+/// The connector, by its label in the device tree.
+const CONNECTOR: &str = "USB-C1";
+
+/// The port, and where its partner appears while something is plugged in.
+pub fn find_port() -> Option<(PathBuf, PathBuf)> {
+    find_port_in(Path::new(TYPEC), CONNECTOR)
+}
+
+fn find_port_in(class: &Path, label: &str) -> Option<(PathBuf, PathBuf)> {
+    let name = std::fs::read_dir(class)
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.strip_prefix("port").is_some_and(|i| i.parse::<u32>().is_ok()))
+        .find(|n| {
+            read(&class.join(n).join("device/of_node/connector/label")).as_deref() == Some(label)
+        })?;
+    Some((class.join(&name), class.join(format!("{name}-partner"))))
+}
 
 /// Above this a set outruns the battery's cooling: 18W is what the device tree
 /// derates every voltage to so that the pack runs empty before it gets too hot.
@@ -71,6 +87,7 @@ pub struct Partner {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Port {
+    pub path: PathBuf,
     pub sets: Vec<Set>,
     /// Index into `sets`.
     pub selected: usize,
@@ -82,7 +99,8 @@ impl Port {
     /// The port as it stands, or None on a kernel or device tree without
     /// selectable capability sets.
     pub fn read() -> Option<Port> {
-        read_at(Path::new(PORT), Path::new(PARTNER), Path::new(SETS))
+        let (port, partner) = find_port()?;
+        read_at(&port, &partner, Path::new(SETS))
     }
 
     /// Whether to ask which set to offer: a PD partner the Flipper is powering.
@@ -147,8 +165,10 @@ pub fn parse_choice(text: &str) -> Option<(Vec<String>, usize)> {
     Some((names, selected?))
 }
 
-fn read(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+/// An attribute, or a device tree string, which ends in a NUL.
+pub(crate) fn read(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(text.trim_matches(|c: char| c.is_whitespace() || c == '\0').to_string())
 }
 
 /// `5000mV` or `3000mA` as the number.
@@ -156,27 +176,66 @@ fn milli(text: &str) -> Option<u32> {
     text.trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse().ok()
 }
 
-/// The fixed supplies in one `source-capabilities` directory, in PDO order.
-fn fixed_pdos(dir: &Path) -> Vec<Pdo> {
+/// One entry of a capabilities directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Supply {
+    /// With the most current it offers, or as a sink, draws.
+    Fixed {
+        mv: u32,
+        ma: u32,
+    },
+    Variable {
+        max_mv: u32,
+    },
+    Programmable {
+        min_mv: u32,
+        max_mv: u32,
+        ma: u32,
+    },
+}
+
+/// The supplies in a `source-capabilities` or `sink-capabilities` directory,
+/// in PDO order.
+pub(crate) fn supplies(dir: &Path) -> Vec<Supply> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut found: Vec<(u32, Pdo)> = entries
+    let mut found: Vec<(u32, Supply)> = entries
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
             let (index, kind) = name.split_once(':')?;
-            if kind != "fixed_supply" {
-                return None;
-            }
             let path = e.path();
-            let mv = milli(&read(&path.join("voltage"))?)?;
-            let ma = milli(&read(&path.join("maximum_current"))?)?;
-            Some((index.parse().ok()?, Pdo { mv, ma }))
+            let get = |attr: &str| milli(&read(&path.join(attr))?);
+            let supply = match kind {
+                "fixed_supply" => Supply::Fixed {
+                    mv: get("voltage")?,
+                    ma: get("maximum_current").or_else(|| get("operational_current"))?,
+                },
+                "variable_supply" => Supply::Variable { max_mv: get("maximum_voltage")? },
+                "programmable_supply" => Supply::Programmable {
+                    min_mv: get("minimum_voltage")?,
+                    max_mv: get("maximum_voltage")?,
+                    ma: get("maximum_current")?,
+                },
+                _ => return None,
+            };
+            Some((index.parse().ok()?, supply))
         })
         .collect();
     found.sort_by_key(|(index, _)| *index);
-    found.into_iter().map(|(_, pdo)| pdo).collect()
+    found.into_iter().map(|(_, supply)| supply).collect()
+}
+
+/// The fixed supplies in one `source-capabilities` directory, in PDO order.
+fn fixed_pdos(dir: &Path) -> Vec<Pdo> {
+    supplies(dir)
+        .into_iter()
+        .filter_map(|s| match s {
+            Supply::Fixed { mv, ma } => Some(Pdo { mv, ma }),
+            _ => None,
+        })
+        .collect()
 }
 
 fn read_partner(partner: &Path) -> Option<Partner> {
@@ -190,19 +249,65 @@ fn read_partner(partner: &Path) -> Option<Partner> {
 /// `read`, against any three directories, so the tests can build a port of
 /// their own.
 pub fn read_at(port: &Path, partner: &Path, sets: &Path) -> Option<Port> {
-    let (names, selected) = parse_choice(&read(&port.join("select_usb_power_delivery"))?)?;
-    let sets: Vec<Set> = names
+    let state = read_state(port, partner, sets)?;
+    let full = state.sets.iter().map(|(_, mv)| *mv).max().unwrap_or(0);
+    // Sets that cap the sink voltage are the charging policy's, not for powering out.
+    let selected_name = state.sets.get(state.selected).map(|(name, _)| name.clone());
+    let sets: Vec<Set> = state
+        .sets
         .into_iter()
-        .map(|name| {
+        .filter(|(_, mv)| *mv >= full)
+        .map(|(name, _)| {
             let pdos = fixed_pdos(&sets.join(&name).join("source-capabilities"));
             Set { name, pdos }
         })
         .collect();
+    let selected = sets.iter().position(|s| Some(&s.name) == selected_name.as_ref()).unwrap_or(0);
+    Some(Port {
+        path: port.to_path_buf(),
+        sets,
+        selected,
+        role: state.role,
+        partner: state.partner,
+    })
+}
+
+/// The port as both the popup and the charging policy read it.
+pub(crate) struct State {
+    /// Every capability set, with the highest voltage it accepts as a sink.
+    pub sets: Vec<(String, i32)>,
+    pub selected: usize,
+    pub role: Role,
+    pub partner: Option<Partner>,
+}
+
+pub(crate) fn read_state(port: &Path, partner: &Path, sets: &Path) -> Option<State> {
+    let (names, selected) = parse_choice(&read(&port.join("select_usb_power_delivery"))?)?;
     let role = match parse_choice(&read(&port.join("power_role"))?)? {
         (names, at) if names.get(at).is_some_and(|n| n == "source") => Role::Source,
         _ => Role::Sink,
     };
-    Some(Port { sets, selected, role, partner: read_partner(partner) })
+    let sets = names
+        .into_iter()
+        .map(|name| {
+            let mv = sink_max_mv(&sets.join(&name).join("sink-capabilities"));
+            (name, mv)
+        })
+        .collect();
+    Some(State { sets, selected, role, partner: read_partner(partner) })
+}
+
+/// The highest voltage a set's sink capabilities accept.
+fn sink_max_mv(dir: &Path) -> i32 {
+    supplies(dir)
+        .into_iter()
+        .filter_map(|s| match s {
+            Supply::Fixed { mv, .. } => Some(mv),
+            Supply::Variable { max_mv } => Some(max_mv),
+            Supply::Programmable { .. } => None,
+        })
+        .max()
+        .map_or(0, |mv| mv as i32)
 }
 
 /// A count of thousandths, as the shortest decimal: 1350 is "1.35", 3000 is "3".
@@ -270,17 +375,38 @@ impl Set {
     }
 }
 
+/// How long a power role swap waits for a negotiation in progress, such as the
+/// one a newly selected set starts.
+const SWAP_WAIT: Duration = Duration::from_secs(3);
+
 /// Carry out `pick` on `port` as it was read. The set is selected before the swap,
 /// so the partner is offered it in the swap's own negotiation. Blocks for as long
-/// as a power role swap takes, up to about a second, so it belongs on a thread of
-/// its own.
+/// as the negotiations and the power role swap take, a few seconds at most, so it
+/// belongs on a thread of its own.
 pub fn apply(port: &Port, pick: &Pick) -> Result<(), String> {
-    let role = |to: &str| crate::system::write_sysfs(&Path::new(PORT).join("power_role"), to);
+    let error = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+    let write = |attr: &str, value: &str| {
+        let path = port.path.join(attr);
+        crate::system::write_attr(&path, value).map_err(|e| error(&path, e))
+    };
+    // The port takes a swap only between negotiations, and says so with EAGAIN.
+    let role = |to: &str| {
+        let path = port.path.join("power_role");
+        let start = Instant::now();
+        loop {
+            match crate::system::write_attr(&path, to) {
+                Err(e) if e.raw_os_error() == Some(libc::EAGAIN) && start.elapsed() < SWAP_WAIT => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                r => return r.map_err(|e| error(&path, e)),
+            }
+        }
+    };
     match pick {
         Pick::Charge if port.powering() => role("sink"),
         Pick::Charge => Ok(()),
         Pick::Out(set) => {
-            crate::system::write_sysfs(&Path::new(PORT).join("select_usb_power_delivery"), set)?;
+            write("select_usb_power_delivery", set)?;
             if port.role == Role::Sink && port.partner.is_some() {
                 role("source")?;
             }
@@ -485,6 +611,48 @@ mod tests {
         put(&partner.join("supports_usb_power_delivery"), "yes");
         put(&port.join("power_role"), "[source] sink");
         assert_eq!(read_at(&port, &partner, &sets).unwrap().choice().selected, 1);
+    }
+
+    #[test]
+    fn a_set_caps_at_its_highest_sink_voltage() {
+        let dir = scratch("sink");
+        put(&dir.join("1:fixed_supply/voltage"), "5000mV");
+        put(&dir.join("1:fixed_supply/operational_current"), "3000mA");
+        put(&dir.join("2:variable_supply/maximum_voltage"), "12000mV");
+        put(&dir.join("3:programmable_supply/minimum_voltage"), "5000mV");
+        put(&dir.join("3:programmable_supply/maximum_voltage"), "24000mV");
+        put(&dir.join("3:programmable_supply/maximum_current"), "3000mA");
+        assert_eq!(sink_max_mv(&dir), 12000);
+    }
+
+    #[test]
+    fn charging_sets_are_not_offered_for_power_out() {
+        let root = scratch("charging-sets");
+        let (port, partner, sets) = flipper(&root, "[source] sink");
+        put(&port.join("select_usb_power_delivery"), "pd0 pd1 pd2 [pd3]");
+        for (set, mv) in [("pd0", 24000), ("pd1", 24000), ("pd2", 24000), ("pd3", 9000)] {
+            put(
+                &sets.join(set).join("sink-capabilities/2:variable_supply/maximum_voltage"),
+                &format!("{mv}mV"),
+            );
+        }
+        pdo(&sets.join("pd3/source-capabilities"), 1, 5000, 3000);
+        let read = read_at(&port, &partner, &sets).unwrap();
+        let names: Vec<&str> = read.sets.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["pd0", "pd1", "pd2"]);
+        assert_eq!(read.selected, 0);
+    }
+
+    #[test]
+    fn the_port_is_found_by_its_connector_whatever_its_number() {
+        let root = scratch("find");
+        put(&root.join("port0/power_role"), "[source]");
+        std::fs::create_dir_all(root.join("port1/device/of_node/connector")).unwrap();
+        std::fs::write(root.join("port1/device/of_node/connector/label"), "USB-C1\0").unwrap();
+        put(&root.join("port1-partner/supports_usb_power_delivery"), "yes");
+        let found = Some((root.join("port1"), root.join("port1-partner")));
+        assert_eq!(find_port_in(&root, "USB-C1"), found);
+        assert_eq!(find_port_in(&root, "USB-C2"), None);
     }
 
     #[test]

@@ -17,9 +17,10 @@ User=user
 Group=user
 # video and render for the panel's card and the GPU, input for the buttons, dialout
 # for ttyUSB and ttyACM (the default udev rules), i2c for /dev/i2c-*, gpio for
-# gpiochip and spidev, leds for the network LEDs
-# (70-flipctl-devices.rules; both groups come from flipctl.sysusers.conf).
-SupplementaryGroups=input video render dialout i2c gpio leds
+# gpiochip and spidev, leds for the network LEDs, usbpd for the USB-C power role,
+# capability set and PD contract (70-flipctl-devices.rules; these three groups come
+# from flipctl.sysusers.conf).
+SupplementaryGroups=input video render dialout i2c gpio leds usbpd
 
 # What a session would have set. The directory and the user's bus outlive any
 # login because the image lingers the user, which also starts PipeWire at boot.

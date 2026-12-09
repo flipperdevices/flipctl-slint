@@ -7,8 +7,9 @@ description = "Walks every flipper-ui component on the panel, a serial console o
 
 [features]
 default = []
-# The panel, its buttons, and the modem: only a real device has a ModemManager.
-device = ["flipper-ui/device", "flipper-ui/modem"]
+# The panel, its buttons, the modem and system sleep: only a real device has a
+# ModemManager, and a USB-C port to hand back before sleeping.
+device = ["flipper-ui/device", "flipper-ui/modem", "flipper-ui/logind"]
 remote = ["flipper-ui/remote"]
 slint = ["flipper-ui/screens", "dep:png", "dep:slint", "dep:qrcodegen"]
 # Present through a compositor rather than to the card, and take its keys.

@@ -10,3 +10,12 @@ SUBSYSTEM=="spidev", KERNEL=="spidev*", GROUP="gpio", MODE="0660"
 SUBSYSTEM=="leds", KERNEL=="flipper-one:rgb:*", ACTION=="add|change", \
   RUN+="/usr/bin/chgrp leds /sys%p/trigger /sys%p/brightness /sys%p/multi_intensity", \
   RUN+="/usr/bin/chmod g+w /sys%p/trigger /sys%p/brightness /sys%p/multi_intensity"
+
+# The USB-C power role and capability set (usb_pd.rs) and the PD contract
+# (charging/), to the usbpd group.
+SUBSYSTEM=="typec", ENV{DEVTYPE}=="typec_port", ACTION=="add", \
+  RUN+="/usr/bin/chgrp usbpd /sys%p/power_role /sys%p/select_usb_power_delivery", \
+  RUN+="/usr/bin/chmod g+w /sys%p/power_role /sys%p/select_usb_power_delivery"
+SUBSYSTEM=="power_supply", KERNEL=="tcpm-source-psy-*", ACTION=="add", \
+  RUN+="/usr/bin/chgrp usbpd /sys%p/online /sys%p/voltage_now /sys%p/current_now", \
+  RUN+="/usr/bin/chmod g+w /sys%p/online /sys%p/voltage_now /sys%p/current_now"
