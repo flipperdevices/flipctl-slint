@@ -491,9 +491,9 @@ boot_text_gap       = 2
 # edit rather than a transcription: boot_menu.js passes y=3.
 boot_title_y        = 1
 boot_auto_y         = 4     # the countdown text keeps its own baseline
-# The SD card marker after a name, from the prototype's own Icons.sdcard.
-boot_sd_w           = 14
-boot_sd_h           = 14
+# The SD card marker after a name.
+boot_sd_w           = 10
+boot_sd_h           = 8
 
 # Detail screens (Routing info, Battery info, Disk info, 5G Modem, Update). These
 # are restyled rather than transcribed: the prototype draws them white-on-black in
