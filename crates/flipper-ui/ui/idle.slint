@@ -203,7 +203,7 @@ export component IdleBody inherits Rectangle {
     in property <int> pressed_slot: -1;
     // The Desktop profile's looping computer: a strip frame at (anim_x, anim_y).
     in property <bool> anim;
-    // Minimal's dolphin and what it says, in place of everything else on the screen.
+    // Basic's dolphin and what it says, in place of everything else on the screen.
     in property <bool> mascot;
     in property <string> joke;
     in property <string> joke_sub;
@@ -244,7 +244,7 @@ export component IdleBody inherits Rectangle {
     }
 
     // desktop.js's readouts, profile, hostname and addresses. Every profile but
-    // Desktop and Minimal keeps them; those two have the widgets (Figma 7048:240517).
+    // Desktop Computer and Basic keep them; those two have the widgets (Figma 7048:240517).
     in property <bool> classic: true;
     property <bool> has_battery: root.battery >= 0;
     property <length> power_x: FlipperTheme.power_icon_x;
@@ -400,7 +400,7 @@ export component IdleBody inherits Rectangle {
         image-rendering: pixelated;
     }
 
-    // Minimal's sea, under the profile bar, the widgets and the dolphin.
+    // Basic's sea, under the profile bar, the widgets and the dolphin.
     if root.mascot: Image {
         x: 0;
         y: 0;
@@ -504,7 +504,7 @@ export component IdleBody inherits Rectangle {
         }
     }
 
-    // Minimal (Figma 7049:241198): the dolphin, and a bubble from its mouth.
+    // Basic (Figma 7049:241198): the dolphin, and a bubble from its mouth.
     // Frame 0 mouth shut, frame 1 open.
     if root.mascot: Image {
         x: 0;

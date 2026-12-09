@@ -1592,11 +1592,10 @@ impl BootMenu {
                 // Each sprite's own size, so none is stretched: the fallback is
                 // 14x14 where the profile icons are 10x8, and router_small is 9x7.
                 let (icon, (icon_w, icon_h)) = match boot::icon_key(&p.name, &p.origin) {
-                    "minimal" => (1, (10.0, 8.0)),
+                    "basic" => (1, (10.0, 8.0)),
                     "desktop" => (2, (10.0, 8.0)),
                     "router" => (3, (9.0, 7.0)),
                     "media" => (4, (10.0, 8.0)),
-                    "graphics" => (5, (10.0, 8.0)),
                     _ => (6, (14.0, 14.0)),
                 };
                 let label = boot::display_name(&p.name);
@@ -1648,11 +1647,10 @@ impl BootMenu {
         // The kernel this profile boots, which every screen below describes.
         let entry = profile.entries.first().cloned().unwrap_or_default();
         let popup_icon = match boot::icon_key(&profile.name, &profile.origin) {
-            "minimal" => 1,
+            "basic" => 1,
             "desktop" => 2,
             "router" => 3,
             "media" => 4,
-            "graphics" => 5,
             _ => 6,
         };
 

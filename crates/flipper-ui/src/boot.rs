@@ -26,7 +26,7 @@ use crate::sysinfo::output;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Profile {
-    /// Subvolume name, e.g. `@Minimal` or `@Desktop__My-Games__`.
+    /// Subvolume name, e.g. `@Basic` or `@Basic__My-Games__`.
     pub name: String,
     /// The profile currently running.
     pub booted: bool,
@@ -910,7 +910,7 @@ pub fn parse_conf(name: &str, text: &str) -> Option<Conf> {
 pub const VIDEO_OUT: &[(&str, &str)] = &[
     ("", "HDMI 4k"),
     ("rk3576-dp-4k-hdmi-2.5k", "DisplayPort 4k"),
-    ("rk3576-no-graphics", "Headless"),
+    ("rk3576-no-graphics", "Off"),
 ];
 
 /// Which of them a profile is on: what its newest entry that this setting is written
@@ -1487,7 +1487,7 @@ pub fn parse_listing(
     out
 }
 
-/// The base name inside an origin, e.g. `@Desktop_968_stock` gives `Desktop`.
+/// The base name inside an origin, e.g. `@Basic_968_stock` gives `Basic`.
 pub fn origin_base(origin: &str) -> String {
     let trimmed = origin.trim_start_matches('@');
     let Some(rest) = trimmed.strip_suffix("_stock") else {
@@ -1517,7 +1517,7 @@ pub fn obsolete_of(name: &str) -> Option<(&str, &str)> {
 /// was, then "obsolete" and its build. Anything else shows its plain name.
 ///
 /// A dash reads as a space either way. boot_menu.js only does that inside the
-/// brackets, which leaves an image called `@No-Graphics` reading as a subvolume
+/// brackets, which leaves an image called `@TV-Media-Box` reading as a subvolume
 /// name rather than as a name; every profile is spelled the same way here.
 pub fn display_name(name: &str) -> String {
     if let Some((profile, build)) = obsolete_of(name) {
@@ -1534,16 +1534,13 @@ pub fn display_name(name: &str) -> String {
 }
 
 /// Which icon a profile takes, keyed off its origin's base name and falling back
-/// to its own.
+/// to its own. Minimal and No Graphics are what Basic was called before.
 pub fn icon_key(name: &str, origin: &str) -> &'static str {
     let base = origin_base(origin);
     for candidate in [base.as_str(), name] {
         let n = candidate.to_lowercase();
-        if n.contains("graphics") {
-            return "graphics";
-        }
-        if n.contains("minimal") {
-            return "minimal";
+        if n.contains("basic") || n.contains("minimal") || n.contains("graphics") {
+            return "basic";
         }
         if n.contains("desktop") {
             return "desktop";
@@ -2069,7 +2066,7 @@ pub fn set_kernel(dev: &str, id: &str) -> Result<(), String> {
 ///
 /// `Profile::dev` is empty for the filesystem this system booted from, which every tool
 /// takes as its default. Anything else has to be named, or the tool acts on the booted
-/// drive instead: profile names repeat across drives, so deleting a card's @Minimal
+/// drive instead: profile names repeat across drives, so deleting a card's @Basic
 /// would delete the machine's own. In an initramfs there is no default to fall back on
 /// either -- the root is `rootfs`, which is not a block device, and the tool refuses.
 fn on_dev<'a>(tool: &'a str, dev: &'a str, rest: &[&'a str]) -> Vec<&'a str> {
