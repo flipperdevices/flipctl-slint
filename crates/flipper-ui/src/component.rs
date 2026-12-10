@@ -464,12 +464,12 @@ fn digest(node: &str, bytes: u64) -> Option<String> {
     out.split_whitespace().next().map(str::to_string)
 }
 
-/// A direct read must end on a whole logical block, 4 KiB on UFS: an image that does
-/// not is read to the block past its end and cut back to its length.
+/// A direct read fails with EINVAL on a last read shorter than `bs`, even one on a
+/// whole 4 KiB block, so it reads whole MiBs and cuts back to the image's length.
 fn digest_script(node: &str, bytes: u64) -> String {
-    let whole = bytes.div_ceil(4096) * 4096;
+    let blocks = bytes.div_ceil(1 << 20);
     format!(
-        "dd if={node} bs=1M iflag=direct,count_bytes count={whole} status=none \
+        "dd if={node} bs=1M iflag=direct count={blocks} status=none \
          | head -c {bytes} | sha256sum"
     )
 }
@@ -776,14 +776,15 @@ mod tests {
         }
     }
 
-    /// The boot menu image is not a whole number of 4 KiB blocks, and a direct read
-    /// of exactly its length fails with EINVAL at the last block.
+    /// A direct read of a boot menu image's exact length, 4 KiB aligned or not, fails
+    /// with EINVAL at its last, short read.
     #[test]
     fn a_read_back_ends_on_a_whole_block() {
-        let script = digest_script("/dev/sda1", 19_785_216);
-        assert!(script.contains("count=19787776 "), "{script}");
-        assert!(script.contains("head -c 19785216 "), "{script}");
-        assert!(digest_script("/dev/sdd", 52_183_040).contains("count=52183040 "));
+        let script = digest_script("/dev/sda1", 19_832_320);
+        assert!(script.contains("count=19 "), "{script}");
+        assert!(script.contains("head -c 19832320 "), "{script}");
+        assert!(!script.contains("count_bytes"), "{script}");
+        assert!(digest_script("/dev/sdd", 52_428_800).contains("count=50 "));
     }
 
     #[test]
