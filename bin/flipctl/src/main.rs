@@ -1207,7 +1207,12 @@ mod detail {
     /// The Update FlipperOS screen: what `update-profile --list --every` said about the
     /// profiles, which channel and build are showing, and the run started from here.
     pub struct ProfileScreen {
-        pub channel: Channel,
+        /// The update directory's id of the channel showing.
+        pub channel: String,
+        /// The directory's channels, read once on a thread; empty when it did not answer.
+        channels: std::cell::RefCell<Vec<component::DirChannel>>,
+        channels_rx:
+            std::cell::RefCell<Option<std::sync::mpsc::Receiver<Vec<component::DirChannel>>>>,
         /// Which of `offers()` is chosen, an index into that filtered list.
         pub at: usize,
         listing: std::cell::RefCell<Option<Result<Listing, String>>>,
@@ -1230,6 +1235,9 @@ mod detail {
         parts_rx: std::cell::RefCell<Option<std::sync::mpsc::Receiver<component::Status>>>,
         dirty: std::cell::Cell<bool>,
     }
+
+    /// The channel the screen opens on.
+    const DEFAULT_CHANNEL: &str = "nightly";
 
     /// PTT taps that unlock a forced update, and the time they must fall within.
     const FORCE_TAPS: u8 = 5;
@@ -1275,18 +1283,32 @@ mod detail {
             let source = if self.forced() {
                 component::Source::Builders("dev".into())
             } else {
-                component::Source::channel(self.channel)
+                component::Source::Directory(self.channel.clone())
             };
             *self.parts.borrow_mut() =
                 component::Part::ALL.iter().map(|p| component::Status::checking(*p)).collect();
             *self.parts_rx.borrow_mut() = Some(Self::spawn_parts(source));
         }
 
+        /// Read the update directory's channels on a thread.
+        fn spawn_channels() -> Option<std::sync::mpsc::Receiver<Vec<component::DirChannel>>> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("profile-channels".into())
+                .spawn(move || {
+                    let _ = tx.send(component::channels(&component::directory()));
+                })
+                .ok()
+                .map(|_| rx)
+        }
+
         fn open() -> Self {
             let listing = Self::spawn_list(false);
             let started = listing.is_some();
             let screen = Self {
-                channel: Channel::default(),
+                channel: DEFAULT_CHANNEL.into(),
+                channels: std::cell::RefCell::new(Vec::new()),
+                channels_rx: std::cell::RefCell::new(Self::spawn_channels()),
                 at: 0,
                 listing: std::cell::RefCell::new(
                     (!started).then(|| Err("cannot ask update-profile".to_string())),
@@ -1309,6 +1331,22 @@ mod detail {
         /// Take the listing once it is read, and every report the run has made since
         /// the last frame, keeping the newest.
         fn collect(&self) {
+            let mut channels_rx = self.channels_rx.borrow_mut();
+            if let Some(rx) = channels_rx.as_ref() {
+                match rx.try_recv() {
+                    Ok(found) => {
+                        *self.channels.borrow_mut() = found;
+                        *channels_rx = None;
+                        self.dirty.set(true);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(_) => {
+                        *channels_rx = None;
+                        self.dirty.set(true);
+                    }
+                }
+            }
+            drop(channels_rx);
             if let Some(rx) = self.parts_rx.borrow().as_ref() {
                 while let Ok(status) = rx.try_recv() {
                     let mut parts = self.parts.borrow_mut();
@@ -1361,7 +1399,17 @@ mod detail {
         }
 
         pub fn loading(&self) -> bool {
-            self.loading.borrow().is_some()
+            self.loading.borrow().is_some() || self.channels_rx.borrow().is_some()
+        }
+
+        /// The channel showing, as the directory lists it, once it is read.
+        fn dir_channel(&self) -> Option<component::DirChannel> {
+            self.channels.borrow().iter().find(|c| c.id == self.channel).cloned()
+        }
+
+        /// What the Channel row says.
+        fn channel_label(&self) -> String {
+            component::channel_label(&self.channel)
         }
 
         /// A run is under way, which the screen may not be left during.
@@ -1394,16 +1442,16 @@ mod detail {
             self.listing.borrow().as_ref().and_then(|l| l.as_ref().ok()).cloned()
         }
 
-        /// The builds on the channel showing, newest first; when forced, every one
-        /// the profile it is narrowed to has a stock in.
+        /// The builds a version of the channel showing has its profiles from, newest
+        /// first; when forced, every one the profile it is narrowed to has a stock in.
         fn offers(&self) -> Vec<Offer> {
-            let branch = self.channel.branch();
+            let channel = self.dir_channel();
             let forced = self.forced();
             let only = self.only_profile();
             self.listing().map_or_else(Vec::new, |l| {
                 l.offers
                     .into_iter()
-                    .filter(|o| forced || o.branch == branch)
+                    .filter(|o| forced || channel.as_ref().is_some_and(|c| c.has(o.number)))
                     .filter(|o| only.as_ref().is_none_or(|p| o.kinds.contains(&p.kind)))
                     .collect()
             })
@@ -1515,8 +1563,17 @@ mod detail {
             moved
         }
 
+        /// The directory's next channel, round to the first.
         pub fn step_channel(&mut self) {
-            self.channel = self.channel.step(true);
+            let next = {
+                let channels = self.channels.borrow();
+                let at = channels.iter().position(|c| c.id == self.channel);
+                let Some(next) = channels.get(at.map_or(0, |i| (i + 1) % channels.len())) else {
+                    return;
+                };
+                next.id.clone()
+            };
+            self.channel = next;
             self.at = 0;
             self.check_parts();
             self.dirty.set(true);
@@ -2970,8 +3027,8 @@ mod detail {
                 match p.offers().get(p.at) {
                     Some(offer) => {
                         out.push(chevron("Version", &offer.number.to_string()));
-                        let channel =
-                            if p.forced() { offer.branch.as_str() } else { p.channel.name() };
+                        let label = p.channel_label();
+                        let channel = if p.forced() { offer.branch.as_str() } else { &label };
                         out.push(row("Channel", channel));
                         out.push(row("Download", &update::megabytes(offer.bytes)));
                         let going = p.going(&listing, offer);
@@ -2985,8 +3042,13 @@ mod detail {
                     None if p.forced() => out.push(text("no build for these profiles")),
                     None => {
                         out.push(no_version());
-                        out.push(row("Channel", p.channel.name()));
-                        let none = format!("no newer {} build", p.channel.name());
+                        let label = p.channel_label();
+                        out.push(row("Channel", &label));
+                        let none = if p.channels.borrow().is_empty() {
+                            "the update server did not answer".to_string()
+                        } else {
+                            format!("no newer {label} build")
+                        };
                         out.push(text(&none));
                     }
                 }

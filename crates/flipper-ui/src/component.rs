@@ -13,7 +13,7 @@
 //!     boots it the next time the host restarts or powers off.
 //!
 //! Where they come from depends on the screen. Normally it is the update directory,
-//! [`DIRECTORY`]: a channel of the screen's name, its newest version, and in it the
+//! [`DIRECTORY`]: the screen's channel, its newest version, and in it the
 //! file of each part's `type` for this board's `target`, with its sha256. Unlocked by
 //! PTT, it is the newest `dev` build of each part's own builder on the build server,
 //! as the installer reads them.
@@ -27,7 +27,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::update::{json, Channel, SERVER};
+use crate::update::{json, SERVER};
 
 /// The update directory: channels, each with its versions, each with its files.
 pub const DIRECTORY: &str = "https://cdn-update.flipper.net.flipp.dev/flipper-one/directory.json";
@@ -201,11 +201,61 @@ pub enum Source {
     Builders(String),
 }
 
-impl Source {
-    /// The directory's channel the screen's channel is.
-    pub fn channel(channel: Channel) -> Self {
-        Source::Directory(channel.name().to_lowercase())
+/// A channel of the update directory, as the installer lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirChannel {
+    pub id: String,
+    /// Newest first: each version, and the rootfs build its profiles are from.
+    pub versions: Vec<(String, u32)>,
+}
+
+impl DirChannel {
+    pub fn label(&self) -> String {
+        channel_label(&self.id)
     }
+
+    /// Whether a version of this channel has its profiles from rootfs build `build`.
+    pub fn has(&self, build: u32) -> bool {
+        self.versions.iter().any(|(_, b)| *b == build)
+    }
+}
+
+/// The channels listed first, in the installer's order; the rest follow by name.
+const CHANNEL_ORDER: [&str; 4] = ["release", "release-candidate", "nightly", "dev"];
+
+/// A channel's label, as the installer makes it: `release-candidate` is
+/// `Release candidate`.
+pub fn channel_label(id: &str) -> String {
+    let name = id.replace('-', " ");
+    let mut chars = name.chars();
+    chars.next().map_or_else(String::new, |c| c.to_uppercase().collect::<String>() + chars.as_str())
+}
+
+/// Every channel of the directory, in the installer's order.
+pub fn channels(directory: &str) -> Vec<DirChannel> {
+    let mut out: Vec<DirChannel> = json::records(directory, "channels")
+        .into_iter()
+        .filter_map(|c| {
+            let mut versions: Vec<(u64, String, u32)> = json::records(c, "versions")
+                .into_iter()
+                .filter_map(|v| {
+                    let build = json::string(v, "profile_build")?.parse().ok()?;
+                    Some((
+                        json::number(v, "timestamp").unwrap_or(0),
+                        json::string(v, "version")?,
+                        build,
+                    ))
+                })
+                .collect();
+            versions.sort_by(|a, b| b.0.cmp(&a.0));
+            let versions = versions.into_iter().map(|(_, v, b)| (v, b)).collect();
+            Some(DirChannel { id: json::string(c, "id")?, versions })
+        })
+        .collect();
+    let rank =
+        |id: &str| CHANNEL_ORDER.iter().position(|o| *o == id).unwrap_or(CHANNEL_ORDER.len());
+    out.sort_by(|a, b| rank(&a.id).cmp(&rank(&b.id)).then_with(|| a.id.cmp(&b.id)));
+    out
 }
 
 /// A file offered for a part.
@@ -683,7 +733,38 @@ mod tests {
         assert_eq!((b.version.as_str(), b.sha256.as_str()), ("0.1.0", "r1"));
         assert!(from_directory(Part::Recovery, version, "release", "f2").is_none());
         assert!(newest_version(DIRECTORY, "dev").is_none());
-        assert_eq!(Source::channel(Channel::Nightly), Source::Directory("nightly".into()));
+    }
+
+    /// The channels in the installer's order whatever the directory's, each version
+    /// with the rootfs build of its profile packs, newest first.
+    #[test]
+    fn the_channels_are_the_installers() {
+        let pack = |b: &str| {
+            format!(
+                r#"{{"type":"profile-pack","details":{{"profile":"Basic","profile_build":"{b}"}}}}"#
+            )
+        };
+        let directory = format!(
+            r#"{{"channels":[
+ {{"id":"nightly","versions":[{{"version":"20261209","timestamp":20,"files":[{}]}},{{"version":"20261210","timestamp":30,"files":[{}]}}]}},
+ {{"id":"zz","versions":[]}},
+ {{"id":"dev","versions":[{{"version":"bare","timestamp":5,"files":[]}}]}},
+ {{"id":"release-candidate","versions":[{{"version":"0.2.0-rc2","timestamp":40,"files":[{}]}}]}},
+ {{"id":"release","versions":[{{"version":"0.1.0","timestamp":10,"files":[{}]}}]}}]}}"#,
+            pack("1531"),
+            pack("1555"),
+            pack("1555"),
+            pack("1371")
+        );
+        let all = channels(&directory);
+        let ids: Vec<&str> = all.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["release", "release-candidate", "nightly", "dev", "zz"]);
+        assert_eq!(all[1].label(), "Release candidate");
+        assert_eq!(all[1].versions, [("0.2.0-rc2".to_string(), 1555)]);
+        assert_eq!(all[2].versions.iter().map(|v| v.1).collect::<Vec<_>>(), [1555, 1531]);
+        assert!(all[2].has(1531) && !all[2].has(1371));
+        assert!(all[3].versions.is_empty(), "a version with no profile packs has no build");
+        assert!(channels("").is_empty());
     }
 
     /// What is recorded of a directory version reads as JSON naming it.
