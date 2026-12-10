@@ -14,11 +14,13 @@
   /* A minimum size matters: the wrap is sized by the photo, so if that fails to
      load the wrap collapses to nothing and the absolutely-positioned panel and
      glow, both sized in percentages, vanish with it. The page then looks empty
-     with no clue why. */
+     with no clue why. Only until the photo is in: then the wrap must be the photo's
+     size exactly, or on a viewport narrower than the minimum the percentages are of
+     a box wider than the photo, and the panel and buttons drift off it. */
   #wrap {
     position: relative; display: inline-block; isolation: isolate; line-height: 0;
-    min-width: 512px; min-height: 270px;
   }
+  body:not(.photo) #wrap { min-width: 512px; min-height: 270px; }
   /* Photo missing: drop the percentage layout and show the panel on its own at a
      plain 2x, so the view still works. */
   body.nophoto #photo { display: none; }
@@ -167,6 +169,9 @@ photo.addEventListener('error', () => {
   document.body.classList.add('nophoto');
   stat.textContent = 'device.png missing';
 });
+const photoIn = () => document.body.classList.add('photo');
+if (photo.complete && photo.naturalWidth) photoIn();
+else photo.addEventListener('load', photoIn);
 
 // Click map over the photo's physical buttons, each a fraction of the image.
 for (const z of ZONES) {
