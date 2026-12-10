@@ -5001,7 +5001,7 @@ fn panel(
     // The LEDs are ours for the life of the process, on the same terms: the group
     // settings first, since the network LEDs' colours are worked out under them.
     // On a thread: the saved settings are in the metadata partition, which takes
-    // sudo and a fifth of a second to read.
+    // sudo and a fifth of a second to read, and at boot waits for udev.
     if !headless && !wayland {
         let _ = std::thread::Builder::new().name("leds-restore".into()).spawn(|| {
             flipper_ui::leds::restore();

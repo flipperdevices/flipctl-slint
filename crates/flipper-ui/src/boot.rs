@@ -341,7 +341,7 @@ pub fn available() -> bool {
 /// resolved through the child's PATH, which on Debian includes /usr/local/sbin and
 /// under BusyBox init does not -- so the boot menu image found the tools, ran none of
 /// them, and drew an empty list with nothing to say about it.
-fn which(name: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn which(name: &str) -> Option<std::path::PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let admin = ADMIN.map(std::path::PathBuf::from);
     std::env::split_paths(&path).chain(admin).map(|dir| dir.join(name)).find(|p| p.is_file())

@@ -6,9 +6,10 @@
 //! is made, off the render loop, since the write goes through sudo, and saved as a
 //! percentage in the metadata partition, `leds.net` and `leds.pwr`, which every
 //! profile shares. flipctl puts it back on the MCU when it starts: 50% until one is
-//! saved, or what an older flipctl saved in the profile's own settings. The MCU's
-//! own menu can change the setting too, with no notice to the host, so a group with
-//! nothing waiting is always read back from the MCU.
+//! saved, or what an older flipctl saved in the profile's own settings, and nothing
+//! when the partition cannot be read. The MCU's own menu can change the setting too,
+//! with no notice to the host, so a group with nothing waiting is always read back
+//! from the MCU.
 
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -85,12 +86,15 @@ pub fn set(group: Group, value: u8) {
 
 /// Put the saved settings, or 50%, back on the MCU. A group already there is not
 /// written, since each write costs the MCU a flash write. Reads the metadata
-/// partition, which takes sudo and a fifth of a second: call it off the render loop.
+/// partition, which takes sudo and a fifth of a second, and waits for it at boot:
+/// call it off the render loop.
 pub fn restore() {
-    if !available() {
+    let Some(meta) = metadata() else {
+        if available() {
+            eprintln!("leds           cannot read the metadata partition, the MCU keeps its settings");
+        }
         return;
-    }
-    let meta = crate::boot::sudo(&["flipmeta", "get", "leds"]).unwrap_or_default();
+    };
     for group in Group::ALL {
         let (want, migrate) = match saved(&meta, group) {
             Some(p) => (raw(p), false),
@@ -103,6 +107,41 @@ pub fn restore() {
         if read(group) != Some(want) || migrate {
             hold(group, want, migrate);
         }
+    }
+}
+
+/// How long `restore` waits for the controller and the metadata partition at boot.
+const BOOT_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// flipmeta's exit status for a key that is not there.
+const KEY_ABSENT: i32 = 2;
+
+/// `flipmeta get leds` once the controller is there, empty when nothing is saved or
+/// the machine has no flipmeta. flipmeta finds its partition by the type udev
+/// records, and flipctl starts before udev has seen the disk, so a failure is
+/// retried until `BOOT_WAIT` is up.
+fn metadata() -> Option<String> {
+    let deadline = std::time::Instant::now() + BOOT_WAIT;
+    loop {
+        if available() {
+            if crate::boot::which("flipmeta").is_none() {
+                return Some(String::new());
+            }
+            let out = crate::boot::tool(&["flipmeta", "get", "leds"])
+                .stderr(std::process::Stdio::null())
+                .output();
+            if let Ok(out) = out {
+                match out.status.code() {
+                    Some(0) => return String::from_utf8(out.stdout).ok(),
+                    Some(KEY_ABSENT) => return Some(String::new()),
+                    _ => {}
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(std::time::Duration::from_millis(500));
     }
 }
 
