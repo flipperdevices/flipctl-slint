@@ -711,49 +711,51 @@ fn user_name() -> Option<String> {
     Some(unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }.to_string_lossy().into_owned())
 }
 
-/// Give back what a previous flipctl left held, on a thread of its own.
+/// Give back what a previous flipctl left held, on a thread of its own. Each is
+/// out until it is back, so a claim cannot race its release.
 pub fn recover() {
-    std::thread::spawn(|| {
-        let mut left = Vec::new();
-        if std::path::Path::new("/run/udev/rules.d/79-flipctl-mt7921.rules").exists() {
-            left.push(Resource::Mt7921);
-        }
-        if std::path::Path::new("/run/flipctl-wifi-monitor.state").exists() {
-            left.push(Resource::WifiMonitor(0));
-        }
-        if std::path::Path::new("/run/flipctl-udc.unit").exists() {
-            left.push(Resource::Udc);
-        }
-        if std::path::Path::new("/run/flipctl-uac2.unit").exists()
-            || std::path::Path::new("/sys/kernel/config/usb_gadget/flipctl-uac2").exists()
+    let mut left = Vec::new();
+    if std::path::Path::new("/run/udev/rules.d/79-flipctl-mt7921.rules").exists() {
+        left.push(Resource::Mt7921);
+    }
+    if std::path::Path::new("/run/flipctl-wifi-monitor.state").exists() {
+        left.push(Resource::WifiMonitor(0));
+    }
+    if std::path::Path::new("/run/flipctl-udc.unit").exists() {
+        left.push(Resource::Udc);
+    }
+    if std::path::Path::new("/run/flipctl-uac2.unit").exists()
+        || std::path::Path::new("/sys/kernel/config/usb_gadget/flipctl-uac2").exists()
+    {
+        left.push(Resource::Uac2);
+    }
+    if std::path::Path::new(BT_HID_STATE).exists() {
+        left.push(Resource::BtHid);
+    }
+    if std::path::Path::new(BT_LE_STATE).exists() {
+        left.push(Resource::BtLe);
+    }
+    if std::path::Path::new("/run/flipctl-hid.unit").exists()
+        || std::path::Path::new("/sys/kernel/config/usb_gadget/flipctl-hid").exists()
+    {
+        left.push(Resource::Hid);
+    }
+    for entry in std::fs::read_dir("/run").into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(port) = name.strip_prefix("flipctl-usb-").and_then(|n| n.strip_suffix(".node"))
         {
-            left.push(Resource::Uac2);
-        }
-        if std::path::Path::new(BT_HID_STATE).exists() {
-            left.push(Resource::BtHid);
-        }
-        if std::path::Path::new(BT_LE_STATE).exists() {
-            left.push(Resource::BtLe);
-        }
-        if std::path::Path::new("/run/flipctl-hid.unit").exists()
-            || std::path::Path::new("/sys/kernel/config/usb_gadget/flipctl-hid").exists()
-        {
-            left.push(Resource::Hid);
-        }
-        for entry in std::fs::read_dir("/run").into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(port) =
-                name.strip_prefix("flipctl-usb-").and_then(|n| n.strip_suffix(".node"))
-            {
-                left.extend(Resource::parse(&format!("usb/{port}")));
-            } else if let Some(port) = name.strip_prefix("flipctl-usbip-share-") {
-                left.extend(Resource::parse(&format!("usbip-share/{port}")));
-            } else if let Some(pair) = name.strip_prefix("flipctl-usbip-attach-") {
-                if let Some((host, busid)) = pair.split_once('+') {
-                    left.extend(Resource::parse(&format!("usbip-attach/{host}/{busid}")));
-                }
+            left.extend(Resource::parse(&format!("usb/{port}")));
+        } else if let Some(port) = name.strip_prefix("flipctl-usbip-share-") {
+            left.extend(Resource::parse(&format!("usbip-share/{port}")));
+        } else if let Some(pair) = name.strip_prefix("flipctl-usbip-attach-") {
+            if let Some((host, busid)) = pair.split_once('+') {
+                left.extend(Resource::parse(&format!("usbip-attach/{host}/{busid}")));
             }
         }
+    }
+    let locks: BTreeSet<String> = left.iter().map(Resource::lock).collect();
+    OUT.lock().unwrap().extend(locks.iter().cloned());
+    std::thread::spawn(move || {
         for resource in left {
             let name = resource.name();
             crate::logline!("claim          {name} left held, giving it back");
@@ -761,6 +763,7 @@ pub fn recover() {
                 crate::logline!("claim          {name} release: {e}");
             }
         }
+        OUT.lock().unwrap().retain(|lock| !locks.contains(lock));
     });
 }
 
