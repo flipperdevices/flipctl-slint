@@ -821,7 +821,7 @@ mod detail {
     use flipper_ui::profile_update::{self, Listing, Offer, Profile, Step};
     use flipper_ui::sysinfo::{self, Battery, Disk, Route, System};
     use flipper_ui::ui::DetailRow;
-    use flipper_ui::update::{self, Channel, Image};
+    use flipper_ui::update::{self, Image};
     use flipper_ui::watch::Watch;
 
     use super::demo::Detail;
@@ -1066,83 +1066,153 @@ mod detail {
         Failed(String),
     }
 
-    /// The Update screen: the builds the server has, which channel is showing and
-    /// which of its builds is chosen.
+    /// PTT taps toward an unlock: how many so far, and when the first of them was.
+    #[derive(Default)]
+    struct Taps(std::cell::Cell<(u8, Option<std::time::Instant>)>);
+
+    impl Taps {
+        /// One tap. True on the FORCE_TAPS-th within FORCE_WINDOW, which starts the
+        /// count again.
+        fn tap(&self, now: std::time::Instant) -> bool {
+            let (n, first) = match self.0.get() {
+                (n, Some(first)) if now.duration_since(first) <= FORCE_WINDOW => (n + 1, first),
+                _ => (1, now),
+            };
+            if n < FORCE_TAPS {
+                self.0.set((n, Some(first)));
+                return false;
+            }
+            self.0.set((0, None));
+            true
+        }
+
+        /// Any other key starts the count again.
+        fn reset(&self) {
+            self.0.set((0, None));
+        }
+    }
+
+    /// A list read on a thread: the answer once it is in, and the thread until then.
+    struct Pending<T> {
+        got: std::cell::RefCell<Option<Result<T, String>>>,
+        rx: std::cell::RefCell<Option<std::sync::mpsc::Receiver<Result<T, String>>>>,
+    }
+
+    impl<T: Send + 'static> Pending<T> {
+        fn spawn(name: &str, read: impl FnOnce() -> Result<T, String> + Send + 'static) -> Self {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let started =
+                std::thread::Builder::new().name(name.into()).spawn(move || drop(tx.send(read())));
+            Self {
+                got: std::cell::RefCell::new(
+                    started.is_err().then(|| Err("cannot start a thread".to_string())),
+                ),
+                rx: std::cell::RefCell::new(started.is_ok().then_some(rx)),
+            }
+        }
+
+        /// Take the answer if the thread has one; whether it did.
+        fn collect(&self) -> bool {
+            let mut rx = self.rx.borrow_mut();
+            let Some(r) = rx.as_ref() else { return false };
+            let got = match r.try_recv() {
+                Ok(found) => found,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+                Err(_) => Err("the server did not answer".into()),
+            };
+            *self.got.borrow_mut() = Some(got);
+            *rx = None;
+            true
+        }
+
+        fn waiting(&self) -> bool {
+            self.rx.borrow().is_some()
+        }
+    }
+
+    /// The Reinstall screen: the installers the update directory offers, which channel
+    /// is showing and which of its versions is chosen. Unlocked by PTT, the build
+    /// server's dev builds too, on a channel of their own.
     ///
-    /// The builds are read once, in a thread, because learning a build's channel
-    /// means fetching that build's own manifest and there are twenty of them. Asking
-    /// as the keys moved is what made this screen freeze for seconds a press.
+    /// Read on a thread, once: the directory is one request, the build server one a
+    /// build, and asking as the keys moved is what once froze this screen.
     pub struct UpdateScreen {
-        pub channel: Channel,
+        /// The channel id showing.
+        pub channel: String,
         /// Which of `on_channel()` is chosen, an index into that filtered list.
         pub at: usize,
-        builds: std::cell::RefCell<Option<Result<Vec<Image>, String>>>,
-        loading: std::cell::RefCell<Option<std::sync::mpsc::Receiver<Result<Vec<Image>, String>>>>,
+        cdn: Pending<Vec<Image>>,
+        /// The build server's, once unlocked.
+        builds: Option<Pending<Vec<Image>>>,
+        taps: Taps,
         dirty: std::cell::Cell<bool>,
     }
 
     impl UpdateScreen {
         fn open() -> Self {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let started = std::thread::Builder::new()
-                .name("update-list".into())
-                .spawn(move || {
-                    let _ = tx.send(update::catalogue(update::DEPTH));
-                })
-                .is_ok();
             Self {
-                channel: Channel::default(),
+                channel: DEFAULT_CHANNEL.into(),
                 at: 0,
-                builds: std::cell::RefCell::new(
-                    (!started).then(|| Err("cannot ask the build server".to_string())),
-                ),
-                loading: std::cell::RefCell::new(started.then_some(rx)),
+                cdn: Pending::spawn("update-list", update::catalogue),
+                builds: None,
+                taps: Taps::default(),
                 dirty: std::cell::Cell::new(true),
             }
         }
 
-        /// Take the catalogue if the thread has finished. Called from the loop, which
-        /// is also what asks whether the screen is dirty.
+        /// Take whatever the threads have finished. Called from the loop, which is
+        /// also what asks whether the screen is dirty.
         fn collect(&self) {
-            let mut loading = self.loading.borrow_mut();
-            let Some(rx) = loading.as_ref() else { return };
-            match rx.try_recv() {
-                Ok(found) => {
-                    *self.builds.borrow_mut() = Some(found);
-                    *loading = None;
-                    self.dirty.set(true);
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(_) => {
-                    *self.builds.borrow_mut() = Some(Err("the build server did not answer".into()));
-                    *loading = None;
-                    self.dirty.set(true);
-                }
+            let builds = self.builds.as_ref().is_some_and(|b| b.collect());
+            if self.cdn.collect() || builds {
+                self.dirty.set(true);
             }
         }
 
-        /// Still waiting on the first read.
+        /// Still waiting on a read.
         pub fn loading(&self) -> bool {
-            self.loading.borrow().is_some()
+            self.cdn.waiting() || self.builds.as_ref().is_some_and(|b| b.waiting())
         }
 
-        /// The builds on the channel showing, newest first.
+        /// The channels there are to step through: the directory's, then the build
+        /// server's once unlocked.
+        fn channels(&self) -> Vec<String> {
+            let mut all = match self.cdn.got.borrow().as_ref() {
+                Some(Ok(images)) => update::channels(images),
+                _ => Vec::new(),
+            };
+            if self.builds.is_some() {
+                all.push(update::BUILDS.into());
+            }
+            all
+        }
+
+        /// The images on the channel showing, newest first.
         pub fn on_channel(&self) -> Result<Vec<Image>, String> {
-            match self.builds.borrow().as_ref() {
+            let source = match &self.builds {
+                Some(b) if self.channel == update::BUILDS => &b.got,
+                _ => &self.cdn.got,
+            };
+            match source.borrow().as_ref() {
                 None => Ok(Vec::new()),
                 Some(Err(e)) => Err(e.clone()),
                 Some(Ok(all)) => {
-                    Ok(all.iter().filter(|i| i.branch == self.channel.branch()).cloned().collect())
+                    Ok(all.iter().filter(|i| i.channel == self.channel).cloned().collect())
                 }
             }
         }
 
-        /// The build the screen is offering, if there is one.
+        /// The image the screen is offering, if there is one.
         pub fn chosen(&self) -> Option<Image> {
             self.on_channel().ok()?.get(self.at).cloned()
         }
 
-        /// Move along this channel's builds.
+        /// What the Channel row says.
+        pub fn channel_label(&self) -> String {
+            update::channel_label(&self.channel)
+        }
+
+        /// Move along this channel's versions.
         pub fn step_version(&mut self, forward: bool) -> bool {
             let total = self.on_channel().map(|v| v.len()).unwrap_or(0);
             if total == 0 {
@@ -1155,50 +1225,53 @@ mod detail {
             moved
         }
 
-        /// Next channel, back to its newest build.
+        /// Next channel, back to its newest version.
         pub fn step_channel(&mut self) {
-            self.channel = self.channel.step(true);
+            let channels = self.channels();
+            let at = channels.iter().position(|c| *c == self.channel);
+            if let Some(next) = channels.get(at.map_or(0, |i| (i + 1) % channels.len())) {
+                self.channel = next.clone();
+            }
             self.at = 0;
             self.dirty.set(true);
         }
 
-        /// At the oldest build, where the left chevron goes out.
+        /// One PTT tap. The fifth within FORCE_WINDOW reads the build server's dev
+        /// builds and shows them; returns whether this tap did.
+        pub fn ptt(&mut self, now: std::time::Instant) -> bool {
+            if self.builds.is_some() || !self.taps.tap(now) {
+                return false;
+            }
+            self.builds = Some(Pending::spawn("update-builds", || update::builds(update::DEPTH)));
+            self.channel = update::BUILDS.into();
+            self.at = 0;
+            self.dirty.set(true);
+            true
+        }
+
+        pub fn reset_taps(&self) {
+            self.taps.reset();
+        }
+
+        /// At the oldest version, where the left chevron goes out.
         pub fn at_start(&self) -> bool {
             let total = self.on_channel().map(|v| v.len()).unwrap_or(0);
             total == 0 || self.at + 1 >= total
         }
 
-        /// At the newest build, where the right chevron goes out.
+        /// At the newest version, where the right chevron goes out.
         pub fn at_end(&self) -> bool {
             self.at == 0
         }
 
-        /// Fetch the chosen build and boot it, on a thread: a download is seconds and
+        /// Fetch the chosen image and boot it, on a thread: a download is seconds and
         /// the panel has to keep drawing what it is doing.
-        ///
-        /// The boot is the same call the boot menu makes, so the device tree is
-        /// assembled and this machine's memory node grafted onto it by the one piece
-        /// of code that knows to.
         pub fn start(&self) -> Option<std::sync::mpsc::Receiver<update::Progress>> {
             let image = self.chosen()?;
-            let to = self.channel.image_path();
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::Builder::new()
                 .name("update-fetch".into())
-                .spawn(move || {
-                    let mut placed = None;
-                    update::fetch(&image, &to, |p| {
-                        if let update::Progress::Ready(path) = &p {
-                            placed = Some(path.clone());
-                        }
-                        let _ = tx.send(p);
-                    });
-                    let Some(path) = placed else { return };
-                    // Returns only when it failed to leave, or on a dry run.
-                    if let Err(e) = boot::boot_image(&path) {
-                        let _ = tx.send(update::Progress::Failed(e));
-                    }
-                })
+                .spawn(move || update::install(&image, |p| drop(tx.send(p))))
                 .ok()?;
             Some(rx)
         }
@@ -1227,8 +1300,8 @@ mod detail {
         force: std::cell::Cell<bool>,
         /// Unlocked, the one profile the update is narrowed to; `None` is every one.
         only: Option<String>,
-        /// PTT taps so far, and when the first of them was.
-        taps: std::cell::Cell<(u8, Option<std::time::Instant>)>,
+        /// PTT taps toward the unlock.
+        taps: Taps,
         /// Boot Menu, Recovery and MCU Firmware against the channel, each read on a
         /// thread of its own.
         parts: std::cell::RefCell<Vec<component::Status>>,
@@ -1256,27 +1329,6 @@ mod detail {
                 .map(|_| rx)
         }
 
-        /// Read where every part stands against `source`, a thread per part once the
-        /// update directory is read.
-        fn spawn_parts(source: component::Source) -> std::sync::mpsc::Receiver<component::Status> {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let _ = std::thread::Builder::new().name("part-check".into()).spawn(move || {
-                let directory = match source {
-                    component::Source::Directory(_) => component::directory(),
-                    component::Source::Builders(_) => String::new(),
-                };
-                let directory = std::sync::Arc::new(directory);
-                for part in component::Part::ALL {
-                    let (tx, source, directory) = (tx.clone(), source.clone(), directory.clone());
-                    let _ =
-                        std::thread::Builder::new().name("part-check".into()).spawn(move || {
-                            let _ = tx.send(component::check(part, &source, &directory));
-                        });
-                }
-            });
-            rx
-        }
-
         /// The parts from the update directory's channel, or unlocked by PTT, from the
         /// newest dev build of each on the build server.
         fn check_parts(&self) {
@@ -1287,7 +1339,7 @@ mod detail {
             };
             *self.parts.borrow_mut() =
                 component::Part::ALL.iter().map(|p| component::Status::checking(*p)).collect();
-            *self.parts_rx.borrow_mut() = Some(Self::spawn_parts(source));
+            *self.parts_rx.borrow_mut() = Some(component::spawn_checks(source));
         }
 
         /// Read the update directory's channels on a thread.
@@ -1319,7 +1371,7 @@ mod detail {
                 running: std::cell::RefCell::new(None),
                 force: std::cell::Cell::new(false),
                 only: None,
-                taps: std::cell::Cell::new((0, None)),
+                taps: Taps::default(),
                 parts: std::cell::RefCell::new(Vec::new()),
                 parts_rx: std::cell::RefCell::new(None),
                 dirty: std::cell::Cell::new(true),
@@ -1445,15 +1497,8 @@ mod detail {
         /// The builds a version of the channel showing has its profiles from, newest
         /// first; when forced, every one the profile it is narrowed to has a stock in.
         fn offers(&self) -> Vec<Offer> {
-            let channel = self.dir_channel();
-            let forced = self.forced();
-            let only = self.only_profile();
             self.listing().map_or_else(Vec::new, |l| {
-                l.offers
-                    .into_iter()
-                    .filter(|o| forced || channel.as_ref().is_some_and(|c| c.has(o.number)))
-                    .filter(|o| only.as_ref().is_none_or(|p| o.kinds.contains(&p.kind)))
-                    .collect()
+                l.offers(self.dir_channel().as_ref(), self.forced(), self.only_profile().as_ref())
             })
         }
 
@@ -1501,8 +1546,7 @@ mod detail {
 
         /// The parts Update writes after the profiles.
         fn pending_parts(&self) -> Vec<(component::Part, component::Build)> {
-            let parts = self.parts.borrow();
-            parts.iter().filter_map(|s| Some((s.part, s.offer()?.clone()))).collect()
+            component::pending(&self.parts.borrow())
         }
 
         /// Update has something to do.
@@ -1528,15 +1572,9 @@ mod detail {
             if self.loading() || self.force.get() || self.busy() || self.finished().is_some() {
                 return false;
             }
-            let (n, first) = match self.taps.get() {
-                (n, Some(first)) if now.duration_since(first) <= FORCE_WINDOW => (n + 1, first),
-                _ => (1, now),
-            };
-            if n < FORCE_TAPS {
-                self.taps.set((n, Some(first)));
+            if !self.taps.tap(now) {
                 return false;
             }
-            self.taps.set((0, None));
             let Some(rx) = Self::spawn_list(true) else { return false };
             *self.loading.borrow_mut() = Some(rx);
             self.force.set(true);
@@ -1547,7 +1585,7 @@ mod detail {
 
         /// Any other key starts the count again.
         pub fn reset_taps(&self) {
-            self.taps.set((0, None));
+            self.taps.reset();
         }
 
         /// The build there is to go back to.
@@ -1614,44 +1652,7 @@ mod detail {
             self.goal.borrow_mut().clear();
             let force = self.forced();
             let only = self.only_profile();
-            self.spawn(move |tx| {
-                let mut said = Vec::new();
-                if let Some(offer) = offer {
-                    // The profiles' reports pass through. Their end is ours only when
-                    // it is a failure: the parts come after a success.
-                    let (ptx, prx) = std::sync::mpsc::channel();
-                    let run = std::thread::spawn(move || {
-                        profile_update::update(offer.number, force, only.as_ref(), &ptx)
-                    });
-                    for step in prx {
-                        match step {
-                            Step::Done(results) => said.extend(results),
-                            Step::Failed(e) => {
-                                let _ = tx.send(Step::Failed(e));
-                                return;
-                            }
-                            working => {
-                                let _ = tx.send(working);
-                            }
-                        }
-                    }
-                    let _ = run.join();
-                }
-                for (part, build) in parts {
-                    let _ = tx.send(Step::Working(0, part.doing().into()));
-                    let mut say = |pct, step| {
-                        let _ = tx.send(Step::Working(pct, step));
-                    };
-                    match component::apply(part, &build, &mut say) {
-                        Ok(line) => said.push(line),
-                        Err(e) => {
-                            eprintln!("component: {} failed: {e}", part.key());
-                            said.push(format!("{} failed", part.label()));
-                        }
-                    }
-                }
-                let _ = tx.send(Step::Done(said));
-            });
+            self.spawn(move |tx| profile_update::update_all(offer, force, only, parts, tx));
             true
         }
 
@@ -2895,21 +2896,21 @@ mod detail {
         let builds = match u.on_channel() {
             Ok(builds) => builds,
             Err(why) => {
-                let mut out = vec![no_version(), row("Channel", u.channel.name()), divider()];
+                let mut out = vec![no_version(), row("Channel", &u.channel_label()), divider()];
                 out.extend(wrapped(&why));
                 return out;
             }
         };
         let Some(image) = builds.get(u.at) else {
-            let none = format!("no {} build to install", u.channel.name());
-            return vec![no_version(), row("Channel", u.channel.name()), divider(), text(&none)];
+            let none = format!("no {} build to install", u.channel_label());
+            return vec![no_version(), row("Channel", &u.channel_label()), divider(), text(&none)];
         };
         let version = if *applying == Applying::No {
             chevron("Version", &image.version)
         } else {
             row("Version", &image.version)
         };
-        let mut out = vec![version, row("Channel", u.channel.name()), divider()];
+        let mut out = vec![version, row("Channel", &u.channel_label()), divider()];
         match applying {
             Applying::Fetching(so_far, total) => {
                 let got = update::megabytes(*so_far);
@@ -2940,18 +2941,6 @@ mod detail {
             }
         }
         out
-    }
-
-    /// check-profile's word, as the screen says it.
-    fn status_text(word: &str) -> &'static str {
-        match word {
-            "pristine" => "Pristine",
-            "booted" => "Booted",
-            "customized" => "Customized",
-            "packages" => "Packages changed",
-            "system" => "System files changed",
-            _ => "Unknown",
-        }
     }
 
     /// The Version row of a channel with nothing to offer, kept so that Channel does
@@ -2989,7 +2978,7 @@ mod detail {
             for profile in group {
                 out.push(row(
                     &format!("{} {}", boot::display_name(&profile.name), profile.build),
-                    status_text(&profile.state),
+                    profile_update::state_text(&profile.state),
                 ));
             }
         }
@@ -3027,9 +3016,12 @@ mod detail {
                 match p.offers().get(p.at) {
                     Some(offer) => {
                         out.push(chevron("Version", &offer.number.to_string()));
-                        let label = p.channel_label();
-                        let channel = if p.forced() { offer.branch.as_str() } else { &label };
-                        out.push(row("Channel", channel));
+                        let channel = if p.forced() {
+                            component::branch_label(&offer.branch)
+                        } else {
+                            p.channel_label()
+                        };
+                        out.push(row("Channel", &channel));
                         out.push(row("Download", &update::megabytes(offer.bytes)));
                         let going = p.going(&listing, offer);
                         let of = listing.profiles.len();
@@ -8056,6 +8048,15 @@ fn panel(
                 continue;
             }
 
+            // Five PTT taps on Reinstall add the build server's dev builds.
+            if let Some(detail::Live::Update(u)) = live.as_mut().filter(|_| !detail_qr) {
+                if event.key != FlipperKey::Ptt {
+                    u.reset_taps();
+                } else if event.down && applying == detail::Applying::No && u.ptt(Instant::now()) {
+                    eprintln!("action         reinstall unlocked for build server builds");
+                    detail_dirty = true;
+                }
+            }
             if let Some(open) = live.as_ref() {
                 // The code covers the page, so only the key that closes it does
                 // anything while it is up.

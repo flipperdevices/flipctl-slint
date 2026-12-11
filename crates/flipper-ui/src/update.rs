@@ -1,4 +1,4 @@
-//! System updates: a channel, an image fetched to `/tmp`, and a kexec into it.
+//! Reinstalling the system: an installer image fetched to `/tmp`, and a kexec into it.
 //!
 //! What is downloaded is a FIT (`.itb`) carrying a kernel, a ramdisk and a device
 //! tree for every board the build covers. `boot-profile --image` picks the
@@ -9,152 +9,112 @@
 //!
 //! It lands in `/tmp`, which is a tmpfs, and stays there under one name per channel.
 //! Nothing deletes it: a reboot is the deletion, and a second fetch of the same
-//! channel writes over the first. That is the whole storage policy, and it is the
-//! reason for choosing `/tmp` over a cache directory that would need a policy.
+//! channel writes over the first.
 //!
-//! Finding one is two GETs. The build server publishes a `manifest.json` beside every
-//! directory it serves, which is what its own listing pages are generated from:
+//! The images are the update directory's, the CDN the installer itself reads: every
+//! version of every channel lists an `installer` file per board, with its sha256
+//! ([`crate::component::installers`]). Unlocked by PTT, the build server's own `dev`
+//! builds are offered beside them, as [`BUILDS`], for a developer who wants one that
+//! has not been published:
 //!
-//!   * `<server>/falcon-installer/manifest.json` lists the builds as `{name, mtime}`,
-//!     newest last once sorted. The name is the whole hash-joined directory, ending
-//!     in `/`.
+//!   * `<server>/falcon-installer/manifest.json` lists the builds as `{name, mtime}`.
 //!   * `<server>/falcon-installer/<name>manifest.json` is that build: its number and
 //!     timestamp, a `sourcestamps` entry per codebase carrying the branch and
 //!     revision it was built from, and a `files` list of `{path, size, sha256}`.
-//!
-//! One file out of that list is wanted, `flipper-one/installer-falcon.itb`, and its
-//! sha256 comes with it, so what was downloaded is checked rather than hoped about.
-//!
-//! `FLIPCTL_UPDATE_URL` still overrides the lot, which is how this was exercised
-//! before the server was understood and is still the way to point the screen at a
-//! build by hand.
 
 use std::path::{Path, PathBuf};
 
 pub use crate::fetch::{megabytes, Progress};
 
-/// Where the artefacts are published.
+/// Where the build server publishes its artefacts.
 pub const SERVER: &str = "https://dl-linux-images.flipp.dev";
-/// The builder whose output carries the installer, and so the directory to look in.
-///
-/// It was `u-boot` up to that builder's build 669. From its 670th the installer is
-/// built on its own, numbered from one again, and `u-boot` publishes no `.itb` at
-/// all: a screen still reading that builder walks back past every build since and
-/// keeps offering 669 forever.
+/// The builder whose output carries the installer.
 pub const BUILDER: &str = "falcon-installer";
-/// The one file out of a build that this boots. A build publishes thirteen for this
-/// board alone -- loaders, idbloader, the boot menu's own FIT -- and none of the rest
-/// is an update.
+/// The one file out of a build that this boots.
 pub const IMAGE: &str = "flipper-one/installer-falcon.itb";
-/// The codebase whose branch a channel is. It is the installer's own, which is what
-/// this builder builds and so what decides what the image contains. Not
-/// `buildscripts`, which pins the rest of a build but sits on `dev` even in a build
-/// made from a branch of the installer: filtering on that would offer somebody's
-/// test branch as a nightly.
+/// The codebase whose branch decides whether a build server build is offered: the
+/// installer's own. Builds off a working branch of it are passed over.
 const CHANNEL_CODEBASE: &str = "installer";
-/// How far back to look for a build on the chosen channel before giving up. The
-/// builds are every push, so a channel with nothing recent is a channel with nothing.
-const LOOK_BACK: usize = 25;
+/// The installer branch whose builds the unlock offers.
+const DEV_BRANCH: &str = "dev";
+/// The channel the build server's builds are listed under, beside the directory's.
+pub const BUILDS: &str = "build-server";
 
-/// Which build of the system to offer.
-///
-/// A channel is a branch: a build records the branch of every codebase it was made
-/// from, so this is a filter over what the server already says rather than a naming
-/// convention invented here. Adding one is a line here and a line in [`Channel::ALL`].
-/// They wrap, because the row's chevrons are always drawn and a chevron that does
-/// nothing at one end of two choices is worse than a cycle.
-#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
-pub enum Channel {
-    /// Every push to the branch the work happens on. Builds off a working branch of
-    /// the installer are published too, and belong to neither channel, so they are
-    /// passed over rather than offered here.
-    #[default]
-    Nightly,
-    /// A branch cut for release. Nothing is built on it yet, and the screen says so
-    /// rather than quietly offering a nightly instead.
-    Release,
-}
-
-impl Channel {
-    pub const ALL: [Channel; 2] = [Channel::Nightly, Channel::Release];
-
-    /// What the row shows.
-    pub fn name(self) -> &'static str {
-        match self {
-            Channel::Release => "Release",
-            Channel::Nightly => "Nightly",
-        }
-    }
-
-    /// The branch a build must have been made from to belong to this channel.
-    pub fn branch(self) -> &'static str {
-        match self {
-            Channel::Nightly => "dev",
-            Channel::Release => "release",
-        }
-    }
-
-    /// The next channel round, in the direction the key pressed.
-    pub fn step(self, forward: bool) -> Channel {
-        let at = Self::ALL.iter().position(|c| *c == self).unwrap_or(0);
-        let len = Self::ALL.len();
-        Self::ALL[if forward { (at + 1) % len } else { (at + len - 1) % len }]
-    }
-
-    /// The file this channel's image is fetched to, one per channel so switching
-    /// channels does not mean re-downloading the one already there.
-    pub fn image_path(self) -> PathBuf {
-        PathBuf::from(format!("/tmp/flipctl-update-{}.itb", self.name().to_lowercase()))
-    }
+/// The file a channel's image is fetched to, one per channel so switching channels
+/// does not mean re-downloading the one already there. Anything in the id that is
+/// not a letter, a digit or a hyphen is dropped, since it comes from a server.
+pub fn image_path(channel: &str) -> PathBuf {
+    let id: String = channel.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    PathBuf::from(format!("/tmp/flipctl-update-{id}.itb"))
 }
 
 /// An image a channel is offering: what to say about it, and where to get it.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Image {
-    /// What the row shows. The build number and the day it was built, which is what
-    /// distinguishes two builds to somebody looking at a panel; the hashes that name
-    /// the directory distinguish them to a machine and would fill the screen.
+    /// What the row shows: the directory's version, or for a build server build its
+    /// number and the day it was built.
     pub version: String,
     pub url: String,
-    /// Bytes, or 0 when the manifest did not say.
+    /// Bytes, or 0 when the source did not say. The directory does not.
     pub bytes: u64,
-    /// The manifest's own sha256 of the file, so what arrives can be checked. Empty
-    /// when it was not published, which is the only case where a download is taken
-    /// on trust.
+    /// The source's sha256 of the file, so what arrives can be checked. Empty only
+    /// when it was not published, the one case where a download is taken on trust.
     pub sha256: String,
-    /// The source revision the build was made from, for the codebase the channel is
-    /// a branch of. Full length; [`Image::short`] is what the screen shows.
+    /// The installer revision a build server build was made from; empty for the
+    /// directory's, whose version already names it.
     pub revision: String,
-    /// The branch that codebase was on, which is the channel this build belongs to.
-    pub branch: String,
+    /// The directory's channel id it is on, or [`BUILDS`].
+    pub channel: String,
 }
 
 impl Image {
     /// The revision as git abbreviates one, which is what a person compares against
-    /// a commit they are looking at. Seven characters, and the row has room for them.
+    /// a commit they are looking at.
     pub fn short(&self) -> &str {
         self.revision.get(..7).unwrap_or(&self.revision)
     }
 }
 
-/// How many builds to read. The server keeps every build the builder has ever made,
-/// each needing a GET of its own to learn its branch, and nobody installs the
-/// hundredth most recent thing. Twenty covers a few days of pushes on every channel
-/// at once.
+/// A channel's label: the directory's as the installer makes it, and Build server.
+pub fn channel_label(id: &str) -> String {
+    crate::component::channel_label(id)
+}
+
+/// The channels `images` are on, in their order.
+pub fn channels(images: &[Image]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for i in images {
+        if !out.contains(&i.channel) {
+            out.push(i.channel.clone());
+        }
+    }
+    out
+}
+
+/// Every installer the update directory offers this board, channel by channel in the
+/// installer's order, each newest first. One request.
+pub fn catalogue() -> Result<Vec<Image>, String> {
+    let directory = crate::component::directory();
+    if directory.is_empty() {
+        return Err("the update server did not answer".into());
+    }
+    let images = crate::component::installers(&directory);
+    if images.is_empty() {
+        return Err("the update server offers no installer".into());
+    }
+    Ok(images)
+}
+
+/// How many build server builds to read. Each needs a GET of its own to learn its
+/// branch, and nobody installs the hundredth most recent thing.
 pub const DEPTH: usize = 20;
 
-/// Every recent build, newest first, each already knowing its channel.
-///
-/// One pass over the server rather than a question per keypress. Reading a build's
-/// branch means fetching that build's own manifest, so a screen that asked as the
-/// chevrons moved would spend a network round trip on every press -- which is exactly
-/// what the first version of this did, and it froze the panel for seconds at a time.
-/// This is slow once, in a thread, and then every channel and every version on the
-/// screen is already known.
+/// The build server's recent `dev` builds of the installer, newest first, on the
+/// [`BUILDS`] channel. Slow, a request a build: call it from a thread.
 ///
 /// Builds that published no image for this board are left out rather than listed and
 /// then refused: a build that failed after making its directory is not a version.
-pub fn catalogue(depth: usize) -> Result<Vec<Image>, String> {
+pub fn builds(depth: usize) -> Result<Vec<Image>, String> {
     let listing = get(&format!("{SERVER}/{BUILDER}/manifest.json"))?;
     let mut builds: Vec<(String, String)> = json::records(&listing, "directories")
         .iter()
@@ -172,21 +132,24 @@ pub fn catalogue(depth: usize) -> Result<Vec<Image>, String> {
         let Ok(build) = get(&format!("{SERVER}/{BUILDER}/{name}manifest.json")) else {
             continue;
         };
-        let Some(image) = read_build(&build, name) else { continue };
-        out.push(image);
+        if let Some(image) = read_build(&build, name) {
+            out.push(image);
+        }
     }
     if out.is_empty() {
-        return Err("no build published an installer".into());
+        return Err("the build server has no dev installer".into());
     }
     Ok(out)
 }
 
-/// One build's manifest, as an image, or nothing when it has no installer for this
-/// board.
+/// One build's manifest, as an image, or nothing when it is off another installer
+/// branch or has no installer for this board.
 fn read_build(build: &str, name: &str) -> Option<Image> {
     let stamps = json::records(build, "sourcestamps");
-    let stamp =
-        stamps.iter().find(|r| json::string(r, "codebase").as_deref() == Some(CHANNEL_CODEBASE))?;
+    let stamp = stamps
+        .iter()
+        .find(|r| json::string(r, "codebase").as_deref() == Some(CHANNEL_CODEBASE))
+        .filter(|r| json::string(r, "branch").as_deref() == Some(DEV_BRANCH))?;
     let file = json::records(build, "files")
         .into_iter()
         .find(|r| json::string(r, "path").as_deref() == Some(IMAGE))?;
@@ -198,13 +161,11 @@ fn read_build(build: &str, name: &str) -> Option<Image> {
         bytes: json::number(file, "size").unwrap_or(0),
         sha256: json::string(file, "sha256").unwrap_or_default(),
         revision: json::string(stamp, "revision").unwrap_or_default(),
-        branch: json::string(stamp, "branch").unwrap_or_default(),
+        channel: BUILDS.into(),
     })
 }
 
-/// One GET, as text, said the way this screen says it: every failure here is the
-/// build server not answering, and a screen waiting on a manifest has nothing more
-/// useful to tell somebody than which server went quiet.
+/// One GET, as text.
 fn get(url: &str) -> Result<String, String> {
     crate::fetch::get(url).map_err(|_| "the build server did not answer".to_string())
 }
@@ -214,72 +175,59 @@ pub fn fetch(image: &Image, to: &Path, say: impl FnMut(Progress)) {
     crate::fetch::download(&image.url, image.bytes, &image.sha256, to, say)
 }
 
-/// What `channel` is currently offering, from the build server.
+/// Fetch `image` to its channel's file and boot it, reporting as it goes. Returns only
+/// when it failed to leave, or on a dry run, so the last report is a failure or none.
+/// Blocks for the whole download: call it from a thread.
 ///
-/// The outer manifest lists every build; they are walked newest first and the first
-/// one on this channel's branch that actually published the image wins. Walked rather
-/// than taking the newest outright because a channel is a filter: the newest build
-/// overall is not necessarily on the branch asked for, and a build can fail after
-/// producing a directory.
-///
-/// `FLIPCTL_UPDATE_URL` overrides the lot, for pointing the screen at one build.
-pub fn latest(channel: Channel) -> Result<Image, String> {
-    if let Ok(url) = std::env::var("FLIPCTL_UPDATE_URL") {
-        if !url.is_empty() {
-            return Ok(Image {
-                version: std::env::var("FLIPCTL_UPDATE_VERSION")
-                    .unwrap_or_else(|_| "by hand".into()),
-                url,
-                bytes: 0,
-                sha256: String::new(),
-                revision: String::new(),
-                branch: String::new(),
-            });
+/// The boot is the same call the boot menu makes, so the device tree is assembled
+/// and this machine's memory node grafted onto it by the one piece of code that knows
+/// to.
+pub fn install(image: &Image, mut say: impl FnMut(Progress)) {
+    let _claim = match claim() {
+        Ok(claim) => claim,
+        Err(e) => return say(Progress::Failed(e)),
+    };
+    let mut placed = None;
+    fetch(image, &image_path(&image.channel), |p| {
+        if let Progress::Ready(path) = &p {
+            placed = Some(path.clone());
         }
+        say(p);
+    });
+    let Some(path) = placed else { return };
+    if let Err(e) = crate::boot::boot_image(&path) {
+        say(Progress::Failed(e));
     }
+}
 
-    let listing = get(&format!("{SERVER}/{BUILDER}/manifest.json"))?;
-    let mut builds: Vec<(String, String)> = json::records(&listing, "directories")
-        .iter()
-        .filter_map(|r| Some((json::string(r, "mtime")?, json::string(r, "name")?)))
-        .collect();
-    if builds.is_empty() {
-        return Err("the build server listed nothing".into());
-    }
-    // The times are ISO 8601 to the microsecond and all in UTC, so they sort as text.
-    builds.sort();
-    builds.reverse();
+/// What a second update is told while one is running.
+pub const BUSY: &str = "another update is running";
 
-    for (_, name) in builds.iter().take(LOOK_BACK) {
-        let url = format!("{SERVER}/{BUILDER}/{name}manifest.json");
-        let Ok(build) = get(&url) else { continue };
-        let stamps = json::records(&build, "sourcestamps");
-        let Some(stamp) = stamps
-            .iter()
-            .find(|r| json::string(r, "codebase").as_deref() == Some(CHANNEL_CODEBASE))
-            .filter(|r| json::string(r, "branch").as_deref() == Some(channel.branch()))
-        else {
-            continue;
-        };
-        let revision = json::string(stamp, "revision").unwrap_or_default();
-        let Some(file) = json::records(&build, "files")
-            .into_iter()
-            .find(|r| json::string(r, "path").as_deref() == Some(IMAGE))
-        else {
-            continue;
-        };
-        let number = json::number(&build, "number").unwrap_or(0);
-        let day = json::string(&build, "timestamp").unwrap_or_default();
-        return Ok(Image {
-            version: format!("{number} {}", day.get(..10).unwrap_or("")).trim().to_string(),
-            url: format!("{SERVER}/{BUILDER}/{name}{IMAGE}"),
-            bytes: json::number(file, "size").unwrap_or(0),
-            sha256: json::string(file, "sha256").unwrap_or_default(),
-            revision,
-            branch: channel.branch().into(),
-        });
+static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The one update this process runs at a time, held for as long as it runs. The
+/// panel and the browser page can each start one, and two would write the same
+/// profiles and partitions at once.
+pub struct Claim(());
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        RUNNING.store(false, std::sync::atomic::Ordering::Release);
     }
-    Err(format!("no {} build to install", channel.name()))
+}
+
+/// Take the claim, or say another update has it.
+pub fn claim() -> Result<Claim, String> {
+    use std::sync::atomic::Ordering;
+    RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .map(|_| Claim(()))
+        .map_err(|_| BUSY.to_string())
+}
+
+/// Whether an update is running, from either side.
+pub fn running() -> bool {
+    RUNNING.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Enough JSON to read these manifests, and no more.
@@ -472,32 +420,21 @@ mod tests {
         assert_eq!(json::string(ours, "sha256").unwrap(), "0b89ad46d461e757");
     }
 
+    /// Only the installer's own `dev` builds are offered, and a build made from a
+    /// working branch of it is passed over even though every other codebase in it is
+    /// on `dev`.
     #[test]
-    fn a_channel_is_the_branch_of_one_codebase() {
-        let stamps = json::records(BUILD, "sourcestamps");
-        let branch = stamps
-            .iter()
-            .find(|r| json::string(r, "codebase").as_deref() == Some(CHANNEL_CODEBASE))
-            .and_then(|r| json::string(r, "branch"));
-        assert_eq!(branch.as_deref(), Some(Channel::Nightly.branch()));
-        assert_ne!(branch.as_deref(), Some(Channel::Release.branch()));
-    }
-
-    /// A build made from a working branch of the installer belongs to no channel,
-    /// even though every other codebase in it is on `dev`. Filtering on the
-    /// installer's own branch is what keeps it off the Nightly list.
-    #[test]
-    fn a_branch_of_the_installer_is_not_a_nightly() {
-        let off = r#"{ "sourcestamps": [
-  { "codebase": "buildscripts", "branch": "dev", "revision": "ed02396189e9710a" },
-  { "codebase": "installer", "branch": "test-recovery", "revision": "6f7cc4e7eb16264f" }
- ] }"#;
-        let branch = json::records(off, "sourcestamps")
-            .iter()
-            .find(|r| json::string(r, "codebase").as_deref() == Some(CHANNEL_CODEBASE))
-            .and_then(|r| json::string(r, "branch"));
-        assert_eq!(branch.as_deref(), Some("test-recovery"));
-        assert!(!Channel::ALL.iter().any(|c| Some(c.branch()) == branch.as_deref()));
+    fn only_dev_builds_of_the_installer_are_offered() {
+        let image = read_build(BUILD, "x/").expect("a dev build");
+        assert_eq!(image.channel, BUILDS);
+        assert_eq!(image.version, "3 2026-09-17");
+        assert_eq!(image.short(), "6f7cc4e");
+        assert_eq!(image.bytes, 17_721_344);
+        let off = BUILD.replace(
+            r#""codebase": "installer", "branch": "dev""#,
+            r#""codebase": "installer", "branch": "test-recovery""#,
+        );
+        assert_eq!(read_build(&off, "x/"), None);
     }
 
     /// The build's own number and day, which are outside the arrays.
@@ -537,59 +474,39 @@ mod tests {
         assert_eq!(json::number("{}", "size"), None);
     }
 
-    #[test]
-    fn the_channels_cycle_in_both_directions() {
-        assert_eq!(Channel::Release.step(true), Channel::Nightly);
-        assert_eq!(Channel::Nightly.step(true), Channel::Release);
-        assert_eq!(Channel::Release.step(false), Channel::Nightly);
-        // Whichever way and however far, it is always one of the channels.
-        let mut at = Channel::default();
-        for i in 0..10 {
-            at = at.step(i % 3 == 0);
-            assert!(Channel::ALL.contains(&at));
-        }
-    }
-
     /// One file per channel, in the tmpfs, so switching back does not re-download
-    /// and nothing has to be cleaned up.
+    /// and nothing has to be cleaned up; a channel id cannot climb out of /tmp.
     #[test]
     fn each_channel_has_its_own_file_in_tmp() {
-        let paths: Vec<_> = Channel::ALL.iter().map(|c| c.image_path()).collect();
-        for path in &paths {
-            assert!(path.starts_with("/tmp"), "{path:?}");
-            assert_eq!(path.extension().and_then(|e| e.to_str()), Some("itb"), "{path:?}");
-        }
-        assert_ne!(paths[0], paths[1]);
+        let nightly = image_path("nightly");
+        assert_eq!(nightly, PathBuf::from("/tmp/flipctl-update-nightly.itb"));
+        assert_ne!(nightly, image_path(BUILDS));
+        assert_eq!(image_path("../../etc/x"), PathBuf::from("/tmp/flipctl-update-etcx.itb"));
     }
 
-    /// Against the real build server, so `#[ignore]`: it needs the network. Run it
-    /// with
+    #[test]
+    fn the_channels_keep_the_order_of_the_images() {
+        let on = |c: &str| Image { channel: c.into(), ..Image::default() };
+        let images = [on("release"), on("nightly"), on("nightly"), on(BUILDS)];
+        assert_eq!(channels(&images), ["release", "nightly", BUILDS]);
+        assert_eq!(channel_label(BUILDS), "Build server");
+    }
+
+    /// Against the real servers, so `#[ignore]`: it needs the network. Run it with
     ///
     ///     cargo test -p flipper-ui --lib update:: -- --ignored --nocapture
     ///
-    /// It is the only check that the two manifests still have the shape the parser
-    /// above assumes, which is the thing that will break without warning when the
-    /// server changes.
+    /// The only check that the directory and the manifests still have the shape the
+    /// parsers assume, which is the thing that breaks without warning.
     #[test]
-    #[ignore = "needs the build server"]
-    fn the_server_offers_a_nightly() {
-        std::env::remove_var("FLIPCTL_UPDATE_URL");
-        let image = latest(Channel::Nightly).expect("a nightly");
-        println!("{image:#?}");
-        assert!(image.url.ends_with(IMAGE), "{}", image.url);
-        assert!(image.url.starts_with(SERVER), "{}", image.url);
-        assert!(image.bytes > 10_000_000, "an installer is tens of megabytes: {}", image.bytes);
-        assert_eq!(image.sha256.len(), 64, "a sha256 is 64 hex characters");
-        assert!(!image.version.is_empty());
-    }
-
-    /// A channel nothing is built on says so, rather than offering a nightly.
-    #[test]
-    #[ignore = "needs the build server"]
-    fn a_channel_with_no_builds_says_so() {
-        std::env::remove_var("FLIPCTL_UPDATE_URL");
-        let said = latest(Channel::Release).unwrap_err();
-        assert!(said.contains("Release"), "{said}");
+    #[ignore = "needs the update server and the build server"]
+    fn the_servers_offer_installers() {
+        let cdn = catalogue().expect("the directory's installers");
+        assert!(channels(&cdn).iter().any(|c| c == "nightly"), "{cdn:#?}");
+        assert!(cdn.iter().all(|i| i.url.ends_with("installer-falcon.itb")), "{cdn:#?}");
+        assert!(cdn.iter().all(|i| i.sha256.len() == 64), "{cdn:#?}");
+        let dev = builds(3).expect("dev builds");
+        assert!(dev[0].url.starts_with(SERVER) && dev[0].bytes > 10_000_000, "{dev:#?}");
     }
 
     #[test]

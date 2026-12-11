@@ -10,7 +10,7 @@
 //! profile @Router Router 1219 packages
 //! booted @Desktop
 //! kept 1219
-//! build 1235 dev 942021864 Desktop,Router
+//! build 1235 nightly 942021864 Desktop,Router
 //! ```
 //!
 //! A run with `--progress` adds `@profile <name>` as each profile starts and
@@ -19,11 +19,14 @@
 
 use std::sync::mpsc::Sender;
 
+use crate::component::{self, Build, DirChannel, Part};
+
 /// A build some profile could move to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Offer {
     pub number: u32,
-    /// The build-scripts branch it was built from, which is what a channel is.
+    /// The update directory's channel it is on, or for a build only the artifact server
+    /// has, the branch it was made from.
     pub branch: String,
     /// What would be downloaded for it, in bytes.
     pub bytes: u64,
@@ -66,6 +69,36 @@ impl Listing {
             .filter(|p| offer.kinds.contains(&p.kind))
             .filter(|p| force || (updatable(&p.state) && p.build < offer.number))
             .collect()
+    }
+}
+
+impl Listing {
+    /// The builds a version of `channel` has its profiles from, newest first; with
+    /// `forced`, every one. With `only`, those that have a stock for that profile.
+    pub fn offers(
+        &self,
+        channel: Option<&DirChannel>,
+        forced: bool,
+        only: Option<&Profile>,
+    ) -> Vec<Offer> {
+        self.offers
+            .iter()
+            .filter(|o| forced || channel.is_some_and(|c| c.has(o.number)))
+            .filter(|o| only.is_none_or(|p| o.kinds.contains(&p.kind)))
+            .cloned()
+            .collect()
+    }
+}
+
+/// check-profile's word, as a person reads it.
+pub fn state_text(word: &str) -> &'static str {
+    match word {
+        "pristine" => "Pristine",
+        "booted" => "Booted",
+        "customized" => "Customized",
+        "packages" => "Packages changed",
+        "system" => "System files changed",
+        _ => "Unknown",
     }
 }
 
@@ -138,12 +171,13 @@ pub fn parse_progress(line: &str) -> Option<(u8, String)> {
 }
 
 /// Ask the tool what an update could do: every profile and its state, and the newer
-/// builds, or with `all` every build any profile could move to, whatever its state.
+/// builds on the update directory, or with `all` every build any profile could move to,
+/// whatever its state, the artifact server's dev and branch builds among them.
 /// Blocks for as long as it checks the profiles and reads the build server, which is
 /// seconds: call it from a thread.
 pub fn list(all: bool) -> Result<Listing, String> {
     let args: &[&str] = if all {
-        &["update-profile", "--list", "--every", "--all"]
+        &["update-profile", "--list", "--every", "--all", "--dev-builds"]
     } else {
         &["update-profile", "--list", "--every"]
     };
@@ -164,8 +198,8 @@ pub fn list(all: bool) -> Result<Listing, String> {
 
 /// Update every profile to `build`, or with `only` that one, reporting on `tx` until
 /// it ends with `Done` or `Failed`. `force` updates a profile whose packages or system
-/// files changed too, dropping those changes, and takes a build that is not newer; the
-/// rest carries as ever. Blocks for the whole update: call it from a thread.
+/// files changed too, dropping those changes, and takes a build that is not newer or is
+/// only on the artifact server; the rest carries as ever. Blocks for the whole update: call it from a thread.
 pub fn update(build: u32, force: bool, only: Option<&Profile>, tx: &Sender<Step>) {
     let number = build.to_string();
     let mut args = vec!["update-profile", "--progress"];
@@ -173,7 +207,7 @@ pub fn update(build: u32, force: bool, only: Option<&Profile>, tx: &Sender<Step>
         args.push("--every");
     }
     if force {
-        args.push("--force");
+        args.extend(["--force", "--dev-builds"]);
     }
     args.push(&number);
     // The tool says what became of a profile only with --every; for one, its
@@ -186,8 +220,69 @@ pub fn update(build: u32, force: bool, only: Option<&Profile>, tx: &Sender<Step>
     run(&args, done, tx);
 }
 
+/// Update the profiles to `offer`, if there is one, then write `parts`, reporting on
+/// `tx` until it ends with `Done` or `Failed`. A failure of the profiles ends it there;
+/// a part that fails is a line of the result and the next part goes on. Blocks for
+/// the whole run: call it from a thread.
+pub fn update_all(
+    offer: Option<Offer>,
+    force: bool,
+    only: Option<Profile>,
+    parts: Vec<(Part, Build)>,
+    tx: &Sender<Step>,
+) {
+    let _claim = match crate::update::claim() {
+        Ok(claim) => claim,
+        Err(e) => {
+            let _ = tx.send(Step::Failed(e));
+            return;
+        }
+    };
+    let mut said = Vec::new();
+    if let Some(offer) = offer {
+        // The profiles' reports pass through. Their end is ours only when it is a
+        // failure: the parts come after a success.
+        let (ptx, prx) = std::sync::mpsc::channel();
+        let run = std::thread::spawn(move || update(offer.number, force, only.as_ref(), &ptx));
+        for step in prx {
+            match step {
+                Step::Done(results) => said.extend(results),
+                Step::Failed(e) => {
+                    let _ = tx.send(Step::Failed(e));
+                    return;
+                }
+                working => {
+                    let _ = tx.send(working);
+                }
+            }
+        }
+        let _ = run.join();
+    }
+    for (part, build) in parts {
+        let _ = tx.send(Step::Working(0, part.doing().into()));
+        let mut say = |pct, step| {
+            let _ = tx.send(Step::Working(pct, step));
+        };
+        match component::apply(part, &build, &mut say) {
+            Ok(line) => said.push(line),
+            Err(e) => {
+                eprintln!("component: {} failed: {e}", part.key());
+                said.push(format!("{} failed", part.label()));
+            }
+        }
+    }
+    let _ = tx.send(Step::Done(said));
+}
+
 /// Put back the version the booted profile's last update kept, reporting on `tx`.
 pub fn rollback(tx: &Sender<Step>) {
+    let _claim = match crate::update::claim() {
+        Ok(claim) => claim,
+        Err(e) => {
+            let _ = tx.send(Step::Failed(e));
+            return;
+        }
+    };
     let _ = tx.send(Step::Working(0, "Rolling back".into()));
     run(&["update-profile", "--rollback"], None, tx);
 }
@@ -260,6 +355,35 @@ mod tests {
         assert_eq!(l.offers.len(), 2);
         assert_eq!(l.offers[0].kinds, ["Desktop", "Router"]);
         assert_eq!(l.offers[1].bytes, 942021864);
+    }
+
+    #[test]
+    fn offers_follow_the_channel_unless_forced() {
+        let l = parse_list(
+            "profile @Desktop Desktop 1230 booted\nprofile @Router Router 1219 pristine\n\
+             build 1235 dev 10 Desktop,Router\nbuild 1233 dev 10 Router\nbuild 1231 dev 10 Desktop\n",
+        )
+        .unwrap();
+        let channel = DirChannel {
+            id: "nightly".into(),
+            versions: vec![("a".into(), 1235), ("b".into(), 1231)],
+        };
+        let numbers = |o: Vec<Offer>| o.iter().map(|o| o.number).collect::<Vec<_>>();
+        assert_eq!(numbers(l.offers(Some(&channel), false, None)), [1235, 1231]);
+        assert_eq!(numbers(l.offers(None, false, None)), Vec::<u32>::new());
+        assert_eq!(numbers(l.offers(None, true, None)), [1235, 1233, 1231]);
+        let router = l.profiles[1].clone();
+        assert_eq!(numbers(l.offers(None, true, Some(&router))), [1235, 1233]);
+    }
+
+    #[test]
+    fn a_second_run_is_refused_while_one_holds_the_claim() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let held = crate::update::claim().unwrap();
+        rollback(&tx);
+        assert_eq!(rx.recv().unwrap(), Step::Failed(crate::update::BUSY.into()));
+        drop(held);
+        assert!(!crate::update::running());
     }
 
     #[test]
