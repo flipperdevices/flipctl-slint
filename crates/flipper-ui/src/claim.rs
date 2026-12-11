@@ -452,8 +452,7 @@ const BT_READ: &str = r#"
 read -r powered pairable blocked started < $state
 "#;
 /// The radio's power, pairable, rfkill, name and daemon back as they were noted,
-/// each step done if it can be, so that a release which cannot finish still clears
-/// the way for the next claim.
+/// each step done if it can be.
 const BT_BACK: &str = r#"
 [ "$pairable" = yes ] || bt pairable off >/dev/null
 [ "$powered" = yes ] || bt power off >/dev/null
@@ -464,11 +463,13 @@ rm -f $state $state.alias $state.bredr
 exit 0
 "#;
 /// The radio's shape for the LE-only claim, read under script's pty (btmgmt only
-/// answers to a terminal) off the first controller: yes when the settings run
-/// without br/edr, no when they run with it or the probe says nothing at all.
-/// The switch runs on no, the safe choice; the read-back after it fails on no.
+/// answers to a terminal) off hci0, the adapter bluetoothctl and the rest of the
+/// claim work on: yes when the settings run without br/edr, no when they run
+/// with it or the probe says nothing at all. The switch runs on no, the safe
+/// choice; the read-back after it fails on no.
 const BT_LE_SHAPE: &str = r#"
 command -v script >/dev/null || { echo "no script"; exit 1; }
+command -v btmgmt >/dev/null || { echo "no btmgmt"; exit 1; }
 le_only() {
     case $(timeout 5 script -qec 'btmgmt --index 0 info' /dev/null 2>/dev/null) in
         *"current settings:"*br/edr*) echo no ;;
@@ -487,7 +488,7 @@ if [ ! -e $state.bredr ]; then
 fi
 "#;
 /// LE-only without stopping the daemon, unless the radio answers LE-only already.
-/// With the adapter powered down over BlueZ, BR/EDR is flipped off on the free
+/// With the adapter powered down over BlueZ, BR/EDR is flipped off on the
 /// management socket, and the shape read back: a flip that did not take would
 /// lend a dual-mode radio, the pairing problem this claim exists to prevent.
 const BT_LE_SWITCH: &str = r#"
@@ -497,16 +498,22 @@ const BT_LE_SWITCH: &str = r#"
     [ "$(le_only)" = yes ] || { echo "Bluetooth would not go LE-only"; exit 1; }
 }
 "#;
-/// BR/EDR and ssp back on when BR/EDR was on. BR/EDR lives in the kernel and no
-/// daemon restart gives it back, so the release mirrors the hold: the radio is
-/// powered down over BlueZ, both are flipped on on the management socket, and
-/// the radio is powered again if it was on. ssp is among what the flip clears,
-/// and bluetoothd would bring it back only at its next start.
+/// BR/EDR and ssp back on when BR/EDR was on. Both live in the kernel, so the
+/// release mirrors the hold: the radio is powered down over BlueZ, both are
+/// switched on over the management socket, and the radio is powered again if
+/// it was on. ssp would otherwise wait for bluetoothd's next start. A flip that
+/// did not take fails the release and keeps the state for the retry.
 const BT_BREDR_BACK: &str = r#"
 if [ "$(cat $state.bredr 2>/dev/null)" = yes ]; then
+    command -v script >/dev/null || { echo "no script"; exit 1; }
+    command -v btmgmt >/dev/null || { echo "no btmgmt"; exit 1; }
     bt power off >/dev/null
     timeout 5 script -qec 'btmgmt --index 0 bredr on' /dev/null >/dev/null 2>&1 || true
     timeout 5 script -qec 'btmgmt --index 0 ssp on' /dev/null >/dev/null 2>&1 || true
+    case $(timeout 5 script -qec 'btmgmt --index 0 info' /dev/null 2>/dev/null) in
+        *"current settings:"*br/edr*) ;;
+        *) { echo "Bluetooth would not take BR/EDR back"; exit 1; } ;;
+    esac
     [ "$powered" = yes ] && bt power on >/dev/null
 fi
 "#;
