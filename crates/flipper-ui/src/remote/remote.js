@@ -70,6 +70,16 @@ class GreyBlitter {
 /// silent past FLIPPER_DEADLINE_MS is dead and is dropped and retried.
 const FLIPPER_DEADLINE_MS = 3000;
 
+/// Whether the stream is live, null on a page that has none. Key presses made
+/// without a live stream are dropped rather than queued: the browser would hold
+/// them and send them when the link came back.
+let flipperLive = null;
+
+/// The device's millisecond clock as the last heartbeat gave it, and when that
+/// arrived here. A key event carries the device time it was made at, so one that
+/// reaches the device late is recognised and dropped there.
+let flipperClock = null;
+
 function flipperStream(onFrame, onStatus) {
   const say = (text, ok) => { if (onStatus) onStatus(text, ok); };
   let ctl = null;
@@ -78,6 +88,7 @@ function flipperStream(onFrame, onStatus) {
     if (ctl && performance.now() - heard > FLIPPER_DEADLINE_MS) ctl.abort();
   }, 250);
   (async () => {
+    flipperLive = false;
     say('connecting');
     for (;;) {
       let live = false;
@@ -94,6 +105,7 @@ function flipperStream(onFrame, onStatus) {
           heard = performance.now();
           if (!live) {
             live = true;
+            flipperLive = true;
             say('connected', true);
           }
           const merged = new Uint8Array(buf.length + value.length);
@@ -108,6 +120,7 @@ function flipperStream(onFrame, onStatus) {
             const need = FLIPPER_HEADER + w * h;
             if (buf.length < need) break;
             if (w !== 0 && h !== 0) onFrame(buf.subarray(FLIPPER_HEADER, need), x, y, w, h);
+            else flipperClock = { device: (x | (y << 16)) >>> 0, at: performance.now() };
             buf = buf.subarray(need);
           }
         }
@@ -115,18 +128,33 @@ function flipperStream(onFrame, onStatus) {
         // Refused, timed out or cut off: all the same to a viewer.
       }
       ctl = null;
+      flipperLive = false;
+      flipperClock = null;
       say('no signal', false);
       await new Promise(r => setTimeout(r, 1000));
     }
   })();
 }
 
+/// Keys whose press went out, so only those get a release.
+const flipperPressed = new Set();
+
 /// Post one key event. The same endpoint the panel's own buttons feed.
 function flipperSend(key, down) {
+  if (down) {
+    if (flipperLive === false) return;
+    flipperPressed.add(key);
+  } else if (!flipperPressed.delete(key)) {
+    return;
+  }
+  const event = { key, down };
+  if (flipperClock) {
+    event.t = (flipperClock.device + Math.round(performance.now() - flipperClock.at)) >>> 0;
+  }
   fetch('input', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ key, down }),
+    body: JSON.stringify(event),
   }).catch(() => {});
 }
 

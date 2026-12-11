@@ -122,12 +122,19 @@ fn streams_whole_frames_with_a_header() {
     view.commit(Frame::new(&pixels, PANEL_W, PANEL_H), Rect::new(20, 20, 8, 4))
         .expect("watched commit");
 
-    // One chunk: hex length, CRLF, body, CRLF.
-    let mut size_line = String::new();
-    reader.read_line(&mut size_line).expect("chunk size");
-    let size = usize::from_str_radix(size_line.trim_end(), 16).expect("hex chunk size");
-    let mut body = vec![0; size];
-    reader.read_exact(&mut body).expect("chunk body");
+    // One chunk: hex length, CRLF, body, CRLF. A zero-area chunk is the heartbeat.
+    let (size, body) = loop {
+        let mut size_line = String::new();
+        reader.read_line(&mut size_line).expect("chunk size");
+        let size = usize::from_str_radix(size_line.trim_end(), 16).expect("hex chunk size");
+        let mut body = vec![0; size];
+        reader.read_exact(&mut body).expect("chunk body");
+        let mut crlf = [0; 2];
+        reader.read_exact(&mut crlf).expect("chunk end");
+        if body[4..8] != [0; 4] {
+            break (size, body);
+        }
+    };
 
     let x = u16::from_le_bytes([body[0], body[1]]);
     let y = u16::from_le_bytes([body[2], body[3]]);
@@ -182,6 +189,48 @@ fn input_posts_become_key_events() {
     drop(stream);
     std::thread::sleep(Duration::from_millis(100));
     assert!(view.poll().is_none(), "there is no Del key");
+}
+
+/// A press that sat in the browser's queue while the link was down is stamped
+/// with the device time it was made at, and arrives too late to be acted on. Its
+/// release goes with it, and the next press is taken as usual.
+#[test]
+fn a_late_press_is_dropped_with_its_release() {
+    let mut view = view();
+    let addr = view.addr();
+    let send = |body: &str| {
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        write!(
+            stream,
+            "POST /input HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("write");
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).expect("answer");
+    };
+
+    // Five seconds before the device's clock started, wrapped as the page wraps it.
+    let late = u32::MAX - 5000;
+    send(&format!("{{\"key\":\"down\",\"down\":true,\"t\":{late}}}"));
+    send("{\"key\":\"down\",\"down\":false}");
+    send("{\"key\":\"up\",\"down\":true}");
+
+    let mut got = None;
+    for _ in 0..100 {
+        if let Some(event) = view.poll() {
+            got = Some(event);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let event = got.expect("the fresh press should have arrived");
+    assert_eq!(
+        (event.key, event.down),
+        (FlipperKey::Up, true),
+        "the late press and its release are gone"
+    );
+    assert!(view.poll().is_none(), "nothing else came through");
 }
 
 /// The case a shared damage accumulator got wrong: a viewer that connects after

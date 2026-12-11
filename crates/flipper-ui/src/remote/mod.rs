@@ -56,6 +56,11 @@ const HEADER: usize = 8;
 /// viewer sees a device go away.
 const HEARTBEAT: Duration = Duration::from_secs(1);
 
+/// How old, by the device's clock, a key press may arrive and still be acted on.
+/// A press sent while the link was down sits in the browser's TCP queue and lands
+/// when the link returns, by then a press nobody meant any more.
+const STALE_INPUT_MS: i32 = 1000;
+
 /// How many frames may wait to be sent. Three is enough to carry a 30ms flash
 /// through a 33ms send interval without letting a stalled viewer accumulate
 /// megabytes.
@@ -104,6 +109,11 @@ struct Shared {
     last: Mutex<Option<StoredFrame>>,
     generation: AtomicU64,
     viewers: AtomicUsize,
+    /// What the device's millisecond clock counts from. Every heartbeat carries it,
+    /// and the page stamps each key event with its reading of it.
+    epoch: std::time::Instant,
+    /// Keys whose press came too late and was dropped, so their release is too.
+    dropped: Mutex<Vec<FlipperKey>>,
     /// What the panel currently has running, refreshed by the render loop.
     ///
     /// The page can remove an app, and removing one that is running is refused
@@ -166,6 +176,8 @@ impl RemoteView {
         let shared = Arc::new(Shared {
             generation: AtomicU64::new(0),
             viewers: AtomicUsize::new(0),
+            epoch: std::time::Instant::now(),
+            dropped: Mutex::new(Vec::new()),
             viewer_queues: Mutex::new(Vec::new()),
             last: Mutex::new(None),
             running: Mutex::new(Vec::new()),
@@ -533,7 +545,9 @@ fn serve(
             let mut body = vec![0; content_length.min(MAX_INPUT_BODY)];
             reader.read_exact(&mut body)?;
             if let Some(event) = parse_input(&body) {
-                let _ = tx.send(event);
+                if fresh(shared, event, input_stamp(&body)) {
+                    let _ = tx.send(event);
+                }
             }
             write_response(&mut stream, "200 OK", "text/plain", b"ok")
         }
@@ -796,6 +810,39 @@ fn parse_input(body: &[u8]) -> Option<KeyEvent> {
     Some(KeyEvent { key, down })
 }
 
+/// The device clock reading a key event was stamped with, `"t"` in its body. A
+/// client that does not stamp, curl or a script, is never judged stale.
+fn input_stamp(body: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(body).ok()?;
+    let rest = &text[text.find("\"t\"")? + 3..];
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..end].parse::<u64>().ok().map(|t| t as u32)
+}
+
+/// The device's millisecond clock, wrapping at 2^32 as the page's copy does.
+fn clock_ms(shared: &Shared) -> u32 {
+    shared.epoch.elapsed().as_millis() as u32
+}
+
+/// Whether a key event is still wanted. A press stamped more than STALE_INPUT_MS
+/// ago is dropped, and so is the release that follows it, which would otherwise
+/// reach the loop as half a press.
+fn fresh(shared: &Shared, event: KeyEvent, stamp: Option<u32>) -> bool {
+    let mut dropped = shared.dropped.lock().unwrap_or_else(|e| e.into_inner());
+    if !event.down {
+        let Some(at) = dropped.iter().position(|k| *k == event.key) else { return true };
+        dropped.remove(at);
+        return false;
+    }
+    let late = stamp.is_some_and(|t| clock_ms(shared).wrapping_sub(t) as i32 > STALE_INPUT_MS);
+    if late {
+        eprintln!("remote         dropped a late {:?} press", event.key);
+        dropped.push(event.key);
+    }
+    !late
+}
+
 /// A static body with an explicit cache lifetime.
 ///
 /// The device photo never changes and is worth caching for a day. The shared
@@ -866,7 +913,7 @@ fn stream_frames(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result
         queue.ready.notify_all();
     }
 
-    let result = pump(&mut stream, &queue);
+    let result = pump(&mut stream, &queue, shared);
 
     shared
         .viewer_queues
@@ -880,16 +927,22 @@ fn stream_frames(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result
     result
 }
 
-/// An 8-byte header describing a zero-area region. The page ignores it; its only
-/// job is to make a vanished viewer show up as a write error.
-fn write_heartbeat(stream: &mut TcpStream) -> std::io::Result<()> {
+/// An 8-byte header describing a zero-area region, which makes a vanished viewer
+/// show up as a write error. Its x and y carry the device clock, low half and high
+/// half, which the page stamps key events with.
+fn write_heartbeat(stream: &mut TcpStream, shared: &Shared) -> std::io::Result<()> {
+    let now = clock_ms(shared);
+    let mut head = [0u8; HEADER];
+    head[..4].copy_from_slice(&now.to_le_bytes());
     write!(stream, "{:x}\r\n", HEADER)?;
-    stream.write_all(&[0u8; HEADER])?;
+    stream.write_all(&head)?;
     stream.write_all(b"\r\n")?;
     stream.flush()
 }
 
-fn pump(stream: &mut TcpStream, viewer: &Arc<ViewerQueue>) -> std::io::Result<()> {
+fn pump(stream: &mut TcpStream, viewer: &Arc<ViewerQueue>, shared: &Shared) -> std::io::Result<()> {
+    // The clock first, so the page can stamp a key press before anything moves.
+    write_heartbeat(stream, shared)?;
     let frame_time = Duration::from_millis(1000 / MAX_FPS);
     let mut body = Vec::new();
     // When the last frame went out, so the rate limit can be a minimum interval
@@ -915,7 +968,7 @@ fn pump(stream: &mut TcpStream, viewer: &Arc<ViewerQueue>) -> std::io::Result<()
                 // must be noticed. An empty region does both: the page skips it,
                 // and a dead socket surfaces here as a write error.
                 drop(queue);
-                write_heartbeat(stream)?;
+                write_heartbeat(stream, shared)?;
                 queue = viewer.frames.lock().unwrap_or_else(|e| e.into_inner());
             }
         }
