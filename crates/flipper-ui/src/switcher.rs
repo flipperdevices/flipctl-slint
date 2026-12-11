@@ -610,11 +610,17 @@ impl Switcher {
     ///
     /// Not the kill slide: nothing was chosen, the process simply ended, so the
     /// card disappears and the rest close up. Returns true if it was there.
+    ///
+    /// The focus stays on the card it was on: one that goes from above it moves
+    /// every card after it up a place, the focused one included. When the focused
+    /// card is the one that went, the card after it takes its place.
     pub fn drop_card(&mut self, name: &str) -> bool {
-        let before = self.cards.len();
-        self.cards.retain(|c| c.name != name);
-        if self.cards.len() == before {
+        let Some(at) = self.cards.iter().position(|c| c.name == name) else {
             return false;
+        };
+        self.cards.remove(at);
+        if at < self.focused {
+            self.focused -= 1;
         }
         self.focused = self.focused.min(self.cards.len().saturating_sub(1));
         self.settle();

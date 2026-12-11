@@ -365,6 +365,24 @@ fn slots_carry_their_own_style() {
     assert!(by("A").is_none(), "nothing past the peek is drawn");
 }
 
+/// The focused card's own app ending hands the focus to the card after it, and a
+/// card below the focus ending leaves the focus where it was.
+#[test]
+fn the_focus_moves_on_only_when_its_own_card_goes() {
+    let r = recents(&["Ping", "Progress", "Speed Test"]);
+    let mut s = Switcher::open(&r, true);
+    finish(&mut s);
+    assert_eq!(s.focused_name(), Some("Progress"));
+
+    assert!(s.drop_card("Speed Test"));
+    assert_eq!(s.focused_name(), Some("Progress"), "a card below does not move it");
+
+    let mut s = Switcher::open(&r, true);
+    finish(&mut s);
+    assert!(s.drop_card("Progress"));
+    assert_eq!(s.focused_name(), Some("Speed Test"), "the next card takes its place");
+}
+
 /// A card whose app has ended is dropped where it stands, and the stack closes up.
 ///
 /// Not the kill slide: nothing was chosen, so there is nothing to animate. What
@@ -383,8 +401,8 @@ fn a_card_can_be_dropped_when_its_app_ends() {
     assert_eq!(s.phase(), Phase::Rest, "no animation to play");
     let names: Vec<&str> = s.cards.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["Progress", "Speed Test"]);
-    // The focus stayed on a card that still exists, and the slots were re-parked.
-    assert!(s.focused < s.cards.len());
+    // The focus stayed on the card it was on, and the slots were re-parked.
+    assert_eq!(s.focused_name(), Some("Progress"), "the focus follows its card");
     assert!(s.placed().iter().any(|p| p.pos_clamped == 0.0), "one is focused");
 
     // Something not in the stack is not an error, and the last one leaves it empty.
