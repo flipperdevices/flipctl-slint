@@ -135,6 +135,7 @@ item_h              = 12    # ui.js ITEM_H, plain simple-list row
 menu_line_h         = 20    # MenuLine.js H (14px icon + 3 + 3)
 menu_line_w         = 224   # MenuLine.js DEFAULT_W
 icon_pad            = 3     # MenuLine.js ICON_PAD
+menu_icon_w         = 14    # the menu icon's width, which the label starts past
 icon_text_gap       = 4     # MenuLine.js TEXT_GAP
 text_draw_y         = 3     # MenuLine.js TEXT_DRAW_Y, puts cap top at line y+6
 # Gap between a row's label and the short word about it that follows: the runtime a

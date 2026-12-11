@@ -386,6 +386,7 @@ mod demo {
     pub fn apply_menu(screen: &Root, menu: &'static Menu, net: &flipper_ui::net::Net) {
         let modems = modem_entries();
         let mut nth_modem = 0;
+        let scrolls = rows(menu).len() > flipper_ui::theme::count::LIST_VISIBLE_ROWS as usize;
         let items: Vec<ListItem> = rows(menu)
             .iter()
             .map(|r| {
@@ -405,6 +406,13 @@ mod demo {
                 };
                 let (chevrons, value) = chevrons_of(&status);
                 let (at_start, at_end) = row_ends(&r.stat);
+                let status = if chevrons == 0 {
+                    let room =
+                        flipper_ui::layout::menu_status_room(label(r), &tag, r.icon > 0, scrolls);
+                    flipper_ui::layout::menu_status(&status, room)
+                } else {
+                    status
+                };
                 ListItem {
                     label: label(r).into(),
                     tag: tag.as_str().into(),

@@ -56,3 +56,73 @@ pub fn soft_row_width() -> i32 {
     let n = FlipperKey::SOFT_ROW.len() as i32;
     n * metric::BUTTON_W + (n - 1) * metric::BUTTON_GAP
 }
+
+/// How wide a menu row's status may be before it runs into the label, or into the
+/// tag after it. MenuLine draws the status right-aligned whatever its length, so a
+/// long Wi-Fi network name drew over the label.
+///
+/// The label is measured in the wider of its two faces, so the status is cut the
+/// same way whether the row is selected or not and does not jump when it is.
+pub fn menu_status_room(label: &str, tag: &str, icon: bool, scrolls: bool) -> i32 {
+    use crate::font::{ROW, ROW_ACTIVE};
+    let width = if scrolls { metric::SELECTOR_W_SCROLL } else { metric::SELECTOR_W_FULL };
+    let label_x = if icon {
+        metric::ICON_PAD + metric::MENU_ICON_W + metric::ICON_TEXT_GAP
+    } else {
+        metric::ICON_PAD
+    };
+    let label_w = i32::from(ROW.text_width(label).max(ROW_ACTIVE.text_width(label)));
+    let mut used = label_x + label_w + metric::LABEL_TAG_GAP;
+    if !tag.is_empty() {
+        used += i32::from(ROW.text_width(tag)) + metric::LABEL_TAG_GAP;
+    }
+    width - metric::STATUS_PAD_R - used
+}
+
+/// A menu row's status cut to the room it has, ending in ".." when it had to.
+pub fn menu_status(status: &str, room: i32) -> String {
+    use crate::font::ROW;
+    if room <= 0 {
+        return String::new();
+    }
+    if i32::from(ROW.text_width(status)) <= room {
+        return status.to_string();
+    }
+    let tail = i32::from(ROW.text_width(".."));
+    let mut out = String::new();
+    for c in status.chars() {
+        out.push(c);
+        if i32::from(ROW.text_width(&out)) + tail > room {
+            out.pop();
+            break;
+        }
+    }
+    out.push_str("..");
+    out
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+    use crate::font::ROW;
+
+    #[test]
+    fn a_long_network_name_stops_short_of_the_label() {
+        let room = menu_status_room("Wi-Fi", "", true, false);
+        let cut = menu_status("WEST-WAREHOUSE-WIRELESS-WIFI-5G", room);
+        assert!(cut.ends_with(".."), "{cut}");
+        assert!(i32::from(ROW.text_width(&cut)) <= room, "{cut}");
+        assert_eq!(menu_status("Flipper Lab", room), "Flipper Lab");
+    }
+
+    #[test]
+    fn a_tag_takes_its_room_from_the_status() {
+        assert!(
+            menu_status_room("5G Modem", "USB 1", true, false)
+                < menu_status_room("5G Modem", "", true, false)
+        );
+        assert!(
+            menu_status_room("Wi-Fi", "", true, true) < menu_status_room("Wi-Fi", "", true, false)
+        );
+    }
+}

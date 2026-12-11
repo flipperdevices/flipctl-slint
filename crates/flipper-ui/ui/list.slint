@@ -247,7 +247,7 @@ component MenuLine inherits Rectangle {
     label_ref := Text {
         // A row with no icon starts where the icon would (Figma 6553:229485).
         x: root.icon > 0 || root.has_picture
-            ? FlipperTheme.icon_pad + 14px + FlipperTheme.icon_text_gap
+            ? FlipperTheme.icon_pad + FlipperTheme.menu_icon_w + FlipperTheme.icon_text_gap
             : FlipperTheme.icon_pad;
         y: root.active
             ? FlipperTheme.text_draw_y - 1px
