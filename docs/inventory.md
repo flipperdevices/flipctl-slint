@@ -526,12 +526,12 @@ anywhere on the device.
 
 `menuItems` has Boot Menu on the main menu, and the port added App Manager beside
 Apps. Both now sit under Settings: App Manager, then the boot menu as OS
-Profiles, then Update FlipperOS (was Update profile) and Reinstall FlipperOS (was
-Install FlipperOS). The boot menu's header reads OS Profiles when flipctl opens it;
+Profiles, then Update Flipper OS (was Update profile) and Reinstall Flipper OS (was
+Install Flipper OS). The boot menu's header reads OS Profiles when flipctl opens it;
 the standalone boot menu and its terminal read Select Profile. The manager's trail starts
 at Settings, and its switcher card puts Settings under it, so Close lands there.
 
-**Update FlipperOS updates every profile**, through `update-profile --every`. The
+**Update Flipper OS updates every profile**, through `update-profile --every`. The
 screen lists them in two groups by check-profile's word: Updated automatically
 (pristine, booted, customized) and Blocked (packages, system), which a forced update
 takes too as Changes dropped. Only a profile forced past its own changes keeps its old
@@ -937,7 +937,7 @@ Settings has a Debug Mode toggle, off by default, and the main menu shows Testin
 only while it is on. The prototype has neither. The value is saved as
 `debug_mode = true` in `~/.config/flipctl/settings.conf`, so it survives a reboot.
 
-Reinstall FlipperOS under Settings is hidden the same way, from 2026-11-26: it boots
+Reinstall Flipper OS under Settings is hidden the same way, from 2026-11-26: it boots
 the installer, which is not a row to come across by accident.
 
 ## The boot menu has no spinner and no takeover, 2026-11-27

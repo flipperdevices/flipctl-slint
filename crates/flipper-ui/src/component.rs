@@ -1,5 +1,5 @@
 //! The parts of the system outside the profiles: the boot menu, the recovery system
-//! and the MCU's firmware. The Update FlipperOS screen brings them up to date after
+//! and the MCU's firmware. The Update Flipper OS screen brings them up to date after
 //! the profiles, writing each where the installer does:
 //!
 //!   * the boot menu, `bootmenu-falcon.itb`, goes to the loader partition of the UFS,

@@ -488,7 +488,7 @@ mod demo {
         /// prototype routes all three into `onToggle`.
         Airplane,
         /// Flip debug mode, which shows Testing in the main menu and Reinstall
-        /// FlipperOS under Settings. Saved, so it survives a reboot.
+        /// Flipper OS under Settings. Saved, so it survives a reboot.
         DebugMode,
         /// The app list, which this binary discovers at startup rather than
         /// declaring in the table.
@@ -556,8 +556,8 @@ mod demo {
                 Detail::Disk => "Disk Info",
                 Detail::Battery => "Battery Info",
                 Detail::Modem => "5G Modem",
-                Detail::Update => "Reinstall FlipperOS",
-                Detail::Profile => "Update FlipperOS",
+                Detail::Update => "Reinstall Flipper OS",
+                Detail::Profile => "Update Flipper OS",
                 Detail::Revisions => "Software Revisions",
             }
         }
@@ -683,8 +683,8 @@ mod demo {
             Row { label: "System Info", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::System) },
             Row { label: "Disk Info", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Disk) },
             Row { label: "OS Profiles", icon: 0, frames: 1, stat: Stat::None, act: Act::Boot },
-            Row { label: "Update FlipperOS", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Profile) },
-            Row { label: "Reinstall FlipperOS", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Update) },
+            Row { label: "Update Flipper OS", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Profile) },
+            Row { label: "Reinstall Flipper OS", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Update) },
             Row { label: "Debug Mode", icon: 0, frames: 1, stat: Stat::DebugMode, act: Act::DebugMode },
             Row { label: "Reboot", icon: 0, frames: 1, stat: Stat::None, act: Act::Reboot },
             Row { label: "Shutdown", icon: 0, frames: 1, stat: Stat::None, act: Act::Shutdown },
@@ -1204,7 +1204,7 @@ mod detail {
         }
     }
 
-    /// The Update FlipperOS screen: what `update-profile --list --every` said about the
+    /// The Update Flipper OS screen: what `update-profile --list --every` said about the
     /// profiles, which channel and build are showing, and the run started from here.
     pub struct ProfileScreen {
         /// The update directory's id of the channel showing.

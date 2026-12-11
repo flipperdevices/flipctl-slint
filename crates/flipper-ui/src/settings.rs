@@ -25,7 +25,7 @@ fn debug_flag() -> &'static AtomicBool {
     })
 }
 
-/// Whether debug mode is on: Testing and Reinstall FlipperOS show only then.
+/// Whether debug mode is on: Testing and Reinstall Flipper OS show only then.
 pub fn debug_mode() -> bool {
     debug_flag().load(Ordering::Relaxed)
 }
