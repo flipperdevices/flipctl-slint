@@ -142,10 +142,19 @@ impl Resource {
                 root(&format!("{UAC2}{UAC2_CHECK}{GADGET_STOP}{SERIAL}{UAC2_HOLD}"), &[])
             }
             Resource::Hid => root(&format!("{HID}{GADGET_STOP}{SERIAL}{HID_HOLD}"), &[]),
-            Resource::BtHid => root(&format!("{BT_HID}{BT}{BT_NOTE}{BT_ON}"), &[]),
-            Resource::BtLe => {
-                root(&format!("{BT_LE}{BT}{BT_NOTE}{BT_LE_SHAPE}{BT_LE_SWITCH}{BT_ON}"), &[])
+            Resource::BtHid => {
+                // A bt-le release that failed left the radio LE-only
+                if std::path::Path::new(BT_LE_STATE).exists() {
+                    Resource::BtLe.release()?;
+                }
+                root(&format!("state={BT_HID_STATE}{BT}{BT_NOTE}{BT_ON}"), &[])
             }
+            Resource::BtLe => root(
+                &format!(
+                    "state={BT_LE_STATE}{BT}{BT_MGMT}{BT_NOTE}{BT_LE_SHAPE}{BT_LE_SWITCH}{BT_ON}"
+                ),
+                &[],
+            ),
             Resource::Usb(port) => root(&format!("{SOCKET}{USB_HOLD}"), &[port]),
             Resource::UsbipShare(port) => root(&format!("{SOCKET}{SHARE_HOLD}"), &[port]),
             Resource::UsbipAttach(host, busid) => root(ATTACH_HOLD, &[host, busid]),
@@ -159,8 +168,11 @@ impl Resource {
             Resource::Udc => root(&format!("{UDC}{UDC_RELEASE}{GADGET_START}"), &[]),
             Resource::Uac2 => root(&format!("{UAC2}{UAC2_RELEASE}{GADGET_START}"), &[]),
             Resource::Hid => root(&format!("{HID}{HID_RELEASE}{GADGET_START}"), &[]),
-            Resource::BtHid => root(&format!("{BT_HID}{BT}{BT_READ}{BT_BACK}"), &[]),
-            Resource::BtLe => root(&format!("{BT_LE}{BT}{BT_READ}{BT_BREDR_BACK}{BT_BACK}"), &[]),
+            Resource::BtHid => root(&format!("state={BT_HID_STATE}{BT}{BT_READ}{BT_BACK}"), &[]),
+            Resource::BtLe => root(
+                &format!("state={BT_LE_STATE}{BT}{BT_MGMT}{BT_READ}{BT_BREDR_BACK}{BT_BACK}"),
+                &[],
+            ),
             Resource::Usb(port) => root(USB_RELEASE, &[port]),
             Resource::UsbipShare(port) => root(SHARE_RELEASE, &[port]),
             Resource::UsbipAttach(host, busid) => root(ATTACH_RELEASE, &[host, busid]),
@@ -410,12 +422,8 @@ bt() { timeout 5 bluetoothctl "$@"; }
 "#;
 /// The state file of each claim: one radio, whichever of the two shapes is asked
 /// for, with scripts otherwise built of the same pieces.
-const BT_HID: &str = r#"
-state=/run/flipctl-bt-hid.state
-"#;
-const BT_LE: &str = r#"
-state=/run/flipctl-bt-le.state
-"#;
+const BT_HID_STATE: &str = "/run/flipctl-bt-hid.state";
+const BT_LE_STATE: &str = "/run/flipctl-bt-le.state";
 /// How the radio was (powered, pairable, blocked, whether the daemon was started
 /// for the claim, the adapter's name the app may change), noted once, on the
 /// first claim, with the adapter it is all read from in place.
@@ -452,39 +460,41 @@ const BT_READ: &str = r#"
 read -r powered pairable blocked started < $state
 "#;
 /// The radio's power, pairable, rfkill, name and daemon back as they were noted,
-/// each step done if it can be.
+/// each step done if it can be. A release that could not finish keeps the state
+/// and the daemon for the retry.
 const BT_BACK: &str = r#"
 [ "$pairable" = yes ] || bt pairable off >/dev/null
 [ "$powered" = yes ] || bt power off >/dev/null
 [ "$blocked" = 0 ] || rfkill block bluetooth
 [ ! -s $state.alias ] || bt system-alias "$(cat $state.alias)" >/dev/null
+[ -z "$failed" ] || { echo "$failed"; exit 1; }
 [ "$started" != 1 ] || systemctl stop bluetooth
 rm -f $state $state.alias $state.bredr
 exit 0
 "#;
-/// The radio's shape for the LE-only claim, read under script's pty (btmgmt only
-/// answers to a terminal) off hci0, the adapter bluetoothctl and the rest of the
-/// claim work on: yes when the settings run without br/edr, no when they run
-/// with it or the probe says nothing at all. The switch runs on no, the safe
-/// choice; the read-back after it fails on no.
+/// btmgmt on hci0, the adapter bluetoothctl and the rest of the claim work on,
+/// under script's pty: btmgmt only answers to a terminal. The radio's shape is
+/// le when the current settings run without br/edr, dual when they run with it,
+/// and nothing when the probe says nothing at all, as without btmgmt.
+const BT_MGMT: &str = r#"
+mgmt() { timeout 5 script -qec "btmgmt --index 0 $*" /dev/null 2>/dev/null; }
+shape() {
+    case $(mgmt info) in
+        *"current settings:"*br/edr*) echo dual ;;
+        *"current settings:"*)        echo le ;;
+    esac
+}
+"#;
+/// Whether BR/EDR was on, for the release to put back: off only when the radio
+/// answers LE-only, so a silent probe counts as the common dual-mode shape. The
+/// tools are checked here, on the hold: a release without them fails only if it
+/// has BR/EDR to put back.
 const BT_LE_SHAPE: &str = r#"
 command -v script >/dev/null || { echo "no script"; exit 1; }
 command -v btmgmt >/dev/null || { echo "no btmgmt"; exit 1; }
-le_only() {
-    case $(timeout 5 script -qec 'btmgmt --index 0 info' /dev/null 2>/dev/null) in
-        *"current settings:"*br/edr*) echo no ;;
-        *"current settings:"*)        echo yes ;;
-        *)                            echo no ;;
-    esac
-}
-shape=$(le_only)
-# Whether BR/EDR was on, for the release to put back: LE-only already when the
-# probe says so, and the common dual-mode shape when the probe said nothing.
+shape=$(shape)
 if [ ! -e $state.bredr ]; then
-    case "$shape" in
-        yes) echo no > $state.bredr ;;
-        *)   echo yes > $state.bredr ;;
-    esac
+    if [ "$shape" = le ]; then echo no; else echo yes; fi > $state.bredr
 fi
 "#;
 /// LE-only without stopping the daemon, unless the radio answers LE-only already.
@@ -492,29 +502,25 @@ fi
 /// management socket, and the shape read back: a flip that did not take would
 /// lend a dual-mode radio, the pairing problem this claim exists to prevent.
 const BT_LE_SWITCH: &str = r#"
-[ "$shape" = yes ] || {
+[ "$shape" = le ] || {
     bt power off >/dev/null
-    timeout 5 script -qec 'btmgmt --index 0 bredr off' /dev/null >/dev/null 2>&1 || true
-    [ "$(le_only)" = yes ] || { echo "Bluetooth would not go LE-only"; exit 1; }
+    mgmt bredr off >/dev/null
+    [ "$(shape)" = le ] || { echo "Bluetooth would not go LE-only"; exit 1; }
 }
 "#;
 /// BR/EDR and ssp back on when BR/EDR was on. Both live in the kernel, so the
 /// release mirrors the hold: the radio is powered down over BlueZ, both are
 /// switched on over the management socket, and the radio is powered again if
 /// it was on. ssp would otherwise wait for bluetoothd's next start. A flip that
-/// did not take fails the release and keeps the state for the retry.
+/// did not take fails the release once the rest is put back.
 const BT_BREDR_BACK: &str = r#"
+failed=
 if [ "$(cat $state.bredr 2>/dev/null)" = yes ]; then
-    command -v script >/dev/null || { echo "no script"; exit 1; }
-    command -v btmgmt >/dev/null || { echo "no btmgmt"; exit 1; }
     bt power off >/dev/null
-    timeout 5 script -qec 'btmgmt --index 0 bredr on' /dev/null >/dev/null 2>&1 || true
-    timeout 5 script -qec 'btmgmt --index 0 ssp on' /dev/null >/dev/null 2>&1 || true
-    case $(timeout 5 script -qec 'btmgmt --index 0 info' /dev/null 2>/dev/null) in
-        *"current settings:"*br/edr*) ;;
-        *) { echo "Bluetooth would not take BR/EDR back"; exit 1; } ;;
-    esac
-    [ "$powered" = yes ] && bt power on >/dev/null
+    mgmt bredr on >/dev/null
+    mgmt ssp on >/dev/null
+    [ "$(shape)" = dual ] || failed="Bluetooth would not take BR/EDR back"
+    [ "$powered" != yes ] || bt power on >/dev/null
 fi
 "#;
 /// Before the boot gadget stops: the kernel has the function.
@@ -723,10 +729,10 @@ pub fn recover() {
         {
             left.push(Resource::Uac2);
         }
-        if std::path::Path::new("/run/flipctl-bt-hid.state").exists() {
+        if std::path::Path::new(BT_HID_STATE).exists() {
             left.push(Resource::BtHid);
         }
-        if std::path::Path::new("/run/flipctl-bt-le.state").exists() {
+        if std::path::Path::new(BT_LE_STATE).exists() {
             left.push(Resource::BtLe);
         }
         if std::path::Path::new("/run/flipctl-hid.unit").exists()
