@@ -234,7 +234,11 @@ pub fn channel_label(id: &str) -> String {
 /// An offer's channel as the panel shows it: a directory channel by its label, a
 /// build server branch as it is.
 pub fn branch_label(branch: &str) -> String {
-    if CHANNEL_ORDER.contains(&branch) { channel_label(branch) } else { branch.to_string() }
+    if CHANNEL_ORDER.contains(&branch) {
+        channel_label(branch)
+    } else {
+        branch.to_string()
+    }
 }
 
 /// Every channel of the directory, in the installer's order.
