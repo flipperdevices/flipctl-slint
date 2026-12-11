@@ -18,7 +18,8 @@
 //! | `wifi-monitor` | the onboard Wi-Fi in monitor mode, moved into the asking process's own network namespace, where it tunes and captures without root | a managed interface, which NetworkManager takes up again |
 //! | `udc` | the device side of the main USB-C, as /dev/raw-gadget | the boot gadget, started again |
 //! | `uac2` | the same port as a USB sound card, 48 kHz stereo both ways, its ALSA card `UAC2Gadget` | the boot gadget, started again |
-//! | `bt-hid` | the Bluetooth radio, powered and pairable, for an app to be a Bluetooth keyboard through BlueZ | powered, pairable, blocked and named as found |
+//! | `bt-hid` | the Bluetooth radio, dual-mode (BR/EDR and LE), powered and pairable, for an app to be a Bluetooth keyboard through BlueZ | powered, pairable, blocked and named as found |
+//! | `bt-le` | the Bluetooth radio, LE-only, powered and pairable, for an app that serves a Bluetooth LE peripheral | powered, pairable, blocked and named as found; BR/EDR on again if it was on |
 //! | `hid` | the same port as a keyboard, a mouse with a wheel and media keys, reports 1, 2 and 3 on the `/dev/hidgN` named in `/run/flipctl-hid.dev` | the boot gadget, started again |
 //! | `usb/<port>` | the usbfs node of a device in a socket, e.g. `usb/1-1.2` | the device, re-enumerated onto its own driver |
 //! | `usbip-share/<port>` | a device in a socket, served by USB/IP on port 3240 | the device to its own driver; usbipd stopped if we started it |
@@ -56,8 +57,12 @@ enum Resource {
     Uac2,
     /// The device port as a keyboard, a mouse and media keys.
     Hid,
-    /// The Bluetooth radio, on and pairable.
+    /// The Bluetooth radio, dual-mode, on and pairable.
     BtHid,
+    /// The Bluetooth radio, LE-only, on and pairable, for an app that serves a
+    /// Bluetooth LE peripheral: with BR/EDR on, a central's pairing can start the
+    /// classic half before the LE one.
+    BtLe,
     /// A device in a socket, by its place on the USB tree.
     Usb(String),
     /// A device in a socket, served to the network by USB/IP.
@@ -82,6 +87,7 @@ impl Resource {
             "uac2" => Some(Resource::Uac2),
             "hid" => Some(Resource::Hid),
             "bt-hid" => Some(Resource::BtHid),
+            "bt-le" => Some(Resource::BtLe),
             _ => port("usb/")
                 .map(Resource::Usb)
                 .or_else(|| port("usbip-share/").map(Resource::UsbipShare)),
@@ -96,6 +102,7 @@ impl Resource {
             Resource::Uac2 => "uac2".into(),
             Resource::Hid => "hid".into(),
             Resource::BtHid => "bt-hid".into(),
+            Resource::BtLe => "bt-le".into(),
             Resource::Usb(port) => format!("usb/{port}"),
             Resource::UsbipShare(port) => format!("usbip-share/{port}"),
             Resource::UsbipAttach(host, busid) => format!("usbip-attach/{host}/{busid}"),
@@ -107,6 +114,8 @@ impl Resource {
         match self {
             Resource::Uac2 | Resource::Hid => Resource::Udc.name(),
             Resource::WifiMonitor(_) => MT7921.into(),
+            // One radio, whichever of the two shapes is asked for.
+            Resource::BtHid | Resource::BtLe => "bt".into(),
             _ => self.name(),
         }
     }
@@ -115,7 +124,7 @@ impl Resource {
         match self {
             Resource::Mt7921 | Resource::WifiMonitor(_) => "the Wi-Fi chip is in use",
             Resource::Udc | Resource::Uac2 | Resource::Hid => "the USB-C device port is in use",
-            Resource::BtHid => "Bluetooth is lent out already",
+            Resource::BtHid | Resource::BtLe => "Bluetooth is lent out already",
             Resource::Usb(_) => "that USB device is in use",
             Resource::UsbipShare(_) => "that USB device is shared already",
             Resource::UsbipAttach(..) => "that remote device is attached already",
@@ -133,7 +142,19 @@ impl Resource {
                 root(&format!("{UAC2}{UAC2_CHECK}{GADGET_STOP}{SERIAL}{UAC2_HOLD}"), &[])
             }
             Resource::Hid => root(&format!("{HID}{GADGET_STOP}{SERIAL}{HID_HOLD}"), &[]),
-            Resource::BtHid => root(BT_HID_HOLD, &[]),
+            Resource::BtHid => {
+                // A bt-le release that failed left the radio LE-only
+                if std::path::Path::new(BT_LE_STATE).exists() {
+                    Resource::BtLe.release()?;
+                }
+                root(&format!("state={BT_HID_STATE}{BT}{BT_NOTE}{BT_ON}"), &[])
+            }
+            Resource::BtLe => root(
+                &format!(
+                    "state={BT_LE_STATE}{BT}{BT_MGMT}{BT_NOTE}{BT_LE_SHAPE}{BT_LE_SWITCH}{BT_ON}"
+                ),
+                &[],
+            ),
             Resource::Usb(port) => root(&format!("{SOCKET}{USB_HOLD}"), &[port]),
             Resource::UsbipShare(port) => root(&format!("{SOCKET}{SHARE_HOLD}"), &[port]),
             Resource::UsbipAttach(host, busid) => root(ATTACH_HOLD, &[host, busid]),
@@ -147,7 +168,11 @@ impl Resource {
             Resource::Udc => root(&format!("{UDC}{UDC_RELEASE}{GADGET_START}"), &[]),
             Resource::Uac2 => root(&format!("{UAC2}{UAC2_RELEASE}{GADGET_START}"), &[]),
             Resource::Hid => root(&format!("{HID}{HID_RELEASE}{GADGET_START}"), &[]),
-            Resource::BtHid => root(BT_HID_RELEASE, &[]),
+            Resource::BtHid => root(&format!("state={BT_HID_STATE}{BT}{BT_READ}{BT_BACK}"), &[]),
+            Resource::BtLe => root(
+                &format!("state={BT_LE_STATE}{BT}{BT_MGMT}{BT_READ}{BT_BREDR_BACK}{BT_BACK}"),
+                &[],
+            ),
             Resource::Usb(port) => root(USB_RELEASE, &[port]),
             Resource::UsbipShare(port) => root(SHARE_RELEASE, &[port]),
             Resource::UsbipAttach(host, busid) => root(ATTACH_RELEASE, &[host, busid]),
@@ -391,15 +416,18 @@ if [ -d $G ]; then
 fi
 [ -e $STATE ] || exit 0
 "#;
-/// The Bluetooth radio, unblocked, powered and pairable, for an app that registers
-/// itself with BlueZ as a HID device, with bluetoothd started if it was not running.
-/// The app may rename the adapter; its name is noted too and given back.
-/// How each was is noted first, once, and put back on release, so a radio that was
-/// off goes off again. bluetoothctl waits forever for a daemon that is not there, so
-/// every call to it has a time limit.
-const BT_HID_HOLD: &str = r#"
-state=/run/flipctl-bt-hid.state
+/// bluetoothctl with a time limit: it waits forever for a daemon that is not there.
+const BT: &str = r#"
 bt() { timeout 5 bluetoothctl "$@"; }
+"#;
+/// The state file of each claim: one radio, whichever of the two shapes is asked
+/// for, with scripts otherwise built of the same pieces.
+const BT_HID_STATE: &str = "/run/flipctl-bt-hid.state";
+const BT_LE_STATE: &str = "/run/flipctl-bt-le.state";
+/// How the radio was (powered, pairable, blocked, whether the daemon was started
+/// for the claim, the adapter's name the app may change), noted once, on the
+/// first claim, with the adapter it is all read from in place.
+const BT_NOTE: &str = r#"
 if [ ! -e $state ]; then
     started=0
     systemctl is-active -q bluetooth || { systemctl start bluetooth && started=1; }
@@ -412,6 +440,9 @@ if [ ! -e $state ]; then
     echo "$shown" | sed -n 's/^[[:space:]]*Alias: //p' | head -n1 > $state.alias
 fi
 [ -d /sys/class/bluetooth/hci0 ] || { echo "no Bluetooth adapter"; exit 1; }
+"#;
+/// The radio on and pairable, which is what both claims lend.
+const BT_ON: &str = r#"
 rfkill unblock bluetooth
 # A radio just unblocked refuses power for a moment
 i=0
@@ -423,18 +454,74 @@ done
 bt pairable on >/dev/null
 exit 0
 "#;
-const BT_HID_RELEASE: &str = r#"
-state=/run/flipctl-bt-hid.state
-bt() { timeout 5 bluetoothctl "$@"; }
+/// What a release works from: nothing to do without a hold.
+const BT_READ: &str = r#"
 [ -e $state ] || exit 0
 read -r powered pairable blocked started < $state
+"#;
+/// The radio's power, pairable, rfkill, name and daemon back as they were noted,
+/// each step done if it can be. A release that could not finish keeps the state
+/// and the daemon for the retry.
+const BT_BACK: &str = r#"
 [ "$pairable" = yes ] || bt pairable off >/dev/null
 [ "$powered" = yes ] || bt power off >/dev/null
 [ "$blocked" = 0 ] || rfkill block bluetooth
 [ ! -s $state.alias ] || bt system-alias "$(cat $state.alias)" >/dev/null
+[ -z "$failed" ] || { echo "$failed"; exit 1; }
 [ "$started" != 1 ] || systemctl stop bluetooth
-rm -f $state $state.alias
+rm -f $state $state.alias $state.bredr
 exit 0
+"#;
+/// btmgmt on hci0, the adapter bluetoothctl and the rest of the claim work on,
+/// under script's pty: btmgmt only answers to a terminal. The radio's shape is
+/// le when the current settings run without br/edr, dual when they run with it,
+/// and nothing when the probe says nothing at all, as without btmgmt.
+const BT_MGMT: &str = r#"
+mgmt() { timeout 5 script -qec "btmgmt --index 0 $*" /dev/null 2>/dev/null; }
+shape() {
+    case $(mgmt info) in
+        *"current settings:"*br/edr*) echo dual ;;
+        *"current settings:"*)        echo le ;;
+    esac
+}
+"#;
+/// Whether BR/EDR was on, for the release to put back: off only when the radio
+/// answers LE-only, so a silent probe counts as the common dual-mode shape. The
+/// tools are checked here, on the hold: a release without them fails only if it
+/// has BR/EDR to put back.
+const BT_LE_SHAPE: &str = r#"
+command -v script >/dev/null || { echo "no script"; exit 1; }
+command -v btmgmt >/dev/null || { echo "no btmgmt"; exit 1; }
+shape=$(shape)
+if [ ! -e $state.bredr ]; then
+    if [ "$shape" = le ]; then echo no; else echo yes; fi > $state.bredr
+fi
+"#;
+/// LE-only without stopping the daemon, unless the radio answers LE-only already.
+/// With the adapter powered down over BlueZ, BR/EDR is flipped off on the
+/// management socket, and the shape read back: a flip that did not take would
+/// lend a dual-mode radio, the pairing problem this claim exists to prevent.
+const BT_LE_SWITCH: &str = r#"
+[ "$shape" = le ] || {
+    bt power off >/dev/null
+    mgmt bredr off >/dev/null
+    [ "$(shape)" = le ] || { echo "Bluetooth would not go LE-only"; exit 1; }
+}
+"#;
+/// BR/EDR and ssp back on when BR/EDR was on. Both live in the kernel, so the
+/// release mirrors the hold: the radio is powered down over BlueZ, both are
+/// switched on over the management socket, and the radio is powered again if
+/// it was on. ssp would otherwise wait for bluetoothd's next start. A flip that
+/// did not take fails the release once the rest is put back.
+const BT_BREDR_BACK: &str = r#"
+failed=
+if [ "$(cat $state.bredr 2>/dev/null)" = yes ]; then
+    bt power off >/dev/null
+    mgmt bredr on >/dev/null
+    mgmt ssp on >/dev/null
+    [ "$(shape)" = dual ] || failed="Bluetooth would not take BR/EDR back"
+    [ "$powered" != yes ] || bt power on >/dev/null
+fi
 "#;
 /// Before the boot gadget stops: the kernel has the function.
 const UAC2_CHECK: &str = r#"
@@ -624,46 +711,51 @@ fn user_name() -> Option<String> {
     Some(unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }.to_string_lossy().into_owned())
 }
 
-/// Give back what a previous flipctl left held, on a thread of its own.
+/// Give back what a previous flipctl left held, on a thread of its own. Each is
+/// out until it is back, so a claim cannot race its release.
 pub fn recover() {
-    std::thread::spawn(|| {
-        let mut left = Vec::new();
-        if std::path::Path::new("/run/udev/rules.d/79-flipctl-mt7921.rules").exists() {
-            left.push(Resource::Mt7921);
-        }
-        if std::path::Path::new("/run/flipctl-wifi-monitor.state").exists() {
-            left.push(Resource::WifiMonitor(0));
-        }
-        if std::path::Path::new("/run/flipctl-udc.unit").exists() {
-            left.push(Resource::Udc);
-        }
-        if std::path::Path::new("/run/flipctl-uac2.unit").exists()
-            || std::path::Path::new("/sys/kernel/config/usb_gadget/flipctl-uac2").exists()
+    let mut left = Vec::new();
+    if std::path::Path::new("/run/udev/rules.d/79-flipctl-mt7921.rules").exists() {
+        left.push(Resource::Mt7921);
+    }
+    if std::path::Path::new("/run/flipctl-wifi-monitor.state").exists() {
+        left.push(Resource::WifiMonitor(0));
+    }
+    if std::path::Path::new("/run/flipctl-udc.unit").exists() {
+        left.push(Resource::Udc);
+    }
+    if std::path::Path::new("/run/flipctl-uac2.unit").exists()
+        || std::path::Path::new("/sys/kernel/config/usb_gadget/flipctl-uac2").exists()
+    {
+        left.push(Resource::Uac2);
+    }
+    if std::path::Path::new(BT_HID_STATE).exists() {
+        left.push(Resource::BtHid);
+    }
+    if std::path::Path::new(BT_LE_STATE).exists() {
+        left.push(Resource::BtLe);
+    }
+    if std::path::Path::new("/run/flipctl-hid.unit").exists()
+        || std::path::Path::new("/sys/kernel/config/usb_gadget/flipctl-hid").exists()
+    {
+        left.push(Resource::Hid);
+    }
+    for entry in std::fs::read_dir("/run").into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(port) = name.strip_prefix("flipctl-usb-").and_then(|n| n.strip_suffix(".node"))
         {
-            left.push(Resource::Uac2);
-        }
-        if std::path::Path::new("/run/flipctl-bt-hid.state").exists() {
-            left.push(Resource::BtHid);
-        }
-        if std::path::Path::new("/run/flipctl-hid.unit").exists()
-            || std::path::Path::new("/sys/kernel/config/usb_gadget/flipctl-hid").exists()
-        {
-            left.push(Resource::Hid);
-        }
-        for entry in std::fs::read_dir("/run").into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(port) =
-                name.strip_prefix("flipctl-usb-").and_then(|n| n.strip_suffix(".node"))
-            {
-                left.extend(Resource::parse(&format!("usb/{port}")));
-            } else if let Some(port) = name.strip_prefix("flipctl-usbip-share-") {
-                left.extend(Resource::parse(&format!("usbip-share/{port}")));
-            } else if let Some(pair) = name.strip_prefix("flipctl-usbip-attach-") {
-                if let Some((host, busid)) = pair.split_once('+') {
-                    left.extend(Resource::parse(&format!("usbip-attach/{host}/{busid}")));
-                }
+            left.extend(Resource::parse(&format!("usb/{port}")));
+        } else if let Some(port) = name.strip_prefix("flipctl-usbip-share-") {
+            left.extend(Resource::parse(&format!("usbip-share/{port}")));
+        } else if let Some(pair) = name.strip_prefix("flipctl-usbip-attach-") {
+            if let Some((host, busid)) = pair.split_once('+') {
+                left.extend(Resource::parse(&format!("usbip-attach/{host}/{busid}")));
             }
         }
+    }
+    let locks: BTreeSet<String> = left.iter().map(Resource::lock).collect();
+    OUT.lock().unwrap().extend(locks.iter().cloned());
+    std::thread::spawn(move || {
         for resource in left {
             let name = resource.name();
             crate::logline!("claim          {name} left held, giving it back");
@@ -671,6 +763,7 @@ pub fn recover() {
                 crate::logline!("claim          {name} release: {e}");
             }
         }
+        OUT.lock().unwrap().retain(|lock| !locks.contains(lock));
     });
 }
 
@@ -840,6 +933,9 @@ mod tests {
         assert_eq!(Resource::parse("hid"), Some(Resource::Hid));
         assert_eq!(Resource::Hid.lock(), Resource::Udc.lock(), "one port");
         assert_eq!(Resource::parse("bt-hid"), Some(Resource::BtHid));
+        assert_eq!(Resource::parse("bt-le"), Some(Resource::BtLe));
+        assert_eq!(Resource::BtHid.lock(), Resource::BtLe.lock(), "one radio");
+        assert_eq!(Resource::BtLe.name(), "bt-le");
         assert_eq!(Resource::parse("usb"), None);
         assert_eq!(
             Resource::parse("usbip-share/1-1.2"),
