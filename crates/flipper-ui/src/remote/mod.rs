@@ -620,7 +620,7 @@ fn apps_json() -> String {
     }
     out.push(']');
     if let Err(why) = &offered {
-        out.push_str(&format!(",\"error\":\"{}\"", escape(why)));
+        out.push_str(&format!(",\"error\":\"{}\"", escape(&why.long())));
     }
     out.push('}');
     out

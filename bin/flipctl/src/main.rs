@@ -4351,11 +4351,15 @@ fn apply_manager(
     // not on. On Install there is nothing left to switch to, so the word changes
     // job: it moves to the last slot and becomes the action, the same one Ok does
     // on the selected row. Which list you are on is the trail's business, above.
-    let buttons: Vec<String> =
-        if install { ["", "", "", "", "Install"] } else { ["", "", "", "Install", "View"] }
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+    // A notice in place of the list, offline or still looking, has nothing to install.
+    let buttons: Vec<String> = match (install, pickable) {
+        (true, true) => ["", "", "", "", "Install"],
+        (true, false) => ["", "", "", "", ""],
+        (false, _) => ["", "", "", "Install", "View"],
+    }
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     let tab = if install { "Install" } else { "View" };
     apply_app_list(
         screen,
@@ -4763,7 +4767,7 @@ fn png(
         if name == "manager-install" {
             let (offers, pickable) = match flipper_ui::catalogue::fetch_index() {
                 Ok(offers) => (offer_labels(&offers, &flipper_ui::bundle::roots()), true),
-                Err(e) => (offer_notice(&e), false),
+                Err(e) => (offer_notice(&e.short()), false),
             };
             // Scrolled far enough to show the selected row, so a list longer than the
             // screen can be checked past its first page.
@@ -5216,7 +5220,11 @@ fn panel(
         /// Nobody has opened the tab yet.
         Closed,
         /// A thread is fetching the index.
-        Opening(std::sync::mpsc::Receiver<Result<Vec<flipper_ui::catalogue::Listing>, String>>),
+        Opening(
+            std::sync::mpsc::Receiver<
+                Result<Vec<flipper_ui::catalogue::Listing>, flipper_ui::catalogue::Unavailable>,
+            >,
+        ),
         /// What is on offer.
         Open(Vec<flipper_ui::catalogue::Listing>),
         /// Asked, and the answer was no. Why is on the notice row that replaced the
@@ -6801,8 +6809,8 @@ fn panel(
                     mgr_dirty = true;
                 }
                 Ok(Err(e)) => {
-                    eprintln!("apps           catalogue: {e}");
-                    mgr_offers = offer_notice(&e);
+                    eprintln!("apps           catalogue: {e:?}");
+                    mgr_offers = offer_notice(&e.short());
                     mgr_pickable = false;
                     shop = Shop::Shut;
                     mgr_dirty = true;

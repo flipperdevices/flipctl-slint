@@ -92,6 +92,12 @@ fn read_general() -> Option<(Connectivity, bool, bool)> {
     parse_general(&output(&["nmcli", "-t", "-f", "CONNECTIVITY,WIFI,WWAN", "general"])?)
 }
 
+/// What NetworkManager last found the Internet to be, read now. Spawns nmcli, so
+/// never from the render loop.
+pub fn connectivity() -> Connectivity {
+    read_general().map_or(Connectivity::Unknown, |(c, _, _)| c)
+}
+
 fn parse_general(s: &str) -> Option<(Connectivity, bool, bool)> {
     let mut fields = s.lines().next()?.split(':');
     let connectivity = Connectivity::parse(fields.next()?);
