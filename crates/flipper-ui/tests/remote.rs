@@ -251,3 +251,47 @@ fn a_second_viewer_also_gets_a_whole_frame() {
         "both viewers must receive a complete screen"
     );
 }
+
+fn post(addr: std::net::SocketAddr, path: &str, body: &str) -> String {
+    let (status, reply) = request(
+        addr,
+        &format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}", body.len()),
+    );
+    assert!(status.contains("200"), "{path} status: {status}");
+    String::from_utf8_lossy(&reply).into_owned()
+}
+
+/// The System Update page, its idle run, and the requests it may not make.
+#[test]
+fn the_update_page_starts_nothing_it_was_not_offered() {
+    let view = view();
+    let addr = view.addr();
+
+    let (status, body) = request(addr, "GET /update HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(status.contains("200"), "page status: {status}");
+    assert!(String::from_utf8_lossy(&body).contains("Update Flipper OS"));
+
+    let (_, body) = request(addr, "GET /update/job.json HTTP/1.1\r\nHost: x\r\n\r\n");
+    let job = String::from_utf8_lossy(&body);
+    assert!(job.contains("\"kind\":\"\"") && job.contains("\"running\":false"), "{job}");
+
+    // Nothing was read, so nothing can be started, and a reinstall names nothing
+    // the server offered.
+    let said = post(addr, "/update/run", r#"{"build":"1235"}"#);
+    assert!(said.contains("\"ok\":false"), "{said}");
+    let said = post(addr, "/update/rollback", "{}");
+    assert!(said.contains("\"ok\":false"), "{said}");
+    let said = post(addr, "/update/reinstall", r#"{"url":"http://example.invalid/x.itb"}"#);
+    assert!(said.contains("\"ok\":false"), "{said}");
+}
+
+#[test]
+fn the_update_page_hands_debug_mode_to_the_loop() {
+    let view = view();
+    let addr = view.addr();
+    assert_eq!(view.take_debug(), None);
+    let said = post(addr, "/update/debug", r#"{"on":"true"}"#);
+    assert!(said.contains("\"ok\":true"), "{said}");
+    assert_eq!(view.take_debug(), Some(true));
+    assert_eq!(view.take_debug(), None, "taking it clears it");
+}

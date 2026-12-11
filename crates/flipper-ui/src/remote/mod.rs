@@ -25,6 +25,8 @@ use crate::pixel::Rect;
 use crate::platform::{Frame, FrameSink, InputSource};
 use crate::{FlipperKey, KeyEvent};
 
+mod sysupdate;
+
 /// Frames per second the stream is allowed to push.
 ///
 /// 30 rather than 10, because the cap quantises how long a state is visible: a
@@ -123,6 +125,8 @@ struct Shared {
     /// that has just been deleted from underneath it. It clears this when it has
     /// looked again.
     apps_changed: AtomicBool,
+    /// The System Update page's readings and the run it started.
+    updates: sysupdate::Updates,
 }
 
 #[derive(Clone)]
@@ -167,6 +171,7 @@ impl RemoteView {
             running: Mutex::new(Vec::new()),
             launch: Mutex::new(None),
             apps_changed: AtomicBool::new(false),
+            updates: sysupdate::Updates::default(),
         });
         let (tx, events) = mpsc::channel();
 
@@ -201,6 +206,12 @@ impl RemoteView {
     /// once per pass forever after.
     pub fn take_apps_changed(&self) -> bool {
         self.shared.apps_changed.swap(false, Ordering::Relaxed)
+    }
+
+    /// Debug Mode as the page set it, if it has since this was asked. Taking it
+    /// clears it; the loop turns it, since that changes rows in its menus.
+    pub fn take_debug(&self) -> Option<bool> {
+        self.shared.updates.take_debug()
     }
 
     pub fn addr(&self) -> std::net::SocketAddr {
@@ -332,6 +343,7 @@ fn serve(
     let device_page = include_str!("page.html");
     let compare_page = include_str!("compare.html");
     let apps_page = include_str!("apps.html");
+    let update_page = include_str!("update.html");
 
     match (method.as_str(), path) {
         // The panel in its device photo is the default view; the side-by-side
@@ -382,6 +394,79 @@ fn serve(
                 Some(png) => write_cached(&mut stream, "image/png", &png, 0),
                 None => write_response(&mut stream, "404 Not Found", "text/plain", b"no icon"),
             }
+        }
+        ("GET", "/update") | ("GET", "/update.html") => write_response(
+            &mut stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            update_page.as_bytes(),
+        ),
+        // What an update would do, and the installer builds. Each a few seconds of
+        // tools and servers, taken on this connection's thread as apps.json is.
+        ("GET", "/update/profiles.json") => {
+            let channel =
+                target.split_once("?channel=").and_then(|(_, c)| crate::ipc::percent_decode(c));
+            let body = shared.updates.profiles_json(channel.as_deref());
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            )
+        }
+        ("GET", "/update/reinstall.json") => {
+            let body = shared.updates.reinstall_json();
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            )
+        }
+        ("GET", "/update/job.json") => {
+            let body = shared.updates.job_json();
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            )
+        }
+        // Started here and reported through job.json: a run is minutes, and a page
+        // that reloads in the middle has to find it again.
+        ("POST", "/update/run")
+        | ("POST", "/update/rollback")
+        | ("POST", "/update/reinstall")
+        | ("POST", "/update/debug") => {
+            let mut body = vec![0; content_length.min(MAX_ACTION_BODY)];
+            reader.read_exact(&mut body)?;
+            let said = String::from_utf8_lossy(&body);
+            let updates = &shared.updates;
+            let done = match path {
+                "/update/run" => match field(&said, "build").filter(|b| !b.is_empty()) {
+                    Some(b) => match b.parse() {
+                        Ok(n) => updates.start_update(Some(n)),
+                        Err(_) => Err("no such build".into()),
+                    },
+                    None => updates.start_update(None),
+                },
+                "/update/rollback" => updates.start_rollback(),
+                "/update/reinstall" => match field(&said, "url") {
+                    Some(url) => updates.start_reinstall(&url),
+                    None => Err("no build was named".into()),
+                },
+                _ => match field(&said, "on").as_deref() {
+                    Some("true") => updates.set_debug(true),
+                    Some("false") => updates.set_debug(false),
+                    _ => Err("say on or off".into()),
+                },
+            };
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                answer(&done).as_bytes(),
+            )
         }
         ("GET", "/diff") | ("GET", "/compare") => write_response(
             &mut stream,
@@ -437,15 +522,11 @@ fn serve(
                 ("/apps/run", _, Some(want)) => run_one(shared, &want),
                 _ => Err("no app was named".into()),
             };
-            let answer = match &done {
-                Ok(said) => format!("{{\"ok\":true,\"said\":\"{}\"}}", escape(said)),
-                Err(why) => format!("{{\"ok\":false,\"said\":\"{}\"}}", escape(why)),
-            };
             write_response(
                 &mut stream,
                 "200 OK",
                 "application/json; charset=utf-8",
-                answer.as_bytes(),
+                answer(&done).as_bytes(),
             )
         }
         ("POST", "/input") => {
@@ -642,6 +723,16 @@ fn field(body: &str, key: &str) -> Option<String> {
             c => out.push(c),
         }
     }
+}
+
+/// What a POST that asked for something answers: whether it was done, and what to
+/// say about it either way.
+fn answer(done: &Result<String, String>) -> String {
+    let (ok, said) = match done {
+        Ok(said) => (true, said),
+        Err(why) => (false, why),
+    };
+    format!("{{\"ok\":{ok},\"said\":\"{}\"}}", escape(said))
 }
 
 /// A string as the body of a JSON string, without its quotes.

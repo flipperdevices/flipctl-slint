@@ -6038,35 +6038,40 @@ fn panel(
         }};
     }
 
+    // Turn Debug Mode, which adds or drops rows above its own and in the main menu, so
+    // each level of the stack, the open one included, is pointed back at the row it
+    // had selected. The Debug Mode row and the System Update page both come here.
+    macro_rules! set_debug {
+        ($on:expr) => {{
+            let on: bool = $on;
+            let top = stack.last_mut().unwrap();
+            (top.1, top.2) = (selected, scroll);
+            let held: Vec<_> = stack
+                .iter()
+                .map(|(menu, sel, _)| demo::rows(menu).get(*sel as usize).copied())
+                .collect();
+            flipper_ui::settings::set_debug_mode(on);
+            eprintln!("settings       debug mode {}", if on { "on" } else { "off" });
+            for ((menu, sel, scroll), row) in stack.iter_mut().zip(held) {
+                let Some(row) = row else { continue };
+                if let Some(at) = demo::rows(menu).iter().position(|r| std::ptr::eq(*r, row)) {
+                    let moved = at as i32 - *sel;
+                    *sel += moved;
+                    *scroll = (*scroll + moved).max(0);
+                }
+            }
+            (_, selected, scroll) = *stack.last().unwrap();
+            demo::apply_menu(&screen, stack.last().unwrap().0, &net_now);
+        }};
+    }
+
     // Flip a toggle row. Debug Mode adds or drops rows above it and in the main menu,
     // so each level of the stack, the open one included, is pointed back at the row
     // it had selected.
     macro_rules! toggle {
         ($row:expr) => {{
             match $row.act {
-                demo::Act::DebugMode => {
-                    let top = stack.last_mut().unwrap();
-                    (top.1, top.2) = (selected, scroll);
-                    let held: Vec<_> = stack
-                        .iter()
-                        .map(|(menu, sel, _)| demo::rows(menu).get(*sel as usize).copied())
-                        .collect();
-                    let on = !flipper_ui::settings::debug_mode();
-                    flipper_ui::settings::set_debug_mode(on);
-                    eprintln!("settings       debug mode {}", if on { "on" } else { "off" });
-                    for ((menu, sel, scroll), row) in stack.iter_mut().zip(held) {
-                        let Some(row) = row else { continue };
-                        if let Some(at) =
-                            demo::rows(menu).iter().position(|r| std::ptr::eq(*r, row))
-                        {
-                            let moved = at as i32 - *sel;
-                            *sel += moved;
-                            *scroll = (*scroll + moved).max(0);
-                        }
-                    }
-                    (_, selected, scroll) = *stack.last().unwrap();
-                    demo::apply_menu(&screen, stack.last().unwrap().0, &net_now);
-                }
+                demo::Act::DebugMode => set_debug!(!flipper_ui::settings::debug_mode()),
                 _ => {
                     net.set_airplane(!net_now.airplane);
                     // Back on, every modem starts its search afresh.
@@ -6742,6 +6747,15 @@ fn panel(
                 }
                 mgr_dirty = true;
                 eprintln!("apps           {} found after a change from the page", apps.len());
+            }
+        }
+
+        // Debug Mode, from the System Update page.
+        #[cfg(feature = "remote")]
+        if let Some(on) = web.as_ref().and_then(|view| view.take_debug()) {
+            if on != flipper_ui::settings::debug_mode() {
+                set_debug!(on);
+                window.request_redraw();
             }
         }
 
