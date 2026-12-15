@@ -300,7 +300,7 @@ mod demo {
     /// The booted profile's kind, read once.
     fn profile_kind() -> &'static str {
         static KIND: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-        KIND.get_or_init(|| flipper_ui::boot::icon_key(&flipper_ui::status::booted_profile(), ""))
+        KIND.get_or_init(|| flipper_ui::boot::icon_key(&flipper_ui::sysinfo::booted_profile(), ""))
     }
 
     /// The rows of `menu` this machine has: everything, less what it cannot do.
