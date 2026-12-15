@@ -105,7 +105,8 @@ pub fn panel(
 
     use crate::apps::{
         app_labels, app_rows, apply_app_list, apply_manager, manager_info_rows, manager_info_trail,
-        offer_labels, offer_notice, AppLabel, AppRow, MANAGER_TITLE,
+        offer_labels, offer_notice, AppList, AppRow, Deps, DepsView, Installing, Manager, Shop,
+        Step, MANAGER_TITLE,
     };
     use crate::dialog::{
         apply_choice, apply_text_input, dialog_wrap, wrap_log, DIALOG_MAX_LINES, DIALOG_TEXT_W,
@@ -281,23 +282,18 @@ pub fn panel(
         }
     };
 
-    // The bundles in the user's Apps folder. Re-read whenever the Apps screen opens,
-    // so a file copied onto the device shows up without restarting this. Discovery
-    // is a directory listing and a stat per bundle, which is nothing next to opening
-    // a menu: a bundle is opened only the first time it is seen.
-    let mut apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
+    let mut app_list = AppList {
+        apps: flipper_ui::bundle::discover_all(&flipper_ui::app::roots()),
+        selected: 0i32,
+        path: Vec::new(),
+        scroll: 0i32,
+        dirty: true,
+    };
     eprintln!(
         "apps           {} found: {:?}",
-        apps.len(),
-        apps.iter().map(|a| &a.name).collect::<Vec<_>>()
+        app_list.apps.len(),
+        app_list.apps.iter().map(|a| &a.name).collect::<Vec<_>>()
     );
-    let mut app_selected = 0i32;
-    // The folder the app list is showing, empty at the top. Apps live in folders
-    // under apps/ and the list browses them, so this is where Back goes to.
-    let mut app_path: Vec<String> = Vec::new();
-    // First visible row of the app list. More apps than the viewport holds means
-    // the list scrolls and shows a bar, exactly as the menu does.
-    let mut app_scroll = 0i32;
     // The switcher's own stack, which outlives any one switcher session, and the
     // session itself while it is open.
     let mut recents = flipper_ui::switcher::Recents::default();
@@ -316,82 +312,18 @@ pub fn panel(
     // user was.
     let mut before_switcher = Screen::Menu;
     let mut launched_from = Screen::Apps;
-    // The app manager: which tab, which row, and which app the info page is about.
-    // `mgr_dirty` asks for its list to be drawn again on the next turn it is on
-    // screen, which is how it comes back right after an app started from it has run:
-    // the list body is shared with the Apps screen, and whatever was drawn into it
-    // in between is not the manager's.
-    let mut mgr_install = false;
-    let mut mgr_selected = 0i32;
-    let mut mgr_scroll = 0i32;
-    let mut mgr_info: Option<usize> = None;
-    let mut mgr_dirty = false;
-    // The same for the Apps list, and true to start with because that body holds
-    // nothing until somebody walks into it.
-    //
-    // Its rows are only built on the way in, which was fine while the only way to
-    // reach it was to walk there. An app started from the browser has no list
-    // behind it, so closing one handed the screen back to an Apps list that had
-    // never been drawn, and it came back empty.
-    let mut apps_dirty = true;
+    let mut mgr = Manager {
+        install: false,
+        selected: 0i32,
+        scroll: 0i32,
+        info: None,
+        dirty: false,
+        shop: Shop::Closed,
+        offers: Vec::new(),
+        pickable: false,
+        installing: None,
+    };
 
-    // What the catalogue offers, and how far along asking is.
-    //
-    // Asked in a thread every time the Install tab is opened, because it is a network
-    // round trip and the render loop cannot wait on one. Not asked at startup: most
-    // of the time nobody opens the tab, and a device with no network should not spend
-    // twenty seconds of every boot finding that out.
-    //
-    // Every time rather than once, because the catalogue is somebody else's file and
-    // it changes. An index held for the life of the process goes on naming a download
-    // that has been renamed or withdrawn, and what the person sees for that is the
-    // server refusing a URL they cannot see and no way to ask again.
-    enum Shop {
-        /// Nobody has opened the tab yet.
-        Closed,
-        /// A thread is fetching the index.
-        Opening(
-            std::sync::mpsc::Receiver<
-                Result<Vec<flipper_ui::catalogue::Listing>, flipper_ui::catalogue::Unavailable>,
-            >,
-        ),
-        /// What is on offer.
-        Open(Vec<flipper_ui::catalogue::Listing>),
-        /// Asked, and the answer was no. Why is on the notice row that replaced the
-        /// list, so it is not held twice.
-        Shut,
-    }
-    let mut shop = Shop::Closed;
-    // The Install tab's rows, rebuilt when the catalogue arrives or an install
-    // finishes rather than on every draw: building them stats every file, and
-    // whether they can be chosen at all.
-    let mut mgr_offers: Vec<AppLabel> = Vec::new();
-    let mut mgr_pickable = false;
-
-    // What an install sends back as it runs. One thread takes the whole queue, so a
-    // script and the runtime it needs are one operation that either finishes or does
-    // not, rather than two a person has to sequence.
-    enum Step {
-        /// Starting on this one, of a queue this long.
-        Begin(String, usize, usize),
-        /// Bytes so far and bytes expected, for the file in hand.
-        Fetching(u64, u64),
-        Failed(String),
-        /// Every file in the queue arrived and passed its checksum.
-        Done,
-    }
-    /// An install under way: what it is fetching and how far it has got.
-    struct Installing {
-        /// The name on the dialog, which is the file being fetched right now.
-        name: String,
-        /// Which of how many, so a two-file install says so.
-        at: usize,
-        of: usize,
-        so_far: u64,
-        total: u64,
-        rx: std::sync::mpsc::Receiver<Step>,
-    }
-    let mut installing: Option<Installing> = None;
     // A key whose release belongs to nobody: the one that opened the deck.
     //
     // The deck acts on releases, so the release of the very press that opened it
@@ -501,41 +433,14 @@ pub fn panel(
         apply_rx: None,
     };
 
-    // Installing an app's dependencies.
-    //
-    // Three stages, each off the render loop because dpkg-query, apt and pip all
-    // block for a long time: a check when the app is opened, a dialog asking the
-    // user, then the install itself with its output on a log screen.
-    enum Deps {
-        /// A check is running for the app at this index.
-        Checking(i32, std::sync::mpsc::Receiver<flipper_ui::app::Missing>),
-        /// The dialog is up, waiting for an answer.
-        Asking(i32, flipper_ui::app::Missing),
-        /// Installing, with output arriving and a result at the end.
-        Installing(
-            i32,
-            std::sync::mpsc::Receiver<String>,
-            std::sync::mpsc::Receiver<Result<(), String>>,
-        ),
-        /// Finished, with the log left on screen.
-        Done(i32, Result<(), String>),
-    }
-    let mut deps: Option<Deps> = None;
-    let mut deps_log: Vec<String> = Vec::new();
-    let mut deps_offset = 0i32;
-    // Stick to the tail while output arrives, until the user scrolls back. Same
-    // behaviour as an app's own log: watch it live, or read what went past.
-    let mut deps_follow = true;
-    // Whether the user has walked away from the install's log. apt keeps running and
-    // its lines keep arriving; this only says the panel is showing something else, which
-    // is what makes a long install survivable. The app's card in the deck brings it back,
-    // and so does its row.
-    let mut deps_detached = false;
-    // What the install was asked to do, kept so it can be asked again. An install that
-    // failed is the case: the answer has not changed, and making the user walk back out
-    // to the list and in again to say the same thing is a worse answer than a key on the
-    // screen they are already looking at.
-    let mut deps_missing: Option<flipper_ui::app::Missing> = None;
+    let mut deps_view = DepsView {
+        stage: None,
+        log: Vec::new(),
+        offset: 0i32,
+        follow: true,
+        detached: false,
+        missing: None,
+    };
 
     // The boot menu, while it is open. All of it -- the profiles, the cursor, the
     // countdown, the popups and their actions -- lives in flipper-ui, because the
@@ -594,12 +499,12 @@ pub fn panel(
                     let _ = done_tx.send(r);
                 })
                 .ok();
-            deps_log.clear();
-            deps_offset = 0;
-            deps_follow = true;
-            deps_detached = false;
-            deps_missing = Some(mine);
-            deps = Some(Deps::Installing($idx, log_rx, done_rx));
+            deps_view.log.clear();
+            deps_view.offset = 0;
+            deps_view.follow = true;
+            deps_view.detached = false;
+            deps_view.missing = Some(mine);
+            deps_view.stage = Some(Deps::Installing($idx, log_rx, done_rx));
         }};
     }
 
@@ -609,7 +514,7 @@ pub fn panel(
     // frame is stashed under the front card's name, here and once a second after.
     macro_rules! pending_front {
         () => {
-            if deps_detached {
+            if deps_view.detached {
                 None
             } else {
                 pending_app!()
@@ -619,13 +524,13 @@ pub fn panel(
 
     macro_rules! pending_app {
         () => {
-            match deps.as_ref() {
+            match deps_view.stage.as_ref() {
                 Some(
                     Deps::Checking(i, _)
                     | Deps::Asking(i, _)
                     | Deps::Installing(i, ..)
                     | Deps::Done(i, _),
-                ) => apps.get(*i as usize).map(|a| a.name.as_str()),
+                ) => app_list.apps.get(*i as usize).map(|a| a.name.as_str()),
                 None => None,
             }
         };
@@ -641,8 +546,8 @@ pub fn panel(
             // happens: checked here rather than at the launch, so the answer is a
             // question on the panel and not a key that does nothing. Said the way the
             // unported rows say it, since it is the same kind of answer.
-            let refused = apps.get(at as usize).and_then(|entry| {
-                flipper_ui::app::launcher_for(&apps, entry)
+            let refused = app_list.apps.get(at as usize).and_then(|entry| {
+                flipper_ui::app::launcher_for(&app_list.apps, entry)
                     .err()
                     .map(|why| (entry.name.clone(), why))
             });
@@ -651,7 +556,7 @@ pub fn panel(
                 let mut lines = vec![name];
                 lines.extend(dialog_wrap(&why.split(' ').map(str::to_string).collect::<Vec<_>>()));
                 dialog = Some(Dialog { lines, left: "Back", right: "", act: DialogAct::None });
-            } else if let Some(entry) = apps.get(at as usize).cloned() {
+            } else if let Some(entry) = app_list.apps.get(at as usize).cloned() {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let for_check = entry.clone();
                 std::thread::Builder::new()
@@ -672,11 +577,11 @@ pub fn panel(
                     from @ (Screen::Manager | Screen::ManagerInfo) => from,
                     _ => Screen::Apps,
                 };
-                deps = Some(Deps::Checking(at, rx));
-                deps_log.clear();
-                deps_offset = 0;
+                deps_view.stage = Some(Deps::Checking(at, rx));
+                deps_view.log.clear();
+                deps_view.offset = 0;
             }
-            deps.is_some()
+            deps_view.stage.is_some()
         }};
     }
 
@@ -994,7 +899,7 @@ pub fn panel(
     macro_rules! open_app {
         ($at:expr, $why:expr) => {'open: {
             let at: usize = $at;
-            let name = apps[at].name.clone();
+            let name = app_list.apps[at].name.clone();
             #[cfg(feature = "wayland")]
             if hosting.wl_apps.iter().any(|a| a.name == name) {
                 switcher = None;
@@ -1008,24 +913,24 @@ pub fn panel(
                 eprintln!("app            front is {name} (opened {})", $why);
                 break 'open Opened::Front;
             }
-            if deps.is_some() && pending_app!() == Some(name.as_str()) {
-                deps_detached = false;
+            if deps_view.stage.is_some() && pending_app!() == Some(name.as_str()) {
+                deps_view.detached = false;
                 break 'open Opened::Queued;
             }
             switcher = None;
-            app_path = apps[at].group.clone();
-            let rows = app_rows(&apps, &app_path);
-            app_selected =
+            app_list.path = app_list.apps[at].group.clone();
+            let rows = app_rows(&app_list.apps, &app_list.path);
+            app_list.selected =
                 rows.iter().position(|r| matches!(r, AppRow::App(i) if *i == at)).unwrap_or(0)
                     as i32;
-            app_scroll = 0;
+            app_list.scroll = 0;
             apply_app_list(
                 &screen,
-                &app_labels(&apps, &rows, &app_path),
-                app_selected,
+                &app_labels(&app_list.apps, &rows, &app_list.path),
+                app_list.selected,
                 &EMPTY_BUTTONS,
-                app_scroll,
-                &app_path,
+                app_list.scroll,
+                &app_list.path,
             );
             screen.set_screen(Screen::Apps);
             eprintln!("app            {name} opened {}", $why);
@@ -1159,25 +1064,25 @@ pub fn panel(
             wifi_page.op = None;
             wifi_page.toast = None;
             wifi_page.modal = wifi::Modal::None;
-            app_path.clear();
-            app_selected = 0;
-            app_scroll = 0;
-            mgr_info = None;
+            app_list.path.clear();
+            app_list.selected = 0;
+            app_list.scroll = 0;
+            mgr.info = None;
             // An install keeps going and its card leads back to the log, as when Back
             // leaves it; a finished one goes, with the card of a failure.
-            match deps.take() {
-                Some(stage @ Deps::Installing(..)) if !deps_detached => {
-                    deps = Some(stage);
+            match deps_view.stage.take() {
+                Some(stage @ Deps::Installing(..)) if !deps_view.detached => {
+                    deps_view.stage = Some(stage);
                     stash_front(&mut recents, pending_app!().map(str::to_string), &frame);
-                    deps_detached = true;
+                    deps_view.detached = true;
                 }
-                Some(Deps::Done(idx, Err(_))) if !deps_detached => {
-                    if let Some(entry) = apps.get(idx as usize) {
+                Some(Deps::Done(idx, Err(_))) if !deps_view.detached => {
+                    if let Some(entry) = app_list.apps.get(idx as usize) {
                         recents.close(&entry.name);
                     }
                 }
-                Some(Deps::Done(..)) if !deps_detached => {}
-                other => deps = other,
+                Some(Deps::Done(..)) if !deps_view.detached => {}
+                other => deps_view.stage = other,
             }
             stack.truncate(1);
             (_, selected, scroll) = stack[0];
@@ -1303,14 +1208,14 @@ pub fn panel(
                 continue;
             }
             // A file copied a second ago is listed too.
-            apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
-            apps_dirty = true;
-            let at = match apps.iter().position(|a| a.bundle == path) {
+            app_list.apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
+            app_list.dirty = true;
+            let at = match app_list.apps.iter().position(|a| a.bundle == path) {
                 Some(at) => at,
                 None => match flipper_ui::bundle::read(&path, &[]) {
                     Ok(entry) => {
-                        apps.push(entry);
-                        apps.len() - 1
+                        app_list.apps.push(entry);
+                        app_list.apps.len() - 1
                     }
                     Err(flipper_ui::app::Skip::NotOurs) => {
                         req.err("not a flipctl app");
@@ -1326,7 +1231,7 @@ pub fn panel(
                     }
                 },
             };
-            let name = apps[at].name.clone();
+            let name = app_list.apps[at].name.clone();
             match open_app!(at, "from a desktop") {
                 #[cfg(feature = "wayland")]
                 Opened::Front => req.ok(&format!("front {name}")),
@@ -1691,23 +1596,23 @@ pub fn panel(
             }
         }
 
-        match deps.take() {
+        match deps_view.stage.take() {
             Some(Deps::Checking(idx, rx)) => match rx.try_recv() {
                 Ok(m) if m.is_empty() => {
                     // Nothing missing: start it, no questions.
-                    if let Some(entry) = apps.get(idx as usize) {
+                    if let Some(entry) = app_list.apps.get(idx as usize) {
                         {
                             let _ = entry;
                             // Back comes back to where begin_app! said it was started.
                             if matches!(launched_from, Screen::Manager | Screen::ManagerInfo) {
-                                mgr_dirty = true;
+                                mgr.dirty = true;
                             }
                             #[cfg(feature = "wayland")]
                             {
                                 let args = take_args(&mut hosting.launch_args, &entry.name);
                                 hosting.wl_front = start_hosted(
                                     entry,
-                                    &apps,
+                                    &app_list.apps,
                                     &mut hosting.host,
                                     &mut hosting.wl_apps,
                                     &args,
@@ -1730,7 +1635,7 @@ pub fn panel(
                 Ok(m) => {
                     eprintln!(
                         "app            {} needs {}",
-                        apps.get(idx as usize).map_or("?", |a| a.name.as_str()),
+                        app_list.apps.get(idx as usize).map_or("?", |a| a.name.as_str()),
                         m.summary()
                     );
                     // Name what is being agreed to: consenting to an install
@@ -1747,16 +1652,16 @@ pub fn panel(
                         right: "Install",
                         act: DialogAct::InstallDeps,
                     });
-                    deps = Some(Deps::Asking(idx, m));
+                    deps_view.stage = Some(Deps::Asking(idx, m));
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    deps = Some(Deps::Checking(idx, rx));
+                    deps_view.stage = Some(Deps::Checking(idx, rx));
                 }
                 Err(_) => {}
             },
             Some(Deps::Installing(idx, log_rx, done_rx)) => {
                 while let Ok(line) = log_rx.try_recv() {
-                    deps_log.extend(wrap_log(&line));
+                    deps_view.log.extend(wrap_log(&line));
                 }
                 match done_rx.try_recv() {
                     Ok(result) => {
@@ -1766,11 +1671,11 @@ pub fn panel(
                             // streamed into the log, so the reason for a failed
                             // apt run has usually been shown once already and the
                             // title says it failed.
-                            if !deps_log.iter().any(|l| e.contains(l.trim())) {
-                                deps_log.extend(wrap_log(e));
+                            if !deps_view.log.iter().any(|l| e.contains(l.trim())) {
+                                deps_view.log.extend(wrap_log(e));
                             }
                         }
-                        if deps_detached {
+                        if deps_view.detached {
                             // Done, so the log is worth seeing again: this is where Ready or
                             // Failed is said, and where the Run key sits. Not over a hosted
                             // app, though -- taking the panel from something the user is
@@ -1782,21 +1687,23 @@ pub fn panel(
                             let busy = false;
                             eprintln!(
                                 "app            {} finished while its log was hidden: {}{}",
-                                apps.get(idx as usize).map_or("?", |a| a.name.as_str()),
+                                app_list.apps.get(idx as usize).map_or("?", |a| a.name.as_str()),
                                 if result.is_ok() { "ok" } else { "failed" },
                                 if busy { ", staying hidden" } else { ", showing it" }
                             );
-                            deps_detached = busy;
+                            deps_view.detached = busy;
                         }
-                        deps = Some(Deps::Done(idx, result));
+                        deps_view.stage = Some(Deps::Done(idx, result));
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        deps = Some(Deps::Installing(idx, log_rx, done_rx));
+                        deps_view.stage = Some(Deps::Installing(idx, log_rx, done_rx));
                     }
-                    Err(_) => deps = Some(Deps::Done(idx, Err("install thread died".into()))),
+                    Err(_) => {
+                        deps_view.stage = Some(Deps::Done(idx, Err("install thread died".into())))
+                    }
                 }
             }
-            other => deps = other,
+            other => deps_view.stage = other,
         }
 
         // The browser page can install and remove too, and it is a different thread
@@ -1810,13 +1717,16 @@ pub fn panel(
             #[cfg(not(feature = "wayland"))]
             view.set_running(Vec::new());
             if view.take_apps_changed() {
-                apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
-                apps_dirty = true;
-                if let Shop::Open(offers) = &shop {
-                    mgr_offers = offer_labels(offers, &flipper_ui::app::roots());
+                app_list.apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
+                app_list.dirty = true;
+                if let Shop::Open(offers) = &mgr.shop {
+                    mgr.offers = offer_labels(offers, &flipper_ui::app::roots());
                 }
-                mgr_dirty = true;
-                eprintln!("apps           {} found after a change from the page", apps.len());
+                mgr.dirty = true;
+                eprintln!(
+                    "apps           {} found after a change from the page",
+                    app_list.apps.len()
+                );
             }
         }
 
@@ -1837,7 +1747,7 @@ pub fn panel(
         {
             let from_page = web.as_ref().and_then(|view| view.take_launch());
             if let Some(key) = from_page {
-                match apps.iter().position(|a| a.key == key) {
+                match app_list.apps.iter().position(|a| a.key == key) {
                     Some(at) => {
                         eprintln!("apps           starting {key} from the page");
                         let _ = begin_app!(at as i32);
@@ -1852,36 +1762,36 @@ pub fn panel(
         // The catalogue, whenever the thread that asked for it has an answer. Here
         // rather than in the key handler because it arrives on its own schedule and
         // the tab is showing a notice until it does.
-        if let Shop::Opening(rx) = &shop {
+        if let Shop::Opening(rx) = &mgr.shop {
             use std::sync::mpsc::TryRecvError;
             match rx.try_recv() {
                 Ok(Ok(offers)) => {
                     eprintln!("apps           catalogue: {} on offer", offers.len());
-                    mgr_offers = offer_labels(&offers, &flipper_ui::app::roots());
-                    mgr_pickable = true;
-                    shop = Shop::Open(offers);
-                    mgr_dirty = true;
+                    mgr.offers = offer_labels(&offers, &flipper_ui::app::roots());
+                    mgr.pickable = true;
+                    mgr.shop = Shop::Open(offers);
+                    mgr.dirty = true;
                 }
                 Ok(Err(e)) => {
                     eprintln!("apps           catalogue: {e:?}");
-                    mgr_offers = offer_notice(&e.short());
-                    mgr_pickable = false;
-                    shop = Shop::Shut;
-                    mgr_dirty = true;
+                    mgr.offers = offer_notice(&e.short());
+                    mgr.pickable = false;
+                    mgr.shop = Shop::Shut;
+                    mgr.dirty = true;
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
-                    mgr_offers = offer_notice("the app catalogue did not answer");
-                    mgr_pickable = false;
-                    shop = Shop::Shut;
-                    mgr_dirty = true;
+                    mgr.offers = offer_notice("the app catalogue did not answer");
+                    mgr.pickable = false;
+                    mgr.shop = Shop::Shut;
+                    mgr.dirty = true;
                 }
             }
         }
 
         // An install under way. The dialog it was confirmed in is also where it
         // reports, so the question turns into progress in place.
-        if let Some(inst) = &mut installing {
+        if let Some(inst) = &mut mgr.installing {
             use flipper_ui::app::human_size;
             use std::sync::mpsc::TryRecvError;
             let mut ended = None;
@@ -1935,16 +1845,16 @@ pub fn panel(
                 }
                 Some(outcome) => {
                     let name = inst.name.clone();
-                    installing = None;
+                    mgr.installing = None;
                     // Whatever happened, something may now be on disk that was not
                     // before: a queue can fail on its second file with its first one
                     // installed, so the lists are rebuilt either way.
-                    apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
-                    apps_dirty = true;
-                    if let Shop::Open(offers) = &shop {
-                        mgr_offers = offer_labels(offers, &flipper_ui::app::roots());
+                    app_list.apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
+                    app_list.dirty = true;
+                    if let Shop::Open(offers) = &mgr.shop {
+                        mgr.offers = offer_labels(offers, &flipper_ui::app::roots());
                     }
-                    mgr_dirty = true;
+                    mgr.dirty = true;
                     dialog = match outcome {
                         Ok(()) => {
                             eprintln!("apps           {name} installed");
@@ -1976,33 +1886,33 @@ pub fn panel(
         // the first time it is shown at all. Flag-driven rather than every pass,
         // because handing Slint a fresh model is a change even when the rows are
         // identical, and doing that on a still screen repaints the panel forever.
-        if apps_dirty && screen.get_screen() == Screen::Apps {
-            apps_dirty = false;
-            let rows = app_rows(&apps, &app_path);
-            app_selected = app_selected.min((rows.len() as i32 - 1).max(0));
-            app_scroll = app_scroll.min(app_selected);
+        if app_list.dirty && screen.get_screen() == Screen::Apps {
+            app_list.dirty = false;
+            let rows = app_rows(&app_list.apps, &app_list.path);
+            app_list.selected = app_list.selected.min((rows.len() as i32 - 1).max(0));
+            app_list.scroll = app_list.scroll.min(app_list.selected);
             apply_app_list(
                 &screen,
-                &app_labels(&apps, &rows, &app_path),
-                app_selected,
+                &app_labels(&app_list.apps, &rows, &app_list.path),
+                app_list.selected,
                 &EMPTY_BUTTONS,
-                app_scroll,
-                &app_path,
+                app_list.scroll,
+                &app_list.path,
             );
         }
 
         // The manager's list, drawn again when it comes back from behind an app it
         // started: the body it draws into is the Apps screen's too.
-        if mgr_dirty && screen.get_screen() == Screen::Manager {
-            mgr_dirty = false;
+        if mgr.dirty && screen.get_screen() == Screen::Manager {
+            mgr.dirty = false;
             apply_manager(
                 &screen,
-                &apps,
-                &mgr_offers,
-                mgr_pickable,
-                mgr_install,
-                mgr_selected,
-                mgr_scroll,
+                &app_list.apps,
+                &mgr.offers,
+                mgr.pickable,
+                mgr.install,
+                mgr.selected,
+                mgr.scroll,
             );
         }
 
@@ -2446,7 +2356,9 @@ pub fn panel(
                             // was waiting when the deck opened is still waiting, so that
                             // comes back instead, wherever it was asked.
                             screen.set_screen(
-                                if (deps.is_some() && !deps_detached) || dialog.is_some() {
+                                if (deps_view.stage.is_some() && !deps_view.detached)
+                                    || dialog.is_some()
+                                {
                                     Screen::Apps
                                 } else {
                                     before_switcher
@@ -2457,13 +2369,13 @@ pub fn panel(
                             switcher = None;
                             // A card for an app that is still being installed has nothing to
                             // launch: what it leads back to is the log.
-                            if deps.is_some() && pending_app!() == Some(name.as_str()) {
-                                deps_detached = false;
+                            if deps_view.stage.is_some() && pending_app!() == Some(name.as_str()) {
+                                deps_view.detached = false;
                                 eprintln!("app            back to the install log (card)");
                                 continue;
                             }
                             launch_card(&screen, &mut recents, &mut stack, &name, kind, &net_now);
-                            mgr_dirty |= name == MANAGER_TITLE;
+                            mgr.dirty |= name == MANAGER_TITLE;
                         }
                         Some(flipper_ui::switcher::Action::Kill(name, _)) => {
                             // Dropping the session signals the app's process group, so a
@@ -2634,7 +2546,10 @@ pub fn panel(
                         | Screen::ManagerInfo
                 )
                 && !matches!(&detail_page.live, Some(detail::Live::Profile(p)) if p.busy())
-                && !matches!(deps.as_ref().filter(|_| !deps_detached), Some(Deps::Checking(..)))
+                && !matches!(
+                    deps_view.stage.as_ref().filter(|_| !deps_view.detached),
+                    Some(Deps::Checking(..))
+                )
                 && (screen.get_screen() != Screen::Boot
                     || boot.as_ref().is_some_and(|m| m.can_leave()))
             {
@@ -2646,7 +2561,7 @@ pub fn panel(
             // The dependency flow owns the keys while it is on screen. Its dialog
             // goes through the normal dialog path below; the log does not, because
             // it scrolls.
-            if let Some(stage) = deps.as_ref().filter(|_| !deps_detached) {
+            if let Some(stage) = deps_view.stage.as_ref().filter(|_| !deps_view.detached) {
                 match stage {
                     Deps::Checking(..) => continue,
                     Deps::Installing(..) => {
@@ -2657,10 +2572,10 @@ pub fn panel(
                         // for its whole length. Back is labelled on this screen, so it has
                         // to do something.
                         match event.key {
-                            FlipperKey::Down => deps_offset += 1,
+                            FlipperKey::Down => deps_view.offset += 1,
                             FlipperKey::Up => {
-                                deps_offset = (deps_offset - 1).max(0);
-                                deps_follow = false;
+                                deps_view.offset = (deps_view.offset - 1).max(0);
+                                deps_view.follow = false;
                             }
                             FlipperKey::Escape | FlipperKey::Back => {
                                 // The card is what leads back here, so it gets the log as
@@ -2673,7 +2588,7 @@ pub fn panel(
                                     pending_app!().map(str::to_string),
                                     &frame,
                                 );
-                                deps_detached = true;
+                                deps_view.detached = true;
                                 screen.set_screen(launched_from);
                                 eprintln!("app            left the install log; it keeps going");
                             }
@@ -2685,13 +2600,16 @@ pub fn panel(
                         let idx = *idx;
                         let ok = result.is_ok();
                         match event.key {
-                            FlipperKey::Down => deps_offset += 1,
-                            FlipperKey::Up => deps_offset = (deps_offset - 1).max(0),
+                            FlipperKey::Down => deps_view.offset += 1,
+                            FlipperKey::Up => deps_view.offset = (deps_view.offset - 1).max(0),
                             // A failed install, started again from here under the same
                             // word the dialog used. Without it the way back is out to the
                             // list and in again, answering a question already answered.
                             FlipperKey::Run if !ok => {
-                                match (apps.get(idx as usize).cloned(), deps_missing.clone()) {
+                                match (
+                                    app_list.apps.get(idx as usize).cloned(),
+                                    deps_view.missing.clone(),
+                                ) {
                                     (Some(entry), Some(m)) => {
                                         eprintln!(
                                             "app            installing for {} again",
@@ -2702,19 +2620,19 @@ pub fn panel(
                                     // Nothing kept to repeat, so ask from the top rather
                                     // than guess at what was needed.
                                     _ => {
-                                        deps = None;
+                                        deps_view.stage = None;
                                         screen.set_screen(launched_from);
                                     }
                                 }
                             }
                             FlipperKey::Escape | FlipperKey::Back => {
-                                deps = None;
+                                deps_view.stage = None;
                                 // Leaving without starting it: the card goes with
                                 // the question. A card is something the user has
                                 // running or a question they still owe an answer
                                 // to, and this is neither.
                                 if !ok {
-                                    if let Some(entry) = apps.get(idx as usize) {
+                                    if let Some(entry) = app_list.apps.get(idx as usize) {
                                         recents.close(&entry.name);
                                     }
                                 }
@@ -2722,8 +2640,8 @@ pub fn panel(
                             }
                             // A successful install runs the app it was for.
                             FlipperKey::Ok | FlipperKey::Run if ok => {
-                                deps = None;
-                                if let Some(entry) = apps.get(idx as usize) {
+                                deps_view.stage = None;
+                                if let Some(entry) = app_list.apps.get(idx as usize) {
                                     {
                                         let _ = entry;
                                         // Back comes back to where begin_app! said it
@@ -2732,7 +2650,7 @@ pub fn panel(
                                             launched_from,
                                             Screen::Manager | Screen::ManagerInfo
                                         ) {
-                                            mgr_dirty = true;
+                                            mgr.dirty = true;
                                         }
                                         #[cfg(feature = "wayland")]
                                         {
@@ -2740,7 +2658,7 @@ pub fn panel(
                                                 take_args(&mut hosting.launch_args, &entry.name);
                                             hosting.wl_front = start_hosted(
                                                 entry,
-                                                &apps,
+                                                &app_list.apps,
                                                 &mut hosting.host,
                                                 &mut hosting.wl_apps,
                                                 &args,
@@ -3252,42 +3170,42 @@ pub fn panel(
             if screen.get_screen() == Screen::Manager {
                 // A notice is a row but not a choice, so the Install tab counts only
                 // what is actually on offer.
-                let count = if mgr_install {
-                    if mgr_pickable {
-                        mgr_offers.len() as i32
+                let count = if mgr.install {
+                    if mgr.pickable {
+                        mgr.offers.len() as i32
                     } else {
                         0
                     }
                 } else {
-                    apps.len() as i32
+                    app_list.apps.len() as i32
                 };
                 match event.key {
                     FlipperKey::Down if count > 0 => {
-                        mgr_selected = (mgr_selected + 1).rem_euclid(count);
+                        mgr.selected = (mgr.selected + 1).rem_euclid(count);
                     }
                     FlipperKey::Up if count > 0 => {
-                        mgr_selected = (mgr_selected - 1).rem_euclid(count);
+                        mgr.selected = (mgr.selected - 1).rem_euclid(count);
                     }
                     // A tab acts at once and flashes its own key: nothing is being
                     // opened, so there is no flash to wait out. Only from View:
                     // the Install tab has no button on this slot.
-                    FlipperKey::Edit if !mgr_install => {
-                        mgr_install = true;
-                        mgr_selected = 0;
-                        mgr_scroll = 0;
+                    FlipperKey::Edit if !mgr.install => {
+                        mgr.install = true;
+                        mgr.selected = 0;
+                        mgr.scroll = 0;
                         // Opening the tab is what asks the server, and opening it
                         // again asks again: the catalogue is a file on a server and a
                         // copy of it held from an earlier visit can name a download
                         // that has since moved. A thread already running is left alone
                         // rather than joined by a second one.
-                        if !matches!(shop, Shop::Opening(_)) {
+                        if !matches!(mgr.shop, Shop::Opening(_)) {
                             let (tx, rx) = std::sync::mpsc::channel();
                             std::thread::spawn(move || {
                                 let _ = tx.send(flipper_ui::catalogue::fetch_index());
                             });
-                            shop = Shop::Opening(rx);
-                            mgr_offers = offer_notice("Looking for apps");
-                            mgr_pickable = false;
+                            mgr.shop = Shop::Opening(rx);
+                            mgr.offers = offer_notice("Looking for apps");
+                            mgr.pickable = false;
                         }
                         press.only(3, Instant::now() + flash);
                     }
@@ -3304,10 +3222,10 @@ pub fn panel(
                     // Back out of Install to the list it was reached from, and out
                     // of View to the menu. Without the first step the Install tab
                     // would be somewhere you can only leave by leaving the manager.
-                    FlipperKey::Back if mgr_install => {
-                        mgr_install = false;
-                        mgr_selected = 0;
-                        mgr_scroll = 0;
+                    FlipperKey::Back if mgr.install => {
+                        mgr.install = false;
+                        mgr.selected = 0;
+                        mgr.scroll = 0;
                         press.only(0, Instant::now() + flash);
                     }
                     FlipperKey::Back => {
@@ -3318,25 +3236,25 @@ pub fn panel(
                 }
                 if screen.get_screen() == Screen::Manager {
                     // Recounted: a tab key has just changed which list this is.
-                    let count = match (mgr_install, mgr_pickable) {
-                        (true, true) => mgr_offers.len() as i32,
+                    let count = match (mgr.install, mgr.pickable) {
+                        (true, true) => mgr.offers.len() as i32,
                         (true, false) => 0,
-                        (false, _) => apps.len() as i32,
+                        (false, _) => app_list.apps.len() as i32,
                     };
                     let visible = flipper_ui::theme::count::LIST_VISIBLE_ROWS;
-                    mgr_selected = mgr_selected.min((count - 1).max(0));
-                    mgr_scroll = mgr_scroll.clamp(
-                        (mgr_selected - visible + 1).max(0),
-                        mgr_selected.min((count - visible).max(0)),
+                    mgr.selected = mgr.selected.min((count - 1).max(0));
+                    mgr.scroll = mgr.scroll.clamp(
+                        (mgr.selected - visible + 1).max(0),
+                        mgr.selected.min((count - visible).max(0)),
                     );
                     apply_manager(
                         &screen,
-                        &apps,
-                        &mgr_offers,
-                        mgr_pickable,
-                        mgr_install,
-                        mgr_selected,
-                        mgr_scroll,
+                        &app_list.apps,
+                        &mgr.offers,
+                        mgr.pickable,
+                        mgr.install,
+                        mgr.selected,
+                        mgr.scroll,
                     );
                 }
                 continue;
@@ -3345,7 +3263,8 @@ pub fn panel(
             // The manager's info page: Back leaves it, and the run key asks to remove
             // the app, where the image did not put it there.
             if screen.get_screen() == Screen::ManagerInfo {
-                let removable = mgr_info.and_then(|i| apps.get(i)).is_some_and(|a| !a.shipped());
+                let removable =
+                    mgr.info.and_then(|i| app_list.apps.get(i)).is_some_and(|a| !a.shipped());
                 match event.key {
                     FlipperKey::Back | FlipperKey::Escape => {
                         press.soft(FlipperKey::Escape, 0, Instant::now() + flash);
@@ -3366,14 +3285,14 @@ pub fn panel(
             // The app list, which is a browse: folders are entered and apps are
             // started.
             if screen.get_screen() == Screen::Apps {
-                let rows = app_rows(&apps, &app_path);
+                let rows = app_rows(&app_list.apps, &app_list.path);
                 let count = rows.len() as i32;
                 match event.key {
                     FlipperKey::Down if count > 0 => {
-                        app_selected = (app_selected + 1).rem_euclid(count);
+                        app_list.selected = (app_list.selected + 1).rem_euclid(count);
                     }
                     FlipperKey::Up if count > 0 => {
-                        app_selected = (app_selected - 1).rem_euclid(count);
+                        app_list.selected = (app_list.selected - 1).rem_euclid(count);
                     }
                     // Flash the row first and act when the flash ends, which is
                     // what a menu row does. Without it the only feedback was the
@@ -3385,29 +3304,29 @@ pub fn panel(
                     // Out of a folder first, and out of the list only from the top:
                     // Back is one step up whatever it is standing in.
                     FlipperKey::Back | FlipperKey::Escape => {
-                        if app_path.pop().is_some() {
-                            app_selected = 0;
-                            app_scroll = 0;
+                        if app_list.path.pop().is_some() {
+                            app_list.selected = 0;
+                            app_list.scroll = 0;
                         } else {
                             screen.set_screen(Screen::Menu);
                         }
                     }
                     _ => {}
                 }
-                let rows = app_rows(&apps, &app_path);
+                let rows = app_rows(&app_list.apps, &app_list.path);
                 let visible = flipper_ui::theme::count::LIST_VISIBLE_ROWS;
-                app_selected = app_selected.min((rows.len() as i32 - 1).max(0));
-                app_scroll = app_scroll.clamp(
-                    (app_selected - visible + 1).max(0),
-                    app_selected.min((rows.len() as i32 - visible).max(0)),
+                app_list.selected = app_list.selected.min((rows.len() as i32 - 1).max(0));
+                app_list.scroll = app_list.scroll.clamp(
+                    (app_list.selected - visible + 1).max(0),
+                    app_list.selected.min((rows.len() as i32 - visible).max(0)),
                 );
                 apply_app_list(
                     &screen,
-                    &app_labels(&apps, &rows, &app_path),
-                    app_selected,
+                    &app_labels(&app_list.apps, &rows, &app_list.path),
+                    app_list.selected,
                     &EMPTY_BUTTONS,
-                    app_scroll,
-                    &app_path,
+                    app_list.scroll,
+                    &app_list.path,
                 );
                 continue;
             }
@@ -3660,7 +3579,7 @@ pub fn panel(
                     }
                 } else if let Some(d) = dialog.take().filter(|_| !covered) {
                     if d.act == DialogAct::InstallDeps {
-                        match (slot, deps.take()) {
+                        match (slot, deps_view.stage.take()) {
                             // Install: run it, streaming output to the log.
                             (Some(4), Some(Deps::Asking(idx, m))) => start_install!(idx, m),
                             // Cancel, or a dialog with nothing behind it. The app
@@ -3674,7 +3593,7 @@ pub fn panel(
                                     | Deps::Installing(i, ..)
                                     | Deps::Done(i, _) => *i,
                                 }) {
-                                    if let Some(entry) = apps.get(idx as usize) {
+                                    if let Some(entry) = app_list.apps.get(idx as usize) {
                                         recents.close(&entry.name);
                                     }
                                 }
@@ -3741,19 +3660,19 @@ pub fn panel(
                         // Confirmed, or backed out of. The queue is the runtime first
                         // and the app second, so a script is never on the device
                         // ahead of the thing that starts it.
-                        if let Some(offer) = match &shop {
+                        if let Some(offer) = match &mgr.shop {
                             Shop::Open(o) => o.get(idx),
                             _ => None,
                         }
                         .filter(|_| slot == Some(4))
                         {
                             use flipper_ui::catalogue::{needs, Needs};
-                            let offers = match &shop {
+                            let offers = match &mgr.shop {
                                 Shop::Open(offers) => offers.as_slice(),
                                 _ => &[],
                             };
                             let mut queue = Vec::new();
-                            if let Needs::Runtime(runtime) = needs(offer, &apps, offers) {
+                            if let Needs::Runtime(runtime) = needs(offer, &app_list.apps, offers) {
                                 queue.push(runtime.clone());
                             }
                             queue.push(offer.clone());
@@ -3785,7 +3704,7 @@ pub fn panel(
                                 let _ = tx.send(Step::Done);
                             });
                             eprintln!("apps           installing {first}");
-                            installing = Some(Installing {
+                            mgr.installing = Some(Installing {
                                 name: first.clone(),
                                 at: 0,
                                 of,
@@ -3805,7 +3724,9 @@ pub fn panel(
                         }
                     } else if let DialogAct::Uninstall(idx) = d.act {
                         // Confirmed, or backed out of: Back leaves the info page up.
-                        if let Some(app) = apps.get(idx).cloned().filter(|_| slot == Some(4)) {
+                        if let Some(app) =
+                            app_list.apps.get(idx).cloned().filter(|_| slot == Some(4))
+                        {
                             // A running app holds its files open and its window on the
                             // panel; removing it under itself is not what anyone meant.
                             #[cfg(feature = "wayland")]
@@ -3827,30 +3748,31 @@ pub fn panel(
                                     Ok(()) => {
                                         eprintln!("apps           {} uninstalled", app.name);
                                         recents.close(&app.name);
-                                        apps = flipper_ui::bundle::discover_all(
+                                        app_list.apps = flipper_ui::bundle::discover_all(
                                             &flipper_ui::app::roots(),
                                         );
-                                        apps_dirty = true;
+                                        app_list.dirty = true;
                                         // The Install tab marks what is already here,
                                         // so removing something makes its rows wrong:
                                         // the app would still read as installed, with
                                         // no way offered to get it back.
-                                        if let Shop::Open(offers) = &shop {
-                                            mgr_offers =
+                                        if let Shop::Open(offers) = &mgr.shop {
+                                            mgr.offers =
                                                 offer_labels(offers, &flipper_ui::app::roots());
                                         }
-                                        mgr_info = None;
-                                        mgr_selected =
-                                            mgr_selected.min((apps.len() as i32 - 1).max(0));
-                                        mgr_scroll = 0;
+                                        mgr.info = None;
+                                        mgr.selected = mgr
+                                            .selected
+                                            .min((app_list.apps.len() as i32 - 1).max(0));
+                                        mgr.scroll = 0;
                                         apply_manager(
                                             &screen,
-                                            &apps,
-                                            &mgr_offers,
-                                            mgr_pickable,
-                                            mgr_install,
-                                            mgr_selected,
-                                            mgr_scroll,
+                                            &app_list.apps,
+                                            &mgr.offers,
+                                            mgr.pickable,
+                                            mgr.install,
+                                            mgr.selected,
+                                            mgr.scroll,
                                         );
                                         screen.set_screen(Screen::Manager);
                                         // The list it returns to is one row shorter,
@@ -4269,27 +4191,27 @@ pub fn panel(
                         _ => {}
                     }
                 } else if key == FlipperKey::Ok && screen.get_screen() == Screen::Apps {
-                    let rows = app_rows(&apps, &app_path);
+                    let rows = app_rows(&app_list.apps, &app_list.path);
                     // A folder is walked into rather than started.
-                    if let Some(AppRow::Folder(name, _)) = rows.get(app_selected as usize) {
-                        app_path.push(name.clone());
-                        app_selected = 0;
-                        app_scroll = 0;
-                        let rows = app_rows(&apps, &app_path);
+                    if let Some(AppRow::Folder(name, _)) = rows.get(app_list.selected as usize) {
+                        app_list.path.push(name.clone());
+                        app_list.selected = 0;
+                        app_list.scroll = 0;
+                        let rows = app_rows(&app_list.apps, &app_list.path);
                         apply_app_list(
                             &screen,
-                            &app_labels(&apps, &rows, &app_path),
-                            app_selected,
+                            &app_labels(&app_list.apps, &rows, &app_list.path),
+                            app_list.selected,
                             &EMPTY_BUTTONS,
-                            app_scroll,
-                            &app_path,
+                            app_list.scroll,
+                            &app_list.path,
                         );
                         continue;
                     }
                     // Check what it needs before starting it. An app whose
                     // packages are missing would otherwise die on import with its
                     // traceback in the journal and nothing on screen.
-                    let at = match rows.get(app_selected as usize) {
+                    let at = match rows.get(app_list.selected as usize) {
                         Some(AppRow::App(at)) => *at as i32,
                         _ => -1,
                     };
@@ -4297,28 +4219,28 @@ pub fn panel(
                     // is how the user asks for it back. Checking again would start a
                     // second check for work already in flight and throw away the log of
                     // the first, which is what left a hidden build with no way back to it.
-                    if deps.is_some()
-                        && deps_detached
-                        && apps.get(at as usize).map(|a| a.name.as_str()) == pending_app!()
+                    if deps_view.stage.is_some()
+                        && deps_view.detached
+                        && app_list.apps.get(at as usize).map(|a| a.name.as_str()) == pending_app!()
                     {
-                        deps_detached = false;
+                        deps_view.detached = false;
                         eprintln!("app            back to the install log");
                         continue;
                     }
                     let _ = begin_app!(at);
                 } else if (key == FlipperKey::Ok || key == FlipperKey::Run)
                     && screen.get_screen() == Screen::Manager
-                    && mgr_install
+                    && mgr.install
                 {
                     // The Install tab: what it costs and what it drags along, asked
                     // before a byte is fetched rather than reported afterwards.
                     use flipper_ui::app::human_size;
                     use flipper_ui::catalogue::{needs, Needs};
-                    let offers = match &shop {
+                    let offers = match &mgr.shop {
                         Shop::Open(offers) => offers.as_slice(),
                         _ => &[],
                     };
-                    if let Some(offer) = offers.get(mgr_selected as usize) {
+                    if let Some(offer) = offers.get(mgr.selected as usize) {
                         let roots = flipper_ui::app::roots();
                         dialog = Some(if offer.present(&roots) {
                             // Nothing to ask, so it goes by itself like the others.
@@ -4329,12 +4251,12 @@ pub fn panel(
                             ));
                             Dialog { lines, left: "Back", right: "", act: DialogAct::None }
                         } else {
-                            match needs(offer, &apps, offers) {
+                            match needs(offer, &app_list.apps, offers) {
                                 Needs::Nothing => Dialog {
                                     lines: vec![offer.name.clone(), human_size(offer.size)],
                                     left: "Back",
                                     right: "Install",
-                                    act: DialogAct::Install(mgr_selected as usize),
+                                    act: DialogAct::Install(mgr.selected as usize),
                                 },
                                 Needs::Runtime(runtime) => Dialog {
                                     lines: vec![
@@ -4344,7 +4266,7 @@ pub fn panel(
                                     ],
                                     left: "Back",
                                     right: "Install",
-                                    act: DialogAct::Install(mgr_selected as usize),
+                                    act: DialogAct::Install(mgr.selected as usize),
                                 },
                                 Needs::Unavailable(runtime) => Dialog {
                                     lines: vec![
@@ -4362,8 +4284,8 @@ pub fn panel(
                 } else if (key == FlipperKey::Ok || key == FlipperKey::Run)
                     && screen.get_screen() == Screen::Manager
                 {
-                    if let Some(app) = apps.get(mgr_selected as usize) {
-                        mgr_info = Some(mgr_selected as usize);
+                    if let Some(app) = app_list.apps.get(mgr.selected as usize) {
+                        mgr.info = Some(mgr.selected as usize);
                         let rows = manager_info_rows(app);
                         screen.set_detail_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
                         screen.set_detail_offset(0);
@@ -4376,24 +4298,25 @@ pub fn panel(
                         eprintln!("screen         app manager: {}", app.name);
                     }
                 } else if key == FlipperKey::Edit && screen.get_screen() == Screen::ManagerInfo {
-                    if let Some(at) = mgr_info {
+                    if let Some(at) = mgr.info {
                         let _ = begin_app!(at as i32);
                     }
                 } else if key == FlipperKey::Escape && screen.get_screen() == Screen::ManagerInfo {
-                    mgr_info = None;
+                    mgr.info = None;
                     apply_manager(
                         &screen,
-                        &apps,
-                        &mgr_offers,
-                        mgr_pickable,
-                        mgr_install,
-                        mgr_selected,
-                        mgr_scroll,
+                        &app_list.apps,
+                        &mgr.offers,
+                        mgr.pickable,
+                        mgr.install,
+                        mgr.selected,
+                        mgr.scroll,
                     );
                     screen.set_screen(Screen::Manager);
                 } else if key == FlipperKey::Run && screen.get_screen() == Screen::ManagerInfo {
-                    if let Some((at, app)) = mgr_info
-                        .and_then(|i| apps.get(i).map(|a| (i, a)))
+                    if let Some((at, app)) = mgr
+                        .info
+                        .and_then(|i| app_list.apps.get(i).map(|a| (i, a)))
                         .filter(|(_, a)| !a.shipped())
                     {
                         dialog = Some(Dialog {
@@ -4443,20 +4366,21 @@ pub fn panel(
                             // is what earns a card. It stays in the stack until Close
                             // or Kill, the same as a tracked submenu.
                             recents.open(MANAGER_TITLE, flipper_ui::switcher::Kind::Screen);
-                            apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
-                            apps_dirty = true;
-                            mgr_install = false;
-                            mgr_selected = 0;
-                            mgr_scroll = 0;
-                            mgr_info = None;
+                            app_list.apps =
+                                flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
+                            app_list.dirty = true;
+                            mgr.install = false;
+                            mgr.selected = 0;
+                            mgr.scroll = 0;
+                            mgr.info = None;
                             apply_manager(
                                 &screen,
-                                &apps,
-                                &mgr_offers,
-                                mgr_pickable,
-                                mgr_install,
-                                mgr_selected,
-                                mgr_scroll,
+                                &app_list.apps,
+                                &mgr.offers,
+                                mgr.pickable,
+                                mgr.install,
+                                mgr.selected,
+                                mgr.scroll,
                             );
                             screen.set_screen(Screen::Manager);
                             press.cancel();
@@ -4466,27 +4390,28 @@ pub fn panel(
                             // Read the folder again: a bundle copied onto the
                             // device between two visits belongs in this list.
                             let scan = Instant::now();
-                            apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
-                            apps_dirty = true;
+                            app_list.apps =
+                                flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
+                            app_list.dirty = true;
                             eprintln!(
                                 "apps           {} found in {:.1}ms",
-                                apps.len(),
+                                app_list.apps.len(),
                                 scan.elapsed().as_secs_f32() * 1000.0
                             );
                             // Opened at the top, whatever folder was last looked in:
                             // the list is entered from the menu, and arriving deep
                             // inside it with no sign of where would read as a bug.
-                            app_path.clear();
-                            app_selected = 0;
-                            app_scroll = 0;
-                            let rows = app_rows(&apps, &app_path);
+                            app_list.path.clear();
+                            app_list.selected = 0;
+                            app_list.scroll = 0;
+                            let rows = app_rows(&app_list.apps, &app_list.path);
                             apply_app_list(
                                 &screen,
-                                &app_labels(&apps, &rows, &app_path),
-                                app_selected,
+                                &app_labels(&app_list.apps, &rows, &app_list.path),
+                                app_list.selected,
                                 &EMPTY_BUTTONS,
-                                app_scroll,
-                                &app_path,
+                                app_list.scroll,
+                                &app_list.path,
                             );
                             screen.set_screen(Screen::Apps);
                             // `pressed` is shared by both lists, so a flash still
@@ -4708,22 +4633,24 @@ pub fn panel(
                         );
                         continue;
                     }
-                    if deps.is_some() && pending_app!() == Some(name.as_str()) {
-                        deps_detached = false;
+                    if deps_view.stage.is_some() && pending_app!() == Some(name.as_str()) {
+                        deps_view.detached = false;
                         eprintln!("app            back to the install log (card, tick)");
                         continue;
                     }
                     launch_card(&screen, &mut recents, &mut stack, &name, kind, &net_now);
-                    mgr_dirty |= name == MANAGER_TITLE;
+                    mgr.dirty |= name == MANAGER_TITLE;
                 }
                 Some(flipper_ui::switcher::Action::Close) => {
                     eprintln!("switcher       closing back to {:?} (tick)", before_switcher);
                     switcher = None;
-                    screen.set_screen(if (deps.is_some() && !deps_detached) || dialog.is_some() {
-                        Screen::Apps
-                    } else {
-                        before_switcher
-                    });
+                    screen.set_screen(
+                        if (deps_view.stage.is_some() && !deps_view.detached) || dialog.is_some() {
+                            Screen::Apps
+                        } else {
+                            before_switcher
+                        },
+                    );
                 }
                 Some(flipper_ui::switcher::Action::Kill(name, _)) => {
                     // Dropping the session signals the app's process group, so a game
@@ -4838,33 +4765,34 @@ pub fn panel(
         // The install log is its own screen: it can outlast several frames and has
         // more lines than a dialog can hold.
         if switcher.is_none()
-            && !deps_detached
-            && matches!(deps, Some(Deps::Installing(..)) | Some(Deps::Done(..)))
+            && !deps_view.detached
+            && matches!(deps_view.stage, Some(Deps::Installing(..)) | Some(Deps::Done(..)))
         {
             let visible = flipper_ui::theme::count::LOG_VISIBLE_LINES;
-            let total = deps_log.len() as i32;
+            let total = deps_view.log.len() as i32;
             let bottom = (total - visible).max(0);
             // Following stops when the user scrolls back and resumes when they
             // return to the bottom, so a long apt run can be read as it goes.
-            if deps_offset >= bottom {
-                deps_follow = true;
+            if deps_view.offset >= bottom {
+                deps_view.follow = true;
             }
             // Follow in both stages, not just while installing: the last lines
             // arrive in the same iteration as the result, so a check for
             // Installing here leaves them off the bottom of the screen for good.
-            if deps_follow {
-                deps_offset = bottom;
+            if deps_view.follow {
+                deps_view.offset = bottom;
             }
-            deps_offset = deps_offset.clamp(0, bottom);
-            let window: Vec<slint::SharedString> = deps_log
+            deps_view.offset = deps_view.offset.clamp(0, bottom);
+            let window: Vec<slint::SharedString> = deps_view
+                .log
                 .iter()
-                .skip(deps_offset as usize)
+                .skip(deps_view.offset as usize)
                 .take(visible as usize)
                 .map(|l| slint::SharedString::from(l.as_str()))
                 .collect();
-            let done = matches!(deps, Some(Deps::Done(_, Ok(()))));
+            let done = matches!(deps_view.stage, Some(Deps::Done(_, Ok(()))));
             screen.set_app_title(
-                match &deps {
+                match &deps_view.stage {
                     Some(Deps::Done(_, Ok(()))) => "Ready",
                     Some(Deps::Done(_, Err(_))) => "Failed",
                     _ => "Working",
@@ -4873,10 +4801,11 @@ pub fn panel(
             );
             screen.set_app_lines(slint::ModelRc::new(slint::VecModel::from(window)));
             screen.set_app_log_total(total);
-            screen.set_app_log_offset(deps_offset);
+            screen.set_app_log_offset(deps_view.offset);
             // A failed install offers the same key it was started with, and the same
             // word: Install again, not something called Retry.
-            let again = matches!(&deps, Some(Deps::Done(_, Err(_)))) && deps_missing.is_some();
+            let again = matches!(&deps_view.stage, Some(Deps::Done(_, Err(_))))
+                && deps_view.missing.is_some();
             screen.set_app_buttons(demo::labels(&if done {
                 ["", "", "", "", "Run"]
             } else if again {
@@ -5044,16 +4973,17 @@ pub fn panel(
             // over.
             #[cfg(feature = "wayland")]
             if net_now.portal && !was {
-                apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
-                apps_dirty = true;
-                let browser = apps
+                app_list.apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
+                app_list.dirty = true;
+                let browser = app_list
+                    .apps
                     .iter()
                     .position(|a| a.bundle.file_name().is_some_and(|f| f == BROWSER_BUNDLE));
                 match browser {
                     Some(at) if demo::can_host_apps() => {
                         let page = flipper_ui::net::portal_page();
                         eprintln!("net            behind a captive portal, opening {page}");
-                        hosting.launch_args = Some((apps[at].name.clone(), vec![page]));
+                        hosting.launch_args = Some((app_list.apps[at].name.clone(), vec![page]));
                         let _ = open_app!(at, "for a captive portal");
                     }
                     _ => {

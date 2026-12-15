@@ -383,3 +383,140 @@ pub(crate) fn apply_app_list(
         buttons.iter().map(|h| slint::SharedString::from(h.as_str())).collect::<Vec<_>>(),
     )));
 }
+
+/// What the catalogue offers, and how far along asking is.
+///
+/// Asked in a thread every time the Install tab is opened, because it is a network
+/// round trip and the render loop cannot wait on one. Not asked at startup: most
+/// of the time nobody opens the tab, and a device with no network should not spend
+/// twenty seconds of every boot finding that out.
+///
+/// Every time rather than once, because the catalogue is somebody else's file and
+/// it changes. An index held for the life of the process goes on naming a download
+/// that has been renamed or withdrawn, and what the person sees for that is the
+/// server refusing a URL they cannot see and no way to ask again.
+pub(crate) enum Shop {
+    /// Nobody has opened the tab yet.
+    Closed,
+    /// A thread is fetching the index.
+    Opening(
+        std::sync::mpsc::Receiver<
+            Result<Vec<flipper_ui::catalogue::Listing>, flipper_ui::catalogue::Unavailable>,
+        >,
+    ),
+    /// What is on offer.
+    Open(Vec<flipper_ui::catalogue::Listing>),
+    /// Asked, and the answer was no. Why is on the notice row that replaced the
+    /// list, so it is not held twice.
+    Shut,
+}
+
+/// What an install sends back as it runs. One thread takes the whole queue, so a
+/// script and the runtime it needs are one operation that either finishes or does
+/// not, rather than two a person has to sequence.
+pub(crate) enum Step {
+    /// Starting on this one, of a queue this long.
+    Begin(String, usize, usize),
+    /// Bytes so far and bytes expected, for the file in hand.
+    Fetching(u64, u64),
+    Failed(String),
+    /// Every file in the queue arrived and passed its checksum.
+    Done,
+}
+
+/// An install under way: what it is fetching and how far it has got.
+pub(crate) struct Installing {
+    /// The name on the dialog, which is the file being fetched right now.
+    pub(crate) name: String,
+    /// Which of how many, so a two-file install says so.
+    pub(crate) at: usize,
+    pub(crate) of: usize,
+    pub(crate) so_far: u64,
+    pub(crate) total: u64,
+    pub(crate) rx: std::sync::mpsc::Receiver<Step>,
+}
+
+/// Installing an app's dependencies.
+///
+/// Three stages, each off the render loop because dpkg-query, apt and pip all
+/// block for a long time: a check when the app is opened, a dialog asking the
+/// user, then the install itself with its output on a log screen.
+pub(crate) enum Deps {
+    /// A check is running for the app at this index.
+    Checking(i32, std::sync::mpsc::Receiver<flipper_ui::app::Missing>),
+    /// The dialog is up, waiting for an answer.
+    Asking(i32, flipper_ui::app::Missing),
+    /// Installing, with output arriving and a result at the end.
+    Installing(
+        i32,
+        std::sync::mpsc::Receiver<String>,
+        std::sync::mpsc::Receiver<Result<(), String>>,
+    ),
+    /// Finished, with the log left on screen.
+    Done(i32, Result<(), String>),
+}
+
+/// The Apps screen: what is in the folder, and where the list is.
+pub(crate) struct AppList {
+    /// The bundles in the user's Apps folder. Re-read whenever the Apps screen opens,
+    /// so a file copied onto the device shows up without restarting this. Discovery
+    /// is a directory listing and a stat per bundle, which is nothing next to opening
+    /// a menu: a bundle is opened only the first time it is seen.
+    pub(crate) apps: Vec<flipper_ui::AppEntry>,
+    pub(crate) selected: i32,
+    /// The folder the app list is showing, empty at the top. Apps live in folders
+    /// under apps/ and the list browses them, so this is where Back goes to.
+    pub(crate) path: Vec<String>,
+    /// First visible row of the app list. More apps than the viewport holds means
+    /// the list scrolls and shows a bar, exactly as the menu does.
+    pub(crate) scroll: i32,
+    /// Draw the list again the next turn it is on screen, as the manager's `dirty`
+    /// does, and true to start with because that body holds nothing until somebody
+    /// walks into it.
+    ///
+    /// Its rows are only built on the way in, which was fine while the only way to
+    /// reach it was to walk there. An app started from the browser has no list
+    /// behind it, so closing one handed the screen back to an Apps list that had
+    /// never been drawn, and it came back empty.
+    pub(crate) dirty: bool,
+}
+
+/// The app manager: which tab, which row, and which app the info page is about.
+/// `dirty` asks for its list to be drawn again on the next turn it is on screen,
+/// which is how it comes back right after an app started from it has run: the list
+/// body is shared with the Apps screen, and whatever was drawn into it in between is
+/// not the manager's.
+pub(crate) struct Manager {
+    pub(crate) install: bool,
+    pub(crate) selected: i32,
+    pub(crate) scroll: i32,
+    pub(crate) info: Option<usize>,
+    pub(crate) dirty: bool,
+    pub(crate) shop: Shop,
+    /// The Install tab's rows, rebuilt when the catalogue arrives or an install
+    /// finishes rather than on every draw: building them stats every file, and
+    /// whether they can be chosen at all.
+    pub(crate) offers: Vec<AppLabel>,
+    pub(crate) pickable: bool,
+    pub(crate) installing: Option<Installing>,
+}
+
+/// The dependency flow of the app being opened, and the log of its install.
+pub(crate) struct DepsView {
+    pub(crate) stage: Option<Deps>,
+    pub(crate) log: Vec<String>,
+    pub(crate) offset: i32,
+    /// Stick to the tail while output arrives, until the user scrolls back. Same
+    /// behaviour as an app's own log: watch it live, or read what went past.
+    pub(crate) follow: bool,
+    /// Whether the user has walked away from the install's log. apt keeps running and
+    /// its lines keep arriving; this only says the panel is showing something else, which
+    /// is what makes a long install survivable. The app's card in the deck brings it back,
+    /// and so does its row.
+    pub(crate) detached: bool,
+    /// What the install was asked to do, kept so it can be asked again. An install that
+    /// failed is the case: the answer has not changed, and making the user walk back out
+    /// to the list and in again to say the same thing is a worse answer than a key on the
+    /// screen they are already looking at.
+    pub(crate) missing: Option<flipper_ui::app::Missing>,
+}
