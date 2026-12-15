@@ -4514,9 +4514,8 @@ fn apply_idle(
     screen.set_idle_classic(!matches!(kind, "desktop" | "basic"));
     // Clamped here as well as on a key: a cable coming out shortens the list, and a
     // window left past the end drew every line invisible and an empty screen.
-    let lines = flipper_ui::status::idle_lines(&idle.links);
-    let scroll =
-        scroll.min(flipper_ui::status::idle_scroll_max(&lines, screen.get_links_h() as i32));
+    let lines = flipper_ui::idle::idle_lines(&idle.links);
+    let scroll = scroll.min(flipper_ui::idle::idle_scroll_max(&lines, screen.get_links_h() as i32));
     screen.set_link_offset(lines.get(scroll).map_or(0.0, |l| l.y as f32));
     screen.set_links(slint::ModelRc::new(slint::VecModel::from(
         lines
@@ -8038,8 +8037,8 @@ fn panel(
                 && screen.get_idle_classic()
                 && matches!(event.key, FlipperKey::Up | FlipperKey::Down)
             {
-                let lines = flipper_ui::status::idle_lines(&idle.links);
-                let last = flipper_ui::status::idle_scroll_max(&lines, screen.get_links_h() as i32);
+                let lines = flipper_ui::idle::idle_lines(&idle.links);
+                let last = flipper_ui::idle::idle_scroll_max(&lines, screen.get_links_h() as i32);
                 link_scroll = match event.key {
                     FlipperKey::Down => (link_scroll + 1).min(last),
                     _ => link_scroll.saturating_sub(1),

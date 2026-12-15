@@ -23,6 +23,7 @@ pub mod font;
 pub mod gpu;
 #[cfg(feature = "device")]
 pub mod haptic;
+pub mod idle;
 pub mod ipc;
 pub(crate) mod json;
 pub mod key;
