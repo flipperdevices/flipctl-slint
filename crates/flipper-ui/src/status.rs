@@ -366,21 +366,23 @@ fn is_gadget(name: &str) -> bool {
 /// The badge: whether there is a modem, what it is connected over, and how strong.
 ///
 /// The first modem in the Network menu's order, so the M.2 slot when it has one. A
-/// lock and a clone of what `mm`'s thread last read, so nothing here touches the
+/// lock and a clone of what `modem_manager`'s thread last read, so nothing here touches the
 /// modem or the bus: ModemManager announces its changes and that thread listens.
 /// The strength is the 5G Modem screen's own, from RSRP, so the badge's five bars
 /// and the screen's ten agree. A modem switched off, by its switch or by Airplane
 /// Mode, has no badge: the next one in that order does, or none.
 fn read_modem() -> (bool, &'static str, i32) {
-    let modems = crate::mm::modems();
-    let ordered = crate::mm::ordered(&modems);
-    let blocked = crate::mm::m2_blocked();
-    let on = ordered.iter().find(|(name, m)| !crate::mm::off(m, blocked && name == "M.2"));
+    let modems = crate::modem_manager::modems();
+    let ordered = crate::modem_manager::ordered(&modems);
+    let blocked = crate::modem_manager::m2_blocked();
+    let on =
+        ordered.iter().find(|(name, m)| !crate::modem_manager::off(m, blocked && name == "M.2"));
     let Some((_, m)) = on else {
         return (false, "--", 0);
     };
-    let tech = crate::mm::Tech::from_bits(m.access_tech).map_or("--", crate::mm::Tech::badge);
-    (true, tech, crate::mm::percent(m).map_or(0, i32::from))
+    let tech = crate::modem_manager::Tech::from_bits(m.access_tech)
+        .map_or("--", crate::modem_manager::Tech::badge);
+    (true, tech, crate::modem_manager::percent(m).map_or(0, i32::from))
 }
 
 /// One network interface worth showing on the idle screen, with every address it has.

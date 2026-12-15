@@ -1,17 +1,17 @@
 //! The 5G Modem pages, as plain data: what the Network menu and the modem's own
-//! screen make of the modems `mm` reports.
+//! screen make of the modems `modem_manager` reports.
 //!
-//! Nothing here talks to ModemManager or reads what it says; `mm` does both, from
-//! which modem is which to which band a channel is in. Nothing here draws either: the
-//! binary maps `Line` onto the detail screen's rows. What is left is every decision
-//! the pages make -- what state to say, where each run of text goes, which connector
-//! a receive path is on -- and those are tested here against what the RM520N-GL on
-//! the test unit reported.
+//! Nothing here talks to ModemManager or reads what it says; `modem_manager` does
+//! both, from which modem is which to which band a channel is in. Nothing here draws
+//! either: the binary maps `Line` onto the detail screen's rows. What is left is
+//! every decision the pages make -- what state to say, where each run of text goes,
+//! which connector a receive path is on -- and those are tested here against what
+//! the RM520N-GL on the test unit reported.
 //!
 //! The plan these follow is the docs site's `cpu-software/flipctl/5g-modem-app`.
 
 use crate::font;
-use crate::mm::{
+use crate::modem_manager::{
     api, band, bands, bars, ordered, percent, port, short, Antennas, Band, Cell, Lte, Modem, Nr,
     Rat, Tech, Umts, PATHS,
 };
@@ -683,8 +683,8 @@ fn network(m: &Modem, rates: Rates) -> Vec<Line> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mm::fixtures::{at, rm520};
-    use crate::mm::{antennas, Bearer};
+    use crate::modem_manager::fixtures::{at, rm520};
+    use crate::modem_manager::{antennas, Bearer};
 
     #[test]
     fn one_modem_or_none_is_one_entry_without_a_port() {

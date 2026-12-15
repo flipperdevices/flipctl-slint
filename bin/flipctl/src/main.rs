@@ -353,7 +353,7 @@ mod demo {
         thread_local! {
             static HELD: std::cell::RefCell<Held> = const { std::cell::RefCell::new(None) };
         }
-        let generation = flipper_ui::mm::generation();
+        let generation = flipper_ui::modem_manager::generation();
         HELD.with_borrow_mut(|held| match held {
             Some((at, read, entries))
                 if *at == generation && read.elapsed() < std::time::Duration::from_secs(1) =>
@@ -362,8 +362,8 @@ mod demo {
             }
             _ => {
                 let entries = flipper_ui::modem::entries(
-                    &flipper_ui::mm::modems(),
-                    flipper_ui::mm::m2_blocked(),
+                    &flipper_ui::modem_manager::modems(),
+                    flipper_ui::modem_manager::m2_blocked(),
                 );
                 *held = Some((generation, std::time::Instant::now(), entries.clone()));
                 entries
@@ -1047,7 +1047,7 @@ mod detail {
         Routing(flipper_ui::route_watch::RouteWatch),
         Disk(Watch<Disks>),
         Battery(Watch<Battery>),
-        /// Not a poller: ModemManager says when something changes. See `mm`.
+        /// Not a poller: ModemManager says when something changes. See `modem_manager`.
         Modem(ModemScreen),
         /// Not a poller either: the channel is a choice, not a measurement, and
         /// asking what it offers is a read rather than a watch.
@@ -1704,9 +1704,9 @@ mod detail {
         /// GPIO request a time, and asked for by every part of a redraw.
         card: std::cell::Cell<Option<Option<flipper_ui::simsel::Card>>>,
         speed: std::cell::RefCell<Speed>,
-        _focus: flipper_ui::mm::Focus,
+        _focus: flipper_ui::modem_manager::Focus,
         /// Held while the Signal page is open: the per-antenna readings.
-        antennas: std::cell::RefCell<Option<flipper_ui::mm::AntennaFocus>>,
+        antennas: std::cell::RefCell<Option<flipper_ui::modem_manager::AntennaFocus>>,
         /// A SIM switch whose restart has not run its course: when it was asked for,
         /// and whether the modem has left the bus since.
         switching: std::cell::Cell<Option<(std::time::Instant, bool)>>,
@@ -1730,9 +1730,9 @@ mod detail {
 
     impl ModemScreen {
         /// This screen's modem, newest reading.
-        fn modem(&self) -> Option<flipper_ui::mm::Modem> {
-            let modems = flipper_ui::mm::modems();
-            let found = flipper_ui::mm::ordered(&modems)
+        fn modem(&self) -> Option<flipper_ui::modem_manager::Modem> {
+            let modems = flipper_ui::modem_manager::modems();
+            let found = flipper_ui::modem_manager::ordered(&modems)
                 .into_iter()
                 .find(|(name, _)| self.key.is_empty() || *name == self.key)
                 .map(|(_, m)| m.clone())
@@ -1770,8 +1770,8 @@ mod detail {
             self.switching.set(Some((std::time::Instant::now(), false)));
         }
 
-        fn is_m2(m: Option<&flipper_ui::mm::Modem>, key: &str) -> bool {
-            m.map_or(key == "M.2", |m| flipper_ui::mm::port(&m.physdev).name == "M.2")
+        fn is_m2(m: Option<&flipper_ui::modem_manager::Modem>, key: &str) -> bool {
+            m.map_or(key == "M.2", |m| flipper_ui::modem_manager::port(&m.physdev).name == "M.2")
         }
 
         /// The main page, laid out.
@@ -1782,7 +1782,7 @@ mod detail {
             // bus, some fifteen seconds later: the modem shown until then is the one
             // being restarted.
             let m = m.filter(|_| !self.switching());
-            let blocked = m2 && flipper_ui::mm::m2_blocked();
+            let blocked = m2 && flipper_ui::modem_manager::m2_blocked();
             flipper_ui::modem::main_view(
                 m.as_ref(),
                 m2,
@@ -1892,12 +1892,12 @@ mod detail {
                 let mut held = self.antennas.borrow_mut();
                 let wanted = self.page == flipper_ui::modem::Page::Signal;
                 if wanted && held.is_none() {
-                    *held = Some(flipper_ui::mm::antenna_focus());
+                    *held = Some(flipper_ui::modem_manager::antenna_focus());
                 } else if !wanted {
                     *held = None;
                 }
             }
-            let now = flipper_ui::mm::generation();
+            let now = flipper_ui::modem_manager::generation();
             let mut dirty = self.generation.replace(now) != now;
             if dirty {
                 self.forget_card();
@@ -1933,7 +1933,7 @@ mod detail {
     /// The modem with what identifies it, the SIM and the connection replaced by
     /// placeholders: for screenshots that go into public documentation. Set by
     /// `FLIPCTL_MASK_IDS`, and only ever by hand.
-    fn masked(mut m: flipper_ui::mm::Modem) -> flipper_ui::mm::Modem {
+    fn masked(mut m: flipper_ui::modem_manager::Modem) -> flipper_ui::modem_manager::Modem {
         m.imei = "860000000000000".into();
         m.own_numbers = vec!["+447000000000".into()];
         if let Some(sim) = m.sim.as_mut() {
@@ -1995,10 +1995,10 @@ mod detail {
                 page: flipper_ui::modem::Page::Main,
                 selected: 0,
                 seen: Default::default(),
-                generation: std::cell::Cell::new(flipper_ui::mm::generation()),
+                generation: std::cell::Cell::new(flipper_ui::modem_manager::generation()),
                 card: Default::default(),
                 speed: Default::default(),
-                _focus: flipper_ui::mm::focus(),
+                _focus: flipper_ui::modem_manager::focus(),
                 antennas: Default::default(),
                 switching: Default::default(),
                 last_physdev: Default::default(),
@@ -4737,8 +4737,9 @@ fn png(
         // watcher reads on a thread of its own: give it its first reading.
         if name == "network" {
             let until = std::time::Instant::now() + Duration::from_secs(3);
-            let _ = flipper_ui::mm::modems();
-            while flipper_ui::mm::generation() == 0 && std::time::Instant::now() < until {
+            let _ = flipper_ui::modem_manager::modems();
+            while flipper_ui::modem_manager::generation() == 0 && std::time::Instant::now() < until
+            {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
@@ -6095,7 +6096,9 @@ fn panel(
                     net.set_airplane(!net_now.airplane);
                     // Back on, every modem starts its search afresh.
                     if net_now.airplane {
-                        flipper_ui::mm::reset_all_after(flipper_ui::mm::RADIO_SETTLE);
+                        flipper_ui::modem_manager::reset_all_after(
+                            flipper_ui::modem_manager::RADIO_SETTLE,
+                        );
                     }
                 }
             }
@@ -8617,7 +8620,7 @@ fn panel(
                                         eprintln!("modem          sim {}", card.other().name());
                                         m.switched();
                                         if let Some(dev) = m.physdev() {
-                                            flipper_ui::mm::reset(&dev);
+                                            flipper_ui::modem_manager::reset(&dev);
                                         }
                                         m.page = flipper_ui::modem::Page::Main;
                                         let trail =
@@ -8641,7 +8644,9 @@ fn panel(
                         }
                     } else if slot == Some(4) && d.act == DialogAct::ClearAirplane {
                         net.set_airplane(false);
-                        flipper_ui::mm::reset_all_after(flipper_ui::mm::RADIO_SETTLE);
+                        flipper_ui::modem_manager::reset_all_after(
+                            flipper_ui::modem_manager::RADIO_SETTLE,
+                        );
                         // menu.js proceeds to the action the dialog interrupted.
                         open_detail!(demo::Detail::Modem);
                         if let Some(detail::Live::Modem(m)) = live.as_ref() {
@@ -8937,8 +8942,8 @@ fn panel(
                         (FlipperKey::Ok, Some(What::Radio)) => {
                             if let Some(detail::Live::Modem(m)) = live.as_ref() {
                                 if m.has_switch() {
-                                    let block = !flipper_ui::mm::m2_blocked();
-                                    match flipper_ui::mm::set_m2_blocked(block) {
+                                    let block = !flipper_ui::modem_manager::m2_blocked();
+                                    match flipper_ui::modem_manager::set_m2_blocked(block) {
                                         Ok(()) => {
                                             eprintln!(
                                                 "modem          radio {}",
@@ -8949,9 +8954,9 @@ fn panel(
                                                 (!block).then(|| m.physdev()).flatten()
                                             {
                                                 m.switched();
-                                                flipper_ui::mm::reset_after(
+                                                flipper_ui::modem_manager::reset_after(
                                                     &dev,
-                                                    flipper_ui::mm::RADIO_SETTLE,
+                                                    flipper_ui::modem_manager::RADIO_SETTLE,
                                                 );
                                             }
                                         }
