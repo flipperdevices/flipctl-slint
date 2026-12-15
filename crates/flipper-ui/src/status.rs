@@ -373,14 +373,14 @@ fn is_gadget(name: &str) -> bool {
 /// Mode, has no badge: the next one in that order does, or none.
 fn read_modem() -> (bool, &'static str, i32) {
     let modems = crate::mm::modems();
-    let ordered = crate::modem::ordered(&modems);
+    let ordered = crate::mm::ordered(&modems);
     let blocked = crate::mm::m2_blocked();
-    let on = ordered.iter().find(|(name, m)| !crate::modem::off(m, blocked && name == "M.2"));
+    let on = ordered.iter().find(|(name, m)| !crate::mm::off(m, blocked && name == "M.2"));
     let Some((_, m)) = on else {
         return (false, "--", 0);
     };
-    let tech = crate::modem::Tech::from_bits(m.access_tech).map_or("--", crate::modem::Tech::badge);
-    (true, tech, crate::modem::percent(m).map_or(0, i32::from))
+    let tech = crate::mm::Tech::from_bits(m.access_tech).map_or("--", crate::mm::Tech::badge);
+    (true, tech, crate::mm::percent(m).map_or(0, i32::from))
 }
 
 /// One network interface worth showing on the idle screen, with every address it has.

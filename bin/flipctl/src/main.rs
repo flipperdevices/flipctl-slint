@@ -1730,9 +1730,9 @@ mod detail {
 
     impl ModemScreen {
         /// This screen's modem, newest reading.
-        fn modem(&self) -> Option<flipper_ui::modem::Modem> {
+        fn modem(&self) -> Option<flipper_ui::mm::Modem> {
             let modems = flipper_ui::mm::modems();
-            let found = flipper_ui::modem::ordered(&modems)
+            let found = flipper_ui::mm::ordered(&modems)
                 .into_iter()
                 .find(|(name, _)| self.key.is_empty() || *name == self.key)
                 .map(|(_, m)| m.clone())
@@ -1770,8 +1770,8 @@ mod detail {
             self.switching.set(Some((std::time::Instant::now(), false)));
         }
 
-        fn is_m2(m: Option<&flipper_ui::modem::Modem>, key: &str) -> bool {
-            m.map_or(key == "M.2", |m| flipper_ui::modem::port(&m.physdev).name == "M.2")
+        fn is_m2(m: Option<&flipper_ui::mm::Modem>, key: &str) -> bool {
+            m.map_or(key == "M.2", |m| flipper_ui::mm::port(&m.physdev).name == "M.2")
         }
 
         /// The main page, laid out.
@@ -1933,7 +1933,7 @@ mod detail {
     /// The modem with what identifies it, the SIM and the connection replaced by
     /// placeholders: for screenshots that go into public documentation. Set by
     /// `FLIPCTL_MASK_IDS`, and only ever by hand.
-    fn masked(mut m: flipper_ui::modem::Modem) -> flipper_ui::modem::Modem {
+    fn masked(mut m: flipper_ui::mm::Modem) -> flipper_ui::mm::Modem {
         m.imei = "860000000000000".into();
         m.own_numbers = vec!["+447000000000".into()];
         if let Some(sim) = m.sim.as_mut() {
