@@ -119,7 +119,7 @@ pub fn panel(
     use crate::screens::{apply_boot, apply_idle, apply_status, apply_wifi};
     #[cfg(feature = "wayland")]
     use crate::switcher::grey_image;
-    use crate::switcher::{card_of, front_card, launch_card, open_screen, stash_front};
+    use crate::switcher::{card_of, front_card, launch_card, open_screen, stash_front, Deck};
     use crate::{demo, detail, wifi};
 
     // Headless: the browser view is the only output and the only input, so cog
@@ -294,24 +294,17 @@ pub fn panel(
         app_list.apps.len(),
         app_list.apps.iter().map(|a| &a.name).collect::<Vec<_>>()
     );
-    // The switcher's own stack, which outlives any one switcher session, and the
-    // session itself while it is open.
-    let mut recents = flipper_ui::switcher::Recents::default();
-    let mut switcher: Option<flipper_ui::switcher::Switcher> = None;
+    let mut deck = Deck {
+        recents: flipper_ui::switcher::Recents::default(),
+        switcher: None,
+        card_images: Vec::new(),
+        before_switcher: Screen::Menu,
+        launched_from: Screen::Apps,
+        swallow_release: None,
+        dirty: false,
+        card_stash: Instant::now(),
+    };
 
-    // Snapshots turned into images, keyed by the buffer they came from: an
-    // animation asks for the same four images thirty times a second, and building
-    // them each time would allocate a megabyte a frame for nothing.
-    let mut card_images: Vec<(flipper_ui::switcher::Snapshot, slint::Image)> = Vec::new();
-    // The screen the deck was opened over, to go back to when it is dismissed.
-    // Leaving always landed on the menu, which is a level above the Apps list and so
-    // not where the user was: dismissing a deck should undo opening it and nothing
-    // else.
-    // The screen an app was started from, which is where Back goes: from an app, or
-    // from the deck opened over it. Never the deck itself, which is not a place the
-    // user was.
-    let mut before_switcher = Screen::Menu;
-    let mut launched_from = Screen::Apps;
     let mut mgr = Manager {
         install: false,
         selected: 0i32,
@@ -323,20 +316,6 @@ pub fn panel(
         pickable: false,
         installing: None,
     };
-
-    // A key whose release belongs to nobody: the one that opened the deck.
-    //
-    // The deck acts on releases, so the release of the very press that opened it
-    // was arriving as "choose the focused card", and one Tab both opened the deck
-    // and relaunched what was already in front. Every complaint today about the
-    // switcher hanging or landing in the wrong place came from that.
-    let mut swallow_release: Option<FlipperKey> = None;
-
-    // Whether the switcher's cards need handing over again. Slint compares a
-    // scalar but not a model, so a fresh model every pass marks the whole window
-    // dirty every pass: opening the switcher pinned the panel at its frame cap
-    // and 18% of a core while nothing moved.
-    let mut switch_dirty = false;
 
     // The last frame a hosted app put on the glass, kept only while one owns the
     // panel.
@@ -475,10 +454,6 @@ pub fn panel(
     let mut kb_for = KbFor::Profile(String::new());
     let mut kb_dirty = false;
     let mut kb_cursor_shown = false;
-    // When the card in front was last photographed. Cards are refreshed as the
-    // user works, not only when they switch away, so opening the switcher shows
-    // what each app is doing now rather than what it was doing when it lost focus.
-    let mut card_stash = Instant::now();
     // The app a pending question belongs to, by name. Its card is what the user is
     // looking at while the question is up.
     // Start the install for one app, from the answer already given. Both the dialog's
@@ -566,14 +541,14 @@ pub fn panel(
                     })
                     .ok();
                 let front = front_card(pending_front!(), open_screen(screen.get_screen(), &stack));
-                stash_front(&mut recents, front, &frame);
+                stash_front(&mut deck.recents, front, &frame);
                 // In the stack from the moment it is started, not from the moment it
                 // succeeds: an app waiting on an install is something the user set
                 // going, and its card is how they get back to the question.
-                recents.open(&entry.name, flipper_ui::switcher::Kind::App);
+                deck.recents.open(&entry.name, flipper_ui::switcher::Kind::App);
                 // Where Back from the app, or from its install, comes back to: the
                 // step it was started from, which in the manager is the info page.
-                launched_from = match screen.get_screen() {
+                deck.launched_from = match screen.get_screen() {
                     from @ (Screen::Manager | Screen::ManagerInfo) => from,
                     _ => Screen::Apps,
                 };
@@ -902,14 +877,14 @@ pub fn panel(
             let name = app_list.apps[at].name.clone();
             #[cfg(feature = "wayland")]
             if hosting.wl_apps.iter().any(|a| a.name == name) {
-                switcher = None;
+                deck.switcher = None;
                 hosting.wl_front = Some(name.clone());
                 hosting.wl_since = Instant::now();
                 hosting.wl_drawn = false;
                 hosting.wl_fresh = true;
                 screen.set_screen(Screen::Apps);
-                launched_from = Screen::Apps;
-                recents.open(&name, flipper_ui::switcher::Kind::App);
+                deck.launched_from = Screen::Apps;
+                deck.recents.open(&name, flipper_ui::switcher::Kind::App);
                 eprintln!("app            front is {name} (opened {})", $why);
                 break 'open Opened::Front;
             }
@@ -917,7 +892,7 @@ pub fn panel(
                 deps_view.detached = false;
                 break 'open Opened::Queued;
             }
-            switcher = None;
+            deck.switcher = None;
             app_list.path = app_list.apps[at].group.clone();
             let rows = app_rows(&app_list.apps, &app_list.path);
             app_list.selected =
@@ -1073,12 +1048,12 @@ pub fn panel(
             match deps_view.stage.take() {
                 Some(stage @ Deps::Installing(..)) if !deps_view.detached => {
                     deps_view.stage = Some(stage);
-                    stash_front(&mut recents, pending_app!().map(str::to_string), &frame);
+                    stash_front(&mut deck.recents, pending_app!().map(str::to_string), &frame);
                     deps_view.detached = true;
                 }
                 Some(Deps::Done(idx, Err(_))) if !deps_view.detached => {
                     if let Some(entry) = app_list.apps.get(idx as usize) {
-                        recents.close(&entry.name);
+                        deck.recents.close(&entry.name);
                     }
                 }
                 Some(Deps::Done(..)) if !deps_view.detached => {}
@@ -1358,19 +1333,19 @@ pub fn panel(
                     host.release(gone.place.clone(), gone.size.0, gone.size.1);
                 }
                 hosting.attention.remove(&gone.name);
-                recents.close(&gone.name);
-                if let Some(sw) = switcher.as_mut() {
+                deck.recents.close(&gone.name);
+                if let Some(sw) = deck.switcher.as_mut() {
                     if sw.drop_card(&gone.name) {
-                        switch_dirty = true;
+                        deck.dirty = true;
                         if sw.is_empty() {
-                            switcher = None;
-                            screen.set_screen(launched_from);
+                            deck.switcher = None;
+                            screen.set_screen(deck.launched_from);
                         }
                     }
                 }
                 if hosting.wl_front.as_deref() == Some(gone.name.as_str()) {
                     hosting.wl_front = None;
-                    screen.set_screen(launched_from);
+                    screen.set_screen(deck.launched_from);
                     window.request_redraw();
                 }
             }
@@ -1409,7 +1384,8 @@ pub fn panel(
         #[cfg(feature = "wayland")]
         if let Some(host) = hosting.host.as_mut() {
             // Every app the deck is showing, since every one of them is on screen.
-            let watched: Vec<String> = switcher
+            let watched: Vec<String> = deck
+                .switcher
                 .as_ref()
                 .map(|sw| sw.shown().into_iter().map(str::to_string).collect())
                 .unwrap_or_default();
@@ -1530,13 +1506,13 @@ pub fn panel(
                 if lost.is_empty() { "no apps".into() } else { lost.join(", ") }
             );
             for name in &lost {
-                recents.close(name);
+                deck.recents.close(name);
             }
             hosting.wl_apps.clear();
             hosting.host = None;
             if hosting.wl_front.is_some() {
                 hosting.wl_front = None;
-                screen.set_screen(launched_from);
+                screen.set_screen(deck.launched_from);
                 window.request_redraw();
             }
         }
@@ -1604,7 +1580,7 @@ pub fn panel(
                         {
                             let _ = entry;
                             // Back comes back to where begin_app! said it was started.
-                            if matches!(launched_from, Screen::Manager | Screen::ManagerInfo) {
+                            if matches!(deck.launched_from, Screen::Manager | Screen::ManagerInfo) {
                                 mgr.dirty = true;
                             }
                             #[cfg(feature = "wayland")]
@@ -1624,7 +1600,7 @@ pub fn panel(
                                 // request to leave it.
                                 drop_pending = true;
                                 if hosting.wl_front.is_some() {
-                                    recents.open(&entry.name, flipper_ui::switcher::Kind::App);
+                                    deck.recents.open(&entry.name, flipper_ui::switcher::Kind::App);
                                     continue;
                                 }
                             }
@@ -2041,8 +2017,8 @@ pub fn panel(
                     // Its card is the frame itself, shared rather than copied.
                     if hosting.front_carded.elapsed() >= Duration::from_secs(1) {
                         hosting.front_carded = Instant::now();
-                        recents.snapshot(&front, bytes.clone());
-                        switch_dirty = true;
+                        deck.recents.snapshot(&front, bytes.clone());
+                        deck.dirty = true;
                     }
                 }
             }
@@ -2144,11 +2120,11 @@ pub fn panel(
                         // had it still been in wl_apps: this branch takes it out first,
                         // so an app that ended while it was in front used to leave a
                         // card behind that led nowhere.
-                        recents.close(&gone.name);
+                        deck.recents.close(&gone.name);
                     }
                 }
                 hosting.wl_front = None;
-                screen.set_screen(launched_from);
+                screen.set_screen(deck.launched_from);
                 window.request_redraw();
             }
 
@@ -2171,13 +2147,14 @@ pub fn panel(
                     // over the app: Back from the deck is the way out, and it must
                     // not land back inside what it was opened over.
                     Away::Deck => {
-                        before_switcher = launched_from;
-                        swallow_release = Some(FlipperKey::AppSwitch);
-                        switcher = Some(flipper_ui::switcher::Switcher::open(&recents, true));
-                        switch_dirty = true;
+                        deck.before_switcher = deck.launched_from;
+                        deck.swallow_release = Some(FlipperKey::AppSwitch);
+                        deck.switcher =
+                            Some(flipper_ui::switcher::Switcher::open(&deck.recents, true));
+                        deck.dirty = true;
                         screen.set_screen(Screen::Switcher);
                     }
-                    Away::Back => screen.set_screen(launched_from),
+                    Away::Back => screen.set_screen(deck.launched_from),
                     Away::Home => go_home!(),
                 }
             }
@@ -2259,7 +2236,7 @@ pub fn panel(
                     event.key,
                     event.down,
                     screen.get_screen(),
-                    switcher.is_some(),
+                    deck.switcher.is_some(),
                     {
                         #[cfg(feature = "wayland")]
                         {
@@ -2277,8 +2254,8 @@ pub fn panel(
             // underneath never sees half a press.
             if usb_ask.is_some() {
                 if !event.down {
-                    if swallow_release == Some(event.key) {
-                        swallow_release = None;
+                    if deck.swallow_release == Some(event.key) {
+                        deck.swallow_release = None;
                     }
                     continue;
                 }
@@ -2286,11 +2263,11 @@ pub fn panel(
                     FlipperKey::Up => usb_ask.as_mut().unwrap().0.up(),
                     FlipperKey::Down => usb_ask.as_mut().unwrap().0.down(),
                     FlipperKey::Escape | FlipperKey::Back => {
-                        swallow_release = Some(event.key);
+                        deck.swallow_release = Some(event.key);
                         press.button(FlipperKey::Escape, 0, Instant::now() + flash);
                     }
                     FlipperKey::Ok | FlipperKey::Run => {
-                        swallow_release = Some(event.key);
+                        deck.swallow_release = Some(event.key);
                         press.button(FlipperKey::Run, 4, Instant::now() + flash);
                     }
                     _ => {}
@@ -2340,16 +2317,16 @@ pub fn panel(
             // The keyboard is the one screen that cares when a key is let go: a
             // held OK on the shift key latches caps lock.
             if !event.down {
-                if swallow_release == Some(event.key) {
-                    swallow_release = None;
+                if deck.swallow_release == Some(event.key) {
+                    deck.swallow_release = None;
                     continue;
                 }
-                if let Some(sw) = switcher.as_mut() {
-                    switch_dirty = true;
+                if let Some(sw) = deck.switcher.as_mut() {
+                    deck.dirty = true;
                     match sw.key(event.key) {
                         Some(flipper_ui::switcher::Action::Close) => {
-                            eprintln!("switcher       closing back to {:?}", before_switcher);
-                            switcher = None;
+                            eprintln!("switcher       closing back to {:?}", deck.before_switcher);
+                            deck.switcher = None;
                             // Back to the screen the deck was opened over. Nothing is
                             // focused and the recents order is untouched, so every app
                             // that was running still is, one Tab away. A question that
@@ -2361,12 +2338,12 @@ pub fn panel(
                                 {
                                     Screen::Apps
                                 } else {
-                                    before_switcher
+                                    deck.before_switcher
                                 },
                             );
                         }
                         Some(flipper_ui::switcher::Action::Launch(name, kind)) => {
-                            switcher = None;
+                            deck.switcher = None;
                             // A card for an app that is still being installed has nothing to
                             // launch: what it leads back to is the log.
                             if deps_view.stage.is_some() && pending_app!() == Some(name.as_str()) {
@@ -2374,7 +2351,14 @@ pub fn panel(
                                 eprintln!("app            back to the install log (card)");
                                 continue;
                             }
-                            launch_card(&screen, &mut recents, &mut stack, &name, kind, &net_now);
+                            launch_card(
+                                &screen,
+                                &mut deck.recents,
+                                &mut stack,
+                                &name,
+                                kind,
+                                &net_now,
+                            );
                             mgr.dirty |= name == MANAGER_TITLE;
                         }
                         Some(flipper_ui::switcher::Action::Kill(name, _)) => {
@@ -2396,16 +2380,16 @@ pub fn panel(
                                 drop(gone);
                                 if hosting.wl_front.as_deref() == Some(name.as_str()) {
                                     hosting.wl_front = None;
-                                    screen.set_screen(launched_from);
+                                    screen.set_screen(deck.launched_from);
                                     window.request_redraw();
                                 }
-                                recents.close(&name);
+                                deck.recents.close(&name);
                                 eprintln!("app            {name} killed");
                                 continue;
                             }
                             // Nothing to stop: a screen leaves the stack and that is the
                             // whole of it.
-                            recents.close(&name);
+                            deck.recents.close(&name);
                         }
                         None => {}
                     }
@@ -2439,7 +2423,7 @@ pub fn panel(
             // popped a menu level on its press, landing a level above where the
             // user had been. Everything the deck does with a key it does on the way
             // up, so a press has nowhere else to go.
-            if switcher.is_some() {
+            if deck.switcher.is_some() {
                 continue;
             }
 
@@ -2463,7 +2447,7 @@ pub fn panel(
             eprintln!(
                 "  handled on   screen={:?} switcher={} stack={}",
                 screen.get_screen(),
-                if switcher.is_some() { "open" } else { "closed" },
+                if deck.switcher.is_some() { "open" } else { "closed" },
                 stack.len()
             );
 
@@ -2479,10 +2463,16 @@ pub fn panel(
             // Say why nothing happened: an empty stack is a state the user cannot
             // see, and a key that silently does nothing is the hardest kind of
             // thing to report.
-            if event.key == FlipperKey::AppSwitch && switcher.is_none() && recents.is_empty() {
+            if event.key == FlipperKey::AppSwitch
+                && deck.switcher.is_none()
+                && deck.recents.is_empty()
+            {
                 eprintln!("switcher       nothing running to switch to");
             }
-            if event.key == FlipperKey::AppSwitch && switcher.is_none() && !recents.is_empty() {
+            if event.key == FlipperKey::AppSwitch
+                && deck.switcher.is_none()
+                && !deck.recents.is_empty()
+            {
                 // A question stays asked. Switching away hides it, dismissing the
                 // switcher brings it back, and it is still waiting for the same
                 // answer: an install that needed approving is not something to lose
@@ -2502,23 +2492,23 @@ pub fn panel(
                 // without being launched sat in the second slot: the very slot the
                 // focus starts on, which made every switch land back on it.
                 if let Some(name) = front.as_deref() {
-                    let kind = recents.kind(name).unwrap_or(flipper_ui::switcher::Kind::App);
-                    recents.open(name, kind);
+                    let kind = deck.recents.kind(name).unwrap_or(flipper_ui::switcher::Kind::App);
+                    deck.recents.open(name, kind);
                 }
-                stash_front(&mut recents, front, &frame);
+                stash_front(&mut deck.recents, front, &frame);
                 // Where dismissing the deck lands: the last screen of ours the user
                 // was on, which is never an app and never the deck itself. Recording
                 // the screen as it stands sent Back into the app the deck had been
                 // opened over, which is the one thing Back from the deck must not do:
                 // it is the way out, and the app stays running either way.
-                before_switcher = match screen.get_screen() {
-                    Screen::AppLog | Screen::Switcher => launched_from,
+                deck.before_switcher = match screen.get_screen() {
+                    Screen::AppLog | Screen::Switcher => deck.launched_from,
                     other => other,
                 };
-                eprintln!("switcher       opened over {:?}", before_switcher);
-                swallow_release = Some(FlipperKey::AppSwitch);
-                switcher = Some(flipper_ui::switcher::Switcher::open(&recents, on_top));
-                switch_dirty = true;
+                eprintln!("switcher       opened over {:?}", deck.before_switcher);
+                deck.swallow_release = Some(FlipperKey::AppSwitch);
+                deck.switcher = Some(flipper_ui::switcher::Switcher::open(&deck.recents, on_top));
+                deck.dirty = true;
                 press.cancel();
                 screen.set_screen(Screen::Switcher);
                 continue;
@@ -2584,12 +2574,12 @@ pub fn panel(
                                 // an install started from the row, since the app has no
                                 // output to draw one from yet.
                                 stash_front(
-                                    &mut recents,
+                                    &mut deck.recents,
                                     pending_app!().map(str::to_string),
                                     &frame,
                                 );
                                 deps_view.detached = true;
-                                screen.set_screen(launched_from);
+                                screen.set_screen(deck.launched_from);
                                 eprintln!("app            left the install log; it keeps going");
                             }
                             _ => {}
@@ -2621,7 +2611,7 @@ pub fn panel(
                                     // than guess at what was needed.
                                     _ => {
                                         deps_view.stage = None;
-                                        screen.set_screen(launched_from);
+                                        screen.set_screen(deck.launched_from);
                                     }
                                 }
                             }
@@ -2633,10 +2623,10 @@ pub fn panel(
                                 // to, and this is neither.
                                 if !ok {
                                     if let Some(entry) = app_list.apps.get(idx as usize) {
-                                        recents.close(&entry.name);
+                                        deck.recents.close(&entry.name);
                                     }
                                 }
-                                screen.set_screen(launched_from);
+                                screen.set_screen(deck.launched_from);
                             }
                             // A successful install runs the app it was for.
                             FlipperKey::Ok | FlipperKey::Run if ok => {
@@ -2647,7 +2637,7 @@ pub fn panel(
                                         // Back comes back to where begin_app! said it
                                         // was started, not to this log.
                                         if matches!(
-                                            launched_from,
+                                            deck.launched_from,
                                             Screen::Manager | Screen::ManagerInfo
                                         ) {
                                             mgr.dirty = true;
@@ -2675,7 +2665,7 @@ pub fn panel(
                                             // switch to it and back".
                                             drop_pending = true;
                                             if hosting.wl_front.is_some() {
-                                                recents.open(
+                                                deck.recents.open(
                                                     &entry.name,
                                                     flipper_ui::switcher::Kind::App,
                                                 );
@@ -3550,7 +3540,7 @@ pub fn panel(
                 // was holding every key. Only while it is actually on screen: with
                 // an app or the switcher in front it is covered, not asked, and a
                 // soft key pressed over there is not an answer to it.
-                let covered = switcher.is_some();
+                let covered = deck.switcher.is_some();
                 if let Some((choice, port)) = usb_ask.take() {
                     usb_dirty = true;
                     // The app underneath, if any, takes the panel back with its
@@ -3594,10 +3584,10 @@ pub fn panel(
                                     | Deps::Done(i, _) => *i,
                                 }) {
                                     if let Some(entry) = app_list.apps.get(idx as usize) {
-                                        recents.close(&entry.name);
+                                        deck.recents.close(&entry.name);
                                     }
                                 }
-                                screen.set_screen(launched_from);
+                                screen.set_screen(deck.launched_from);
                             }
                         }
                     } else if d.act == DialogAct::ForceUpdate {
@@ -3747,7 +3737,7 @@ pub fn panel(
                                 match app.uninstall() {
                                     Ok(()) => {
                                         eprintln!("apps           {} uninstalled", app.name);
-                                        recents.close(&app.name);
+                                        deck.recents.close(&app.name);
                                         app_list.apps = flipper_ui::bundle::discover_all(
                                             &flipper_ui::app::roots(),
                                         );
@@ -4351,7 +4341,7 @@ pub fn panel(
                             // than backing out of an app stops the app. Kill in the
                             // switcher is what removes one.
                             if demo::is_card_menu(next) {
-                                recents.open(next.title, flipper_ui::switcher::Kind::Screen);
+                                deck.recents.open(next.title, flipper_ui::switcher::Kind::Screen);
                             }
                             stack.last_mut().unwrap().1 = selected;
                             stack.last_mut().unwrap().2 = scroll;
@@ -4365,7 +4355,7 @@ pub fn panel(
                             // A place a person settles into and comes back to, which
                             // is what earns a card. It stays in the stack until Close
                             // or Kill, the same as a tracked submenu.
-                            recents.open(MANAGER_TITLE, flipper_ui::switcher::Kind::Screen);
+                            deck.recents.open(MANAGER_TITLE, flipper_ui::switcher::Kind::Screen);
                             app_list.apps =
                                 flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
                             app_list.dirty = true;
@@ -4546,9 +4536,10 @@ pub fn panel(
         // that stopped moving is exactly what a dead tile looks like. An app with no
         // card in the deck is not photographed into a drawer.
         #[cfg(feature = "wayland")]
-        if switcher.is_some() && hosting.carded.elapsed() >= hosting.card_watched {
+        if deck.switcher.is_some() && hosting.carded.elapsed() >= hosting.card_watched {
             hosting.carded = Instant::now();
-            let shown: Vec<String> = switcher
+            let shown: Vec<String> = deck
+                .switcher
                 .as_ref()
                 .map(|sw| sw.shown().into_iter().map(str::to_string).collect())
                 .unwrap_or_default();
@@ -4559,8 +4550,8 @@ pub fn panel(
                     // next. The frame is already panel-sized and grey, so a card is the
                     // frame itself: no fit, no copy, no wait.
                     if let Some(bytes) = app.session.fresh() {
-                        recents.snapshot(&name, bytes);
-                        switch_dirty = true;
+                        deck.recents.snapshot(&name, bytes);
+                        deck.dirty = true;
                         hosting.card_count += 1;
                         hosting.card_time += took.elapsed();
                     }
@@ -4570,9 +4561,9 @@ pub fn panel(
             // A deck that is already open holds its own copy of the cards, so the new
             // pictures have to be handed to it: updating Recents alone left the deck
             // showing whatever each app looked like when it was opened.
-            if let Some(sw) = switcher.as_mut() {
-                if sw.refresh_from(&recents) {
-                    switch_dirty = true;
+            if let Some(sw) = deck.switcher.as_mut() {
+                if sw.refresh_from(&deck.recents) {
+                    deck.dirty = true;
                 }
             }
         }
@@ -4598,19 +4589,19 @@ pub fn panel(
 
         // A second's worth of staleness at most, and only a 36KB copy when there is
         // something in front worth photographing.
-        if switcher.is_none() && card_stash.elapsed() >= Duration::from_secs(1) {
-            card_stash = Instant::now();
+        if deck.switcher.is_none() && deck.card_stash.elapsed() >= Duration::from_secs(1) {
+            deck.card_stash = Instant::now();
             let front = front_card(pending_front!(), open_screen(screen.get_screen(), &stack));
-            stash_front(&mut recents, front, &frame);
+            stash_front(&mut deck.recents, front, &frame);
         }
 
         // The switcher, while it is open. Its cards are rebuilt on every frame of
         // an animation, which is what an animation is; at rest nothing changes and
         // the loop settles.
-        if let Some(sw) = switcher.as_mut() {
+        if let Some(sw) = deck.switcher.as_mut() {
             match sw.tick() {
                 Some(flipper_ui::switcher::Action::Launch(name, kind)) => {
-                    switcher = None;
+                    deck.switcher = None;
                     // A hosted app has been drawing all along on its own output, so
                     // bringing it back is naming it: the next turn of the loop reads
                     // its frame and puts it on the panel.
@@ -4622,14 +4613,14 @@ pub fn panel(
                         hosting.wl_fresh = true;
                         // Our own UI goes back to the screen behind the deck. Left on
                         // the deck it would draw a switcher that is no longer open.
-                        screen.set_screen(before_switcher);
+                        screen.set_screen(deck.before_switcher);
                         // Back from here goes where the deck was opened over, not
                         // where the app happened to be started an hour ago.
-                        launched_from = before_switcher;
-                        recents.open(&name, kind);
+                        deck.launched_from = deck.before_switcher;
+                        deck.recents.open(&name, kind);
                         eprintln!(
                             "app            front is {name} (card, back goes to {:?})",
-                            launched_from
+                            deck.launched_from
                         );
                         continue;
                     }
@@ -4638,17 +4629,17 @@ pub fn panel(
                         eprintln!("app            back to the install log (card, tick)");
                         continue;
                     }
-                    launch_card(&screen, &mut recents, &mut stack, &name, kind, &net_now);
+                    launch_card(&screen, &mut deck.recents, &mut stack, &name, kind, &net_now);
                     mgr.dirty |= name == MANAGER_TITLE;
                 }
                 Some(flipper_ui::switcher::Action::Close) => {
-                    eprintln!("switcher       closing back to {:?} (tick)", before_switcher);
-                    switcher = None;
+                    eprintln!("switcher       closing back to {:?} (tick)", deck.before_switcher);
+                    deck.switcher = None;
                     screen.set_screen(
                         if (deps_view.stage.is_some() && !deps_view.detached) || dialog.is_some() {
                             Screen::Apps
                         } else {
-                            before_switcher
+                            deck.before_switcher
                         },
                     );
                 }
@@ -4666,22 +4657,22 @@ pub fn panel(
                         drop(gone);
                         if hosting.wl_front.as_deref() == Some(name.as_str()) {
                             hosting.wl_front = None;
-                            screen.set_screen(launched_from);
+                            screen.set_screen(deck.launched_from);
                             window.request_redraw();
                         }
-                        recents.close(&name);
+                        deck.recents.close(&name);
                         eprintln!("app            {name} killed");
                         continue;
                     }
-                    recents.close(&name);
+                    deck.recents.close(&name);
                 }
                 None => {}
             }
         }
-        if let Some(sw) = switcher.as_ref().filter(|sw| sw.animating() || switch_dirty) {
-            switch_dirty = sw.animating();
+        if let Some(sw) = deck.switcher.as_ref().filter(|sw| sw.animating() || deck.dirty) {
+            deck.dirty = sw.animating();
             let cards: Vec<flipper_ui::ui::SwitchCard> =
-                sw.placed().into_iter().map(|p| card_of(&p, &mut card_images)).collect();
+                sw.placed().into_iter().map(|p| card_of(&p, &mut deck.card_images)).collect();
             screen.set_switch_cards(slint::ModelRc::new(slint::VecModel::from(cards)));
             screen.set_switch_can_kill(sw.can_kill());
             screen.set_switch_pressed_slot(press.soft_slot());
@@ -4764,7 +4755,7 @@ pub fn panel(
 
         // The install log is its own screen: it can outlast several frames and has
         // more lines than a dialog can hold.
-        if switcher.is_none()
+        if deck.switcher.is_none()
             && !deps_view.detached
             && matches!(deps_view.stage, Some(Deps::Installing(..)) | Some(Deps::Done(..)))
         {
@@ -5228,7 +5219,7 @@ pub fn panel(
         // The switcher is part of the key: a dialog does not draw over the cards,
         // and closing the switcher has to put it back, which means the comparison
         // has to notice the switcher opening and closing.
-        let covered = switcher.is_some();
+        let covered = deck.switcher.is_some();
         let dialog_key = (
             covered,
             dialog.as_ref().filter(|_| !covered).map(|d| (d.lines.clone(), d.left, d.right)),

@@ -173,3 +173,40 @@ pub(crate) fn card_of(
         killing: p.killing,
     }
 }
+
+/// The app switcher, and what the loop keeps between its sessions.
+pub(crate) struct Deck {
+    /// The switcher's own stack, which outlives any one switcher session, and the
+    /// session itself while it is open.
+    pub(crate) recents: flipper_ui::switcher::Recents,
+    pub(crate) switcher: Option<flipper_ui::switcher::Switcher>,
+    /// Snapshots turned into images, keyed by the buffer they came from: an
+    /// animation asks for the same four images thirty times a second, and building
+    /// them each time would allocate a megabyte a frame for nothing.
+    pub(crate) card_images: Vec<(flipper_ui::switcher::Snapshot, slint::Image)>,
+    /// The screen the deck was opened over, to go back to when it is dismissed.
+    /// Leaving always landed on the menu, which is a level above the Apps list and so
+    /// not where the user was: dismissing a deck should undo opening it and nothing
+    /// else.
+    pub(crate) before_switcher: flipper_ui::ui::Screen,
+    /// The screen an app was started from, which is where Back goes: from an app, or
+    /// from the deck opened over it. Never the deck itself, which is not a place the
+    /// user was.
+    pub(crate) launched_from: flipper_ui::ui::Screen,
+    /// A key whose release belongs to nobody: the one that opened the deck.
+    ///
+    /// The deck acts on releases, so the release of the very press that opened it
+    /// was arriving as "choose the focused card", and one Tab both opened the deck
+    /// and relaunched what was already in front. Every complaint today about the
+    /// switcher hanging or landing in the wrong place came from that.
+    pub(crate) swallow_release: Option<flipper_ui::FlipperKey>,
+    /// Whether the switcher's cards need handing over again. Slint compares a
+    /// scalar but not a model, so a fresh model every pass marks the whole window
+    /// dirty every pass: opening the switcher pinned the panel at its frame cap
+    /// and 18% of a core while nothing moved.
+    pub(crate) dirty: bool,
+    /// When the card in front was last photographed. Cards are refreshed as the
+    /// user works, not only when they switch away, so opening the switcher shows
+    /// what each app is doing now rather than what it was doing when it lost focus.
+    pub(crate) card_stash: std::time::Instant,
+}
