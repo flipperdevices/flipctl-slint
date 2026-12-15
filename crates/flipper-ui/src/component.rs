@@ -28,13 +28,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::json;
-use crate::update::SERVER;
 
+/// Where the build server publishes its artefacts.
+pub const SERVER: &str = "https://dl-linux-images.flipp.dev";
 /// The update directory: channels, each with its versions, each with its files.
 pub const DIRECTORY: &str = "https://cdn-update.flipper.net.flipp.dev/flipper-one/directory.json";
 
 /// The board's `target` in the directory for the boot menu and recovery images.
-const BOARD: &str = "flipper-one";
+pub(crate) const BOARD: &str = "flipper-one";
 
 /// How far back to look for a build on the channel. The MCU builder publishes every
 /// pull request too, so `dev` can be a few builds down.
@@ -268,48 +269,10 @@ pub fn channels(directory: &str) -> Vec<DirChannel> {
 }
 
 /// The installer's order of two channel ids: [`CHANNEL_ORDER`], then by name.
-fn channel_order(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn channel_order(a: &str, b: &str) -> std::cmp::Ordering {
     let rank =
         |id: &str| CHANNEL_ORDER.iter().position(|o| *o == id).unwrap_or(CHANNEL_ORDER.len());
     rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
-}
-
-/// Every installer image the directory offers this board: channel by channel in the
-/// installer's order, each channel's versions newest first. The directory gives no
-/// size, so `bytes` is 0 and a download's progress has no denominator.
-pub fn installers(directory: &str) -> Vec<crate::update::Image> {
-    let mut channels: Vec<(String, &str)> = json::records(directory, "channels")
-        .into_iter()
-        .filter_map(|c| Some((json::string(c, "id")?, c)))
-        .collect();
-    channels.sort_by(|a, b| channel_order(&a.0, &b.0));
-    let mut out = Vec::new();
-    for (id, channel) in channels {
-        let mut versions = json::records(channel, "versions");
-        versions.sort_by_key(|v| std::cmp::Reverse(json::number(v, "timestamp").unwrap_or(0)));
-        for version in versions {
-            let Some(file) = json::records(version, "files").into_iter().find(|f| {
-                json::string(f, "type").as_deref() == Some("installer")
-                    && json::string(f, "target").as_deref() == Some(BOARD)
-            }) else {
-                continue;
-            };
-            let (Some(name), Some(url)) =
-                (json::string(version, "version"), json::string(file, "url"))
-            else {
-                continue;
-            };
-            out.push(crate::update::Image {
-                version: name,
-                url,
-                bytes: 0,
-                sha256: json::string(file, "sha256").unwrap_or_default(),
-                revision: String::new(),
-                channel: id.clone(),
-            });
-        }
-    }
-    out
 }
 
 /// A file offered for a part.
@@ -858,44 +821,12 @@ mod tests {
         assert!(channels("").is_empty());
     }
 
-    /// Each channel's installer for this board, in the installer's channel order and
-    /// newest first; another board's, and a version without one, are not offered.
     #[test]
     fn a_channel_reads_as_its_label_and_a_branch_as_it_is() {
         assert_eq!(branch_label("nightly"), "Nightly");
         assert_eq!(branch_label("release-candidate"), "Release candidate");
         assert_eq!(branch_label("refs/pull/242/head"), "refs/pull/242/head");
         assert_eq!(branch_label("profile-rename"), "profile-rename");
-    }
-
-    #[test]
-    fn the_installers_are_the_boards_own() {
-        let file = |kind: &str, target: &str, n: &str| {
-            format!(
-                r#"{{"url":"https://cdn/{n}/{target}/installer-falcon.itb","sha256":"s{n}","type":"{kind}","target":"{target}"}}"#
-            )
-        };
-        let directory = format!(
-            r#"{{"channels":[
- {{"id":"nightly","versions":[{{"version":"20261209","timestamp":20,"files":[{}]}},{{"version":"20261210","timestamp":30,"files":[{},{}]}}]}},
- {{"id":"release","versions":[{{"version":"0.1.0","timestamp":10,"files":[{}]}},{{"version":"bare","timestamp":40,"files":[{}]}}]}}]}}"#,
-            file("installer", "flipper-one", "a"),
-            file("installer", "evb", "b"),
-            file("installer", "flipper-one", "c"),
-            file("installer", "flipper-one", "d"),
-            file("recovery", "flipper-one", "e"),
-        );
-        let got: Vec<(String, String, String)> =
-            installers(&directory).into_iter().map(|i| (i.channel, i.version, i.sha256)).collect();
-        let want = [
-            ("release", "0.1.0", "sd"),
-            ("nightly", "20261210", "sc"),
-            ("nightly", "20261209", "sa"),
-        ];
-        let want: Vec<(String, String, String)> =
-            want.iter().map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())).collect();
-        assert_eq!(got, want);
-        assert!(installers("").is_empty());
     }
 
     /// What is recorded of a directory version reads as JSON naming it.
