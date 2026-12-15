@@ -207,7 +207,7 @@ impl AppEntry {
     /// Whether the image put this here. A shipped app is the profile's, updates
     /// with it, and is not the user's to remove.
     pub fn shipped(&self) -> bool {
-        crate::bundle::shipped(&self.bundle)
+        shipped(&self.bundle)
     }
 
     /// What this app occupies: the file itself, what it has written while running,
@@ -216,7 +216,7 @@ impl AppEntry {
         Footprint {
             file: tree_size(&self.bundle),
             data: tree_size(&self.work_dir()),
-            cache: tree_size(&crate::bundle::cache_dir(&self.key)),
+            cache: tree_size(&cache_dir(&self.key)),
         }
     }
 
@@ -236,7 +236,7 @@ impl AppEntry {
             ));
         }
         std::fs::remove_file(&self.bundle)?;
-        for dir in [self.work_dir(), crate::bundle::cache_dir(&self.key)] {
+        for dir in [self.work_dir(), cache_dir(&self.key)] {
             if dir.is_dir() {
                 std::fs::remove_dir_all(&dir)?;
             }
@@ -310,6 +310,48 @@ pub(crate) fn xdg_home(var: &str, fallback: &str) -> PathBuf {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(fallback))
+}
+
+/// Where the image puts the apps it ships: part of the profile root, so it updates
+/// with a profile reinstall and survives a wiped home.
+pub const SYSTEM: &str = "/usr/share/flipctl/apps";
+
+/// The user's own folder, which is where anything dropped on the device lands.
+pub fn root() -> PathBuf {
+    home().join("Apps")
+}
+
+/// Both places an app can be, in the order a duplicate is resolved: the shipped one
+/// first, the user's second, so a copy of theirs shadows a copy of ours.
+///
+/// A missing folder is not an error and not worth checking for: the walk of one that
+/// is not there finds nothing, which is the same answer.
+pub fn roots() -> Vec<PathBuf> {
+    vec![PathBuf::from(SYSTEM), root()]
+}
+
+/// Whether a file is one the image shipped rather than one the user added: the one
+/// distinction that decides what may be deleted.
+pub fn shipped(path: &Path) -> bool {
+    path.starts_with(SYSTEM)
+}
+
+/// Where a bundle's manifest and icon are kept once read, by key. Under the user's
+/// cache, whichever root the bundle itself is in, so a shipped bundle costs the
+/// profile nothing and the cache goes with the home.
+pub fn cache_dir(key: &str) -> PathBuf {
+    xdg_home("XDG_CACHE_HOME", ".cache").join("flipctl/bundles").join(key)
+}
+
+/// Why a file in the folder is not an app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Skip {
+    /// Not an AppImage at all, whatever it is called.
+    NotAppImage,
+    /// A file with no manifest of ours: a stock AppImage, or somebody's script.
+    NotOurs,
+    /// Could not be read; the text says why.
+    Unreadable(String),
 }
 
 /// How an icon carried inline starts: in a script's block, or in a catalogue entry.
@@ -682,7 +724,7 @@ mod tests {
         std::fs::create_dir_all(work.join("deep")).unwrap();
         std::fs::write(work.join("save"), vec![0u8; 1000]).unwrap();
         std::fs::write(work.join("deep/more"), vec![0u8; 24]).unwrap();
-        let cache = crate::bundle::cache_dir(&app.key);
+        let cache = cache_dir(&app.key);
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::write(cache.join("app.toml"), vec![0u8; 50]).unwrap();
         let fp = app.footprint();
@@ -711,21 +753,19 @@ mod tests {
         std::fs::write(apps.join("other.py"), b"y").unwrap();
         let app = entry_at(file.clone(), "uninstall");
         std::fs::create_dir_all(app.work_dir()).unwrap();
-        std::fs::create_dir_all(crate::bundle::cache_dir(&app.key)).unwrap();
+        std::fs::create_dir_all(cache_dir(&app.key)).unwrap();
 
         app.uninstall().unwrap();
         assert!(!file.exists());
         assert!(!app.work_dir().exists());
-        assert!(!crate::bundle::cache_dir(&app.key).exists());
+        assert!(!cache_dir(&app.key).exists());
         assert!(apps.join("other.py").exists(), "the folder and its other apps stay");
     }
 
     #[test]
     fn a_shipped_app_is_refused_not_attempted() {
-        let app = entry_at(
-            PathBuf::from(crate::bundle::SYSTEM).join("radio-aarch64.fap.AppImage"),
-            "shipped",
-        );
+        let app =
+            entry_at(PathBuf::from(super::SYSTEM).join("radio-aarch64.fap.AppImage"), "shipped");
         assert!(app.shipped());
         let err = app.uninstall().unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);

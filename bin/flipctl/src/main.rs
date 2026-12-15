@@ -4147,7 +4147,7 @@ fn folder_icon(path: &[String], name: &str) -> Option<std::path::PathBuf> {
     // A folder can be in either root, and so can its icon: the shipped Test Tools
     // carries one, and a folder of the user's own beside it carries its own. Asked
     // in the same order a duplicate app is resolved, so the later root answers first.
-    flipper_ui::bundle::roots().iter().rev().find_map(|root| {
+    flipper_ui::app::roots().iter().rev().find_map(|root| {
         let mut dir = root.clone();
         for step in path {
             dir.push(step);
@@ -4766,11 +4766,11 @@ fn png(
     if let Some(name) =
         which.as_deref().filter(|n| matches!(*n, "manager" | "manager-info" | "manager-install"))
     {
-        let apps = flipper_ui::bundle::discover_all(&flipper_ui::bundle::roots());
+        let apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
         let at = select.unwrap_or(0).max(0) as usize;
         if name == "manager-install" {
             let (offers, pickable) = match flipper_ui::catalogue::fetch_index() {
-                Ok(offers) => (offer_labels(&offers, &flipper_ui::bundle::roots()), true),
+                Ok(offers) => (offer_labels(&offers, &flipper_ui::app::roots()), true),
                 Err(e) => (offer_notice(&e.short()), false),
             };
             // Scrolled far enough to show the selected row, so a list longer than the
@@ -5159,7 +5159,7 @@ fn panel(
     // so a file copied onto the device shows up without restarting this. Discovery
     // is a directory listing and a stat per bundle, which is nothing next to opening
     // a menu: a bundle is opened only the first time it is seen.
-    let mut apps = flipper_ui::bundle::discover_all(&flipper_ui::bundle::roots());
+    let mut apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
     eprintln!(
         "apps           {} found: {:?}",
         apps.len(),
@@ -6259,7 +6259,7 @@ fn panel(
                 continue;
             }
             // A file copied a second ago is listed too.
-            apps = flipper_ui::bundle::discover_all(&flipper_ui::bundle::roots());
+            apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
             apps_dirty = true;
             let at = match apps.iter().position(|a| a.bundle == path) {
                 Some(at) => at,
@@ -6268,15 +6268,15 @@ fn panel(
                         apps.push(entry);
                         apps.len() - 1
                     }
-                    Err(flipper_ui::bundle::Skip::NotOurs) => {
+                    Err(flipper_ui::app::Skip::NotOurs) => {
                         req.err("not a flipctl app");
                         continue;
                     }
-                    Err(flipper_ui::bundle::Skip::NotAppImage) => {
+                    Err(flipper_ui::app::Skip::NotAppImage) => {
                         req.err("not an AppImage");
                         continue;
                     }
-                    Err(flipper_ui::bundle::Skip::Unreadable(_)) => {
+                    Err(flipper_ui::app::Skip::Unreadable(_)) => {
                         req.err("not found");
                         continue;
                     }
@@ -6760,10 +6760,10 @@ fn panel(
             #[cfg(not(feature = "wayland"))]
             view.set_running(Vec::new());
             if view.take_apps_changed() {
-                apps = flipper_ui::bundle::discover_all(&flipper_ui::bundle::roots());
+                apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
                 apps_dirty = true;
                 if let Shop::Open(offers) = &shop {
-                    mgr_offers = offer_labels(offers, &flipper_ui::bundle::roots());
+                    mgr_offers = offer_labels(offers, &flipper_ui::app::roots());
                 }
                 mgr_dirty = true;
                 eprintln!("apps           {} found after a change from the page", apps.len());
@@ -6807,7 +6807,7 @@ fn panel(
             match rx.try_recv() {
                 Ok(Ok(offers)) => {
                     eprintln!("apps           catalogue: {} on offer", offers.len());
-                    mgr_offers = offer_labels(&offers, &flipper_ui::bundle::roots());
+                    mgr_offers = offer_labels(&offers, &flipper_ui::app::roots());
                     mgr_pickable = true;
                     shop = Shop::Open(offers);
                     mgr_dirty = true;
@@ -6889,10 +6889,10 @@ fn panel(
                     // Whatever happened, something may now be on disk that was not
                     // before: a queue can fail on its second file with its first one
                     // installed, so the lists are rebuilt either way.
-                    apps = flipper_ui::bundle::discover_all(&flipper_ui::bundle::roots());
+                    apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
                     apps_dirty = true;
                     if let Shop::Open(offers) = &shop {
-                        mgr_offers = offer_labels(offers, &flipper_ui::bundle::roots());
+                        mgr_offers = offer_labels(offers, &flipper_ui::app::roots());
                     }
                     mgr_dirty = true;
                     dialog = match outcome {
@@ -8672,7 +8672,7 @@ fn panel(
                             let of = queue.len();
                             let first = queue[0].name.clone();
                             let (tx, rx) = std::sync::mpsc::channel();
-                            let root = flipper_ui::bundle::root();
+                            let root = flipper_ui::app::root();
                             std::thread::spawn(move || {
                                 for (i, item) in queue.iter().enumerate() {
                                     let _ = tx.send(Step::Begin(item.name.clone(), i, of));
@@ -8739,7 +8739,7 @@ fn panel(
                                         eprintln!("apps           {} uninstalled", app.name);
                                         recents.close(&app.name);
                                         apps = flipper_ui::bundle::discover_all(
-                                            &flipper_ui::bundle::roots(),
+                                            &flipper_ui::app::roots(),
                                         );
                                         apps_dirty = true;
                                         // The Install tab marks what is already here,
@@ -8748,7 +8748,7 @@ fn panel(
                                         // no way offered to get it back.
                                         if let Shop::Open(offers) = &shop {
                                             mgr_offers =
-                                                offer_labels(offers, &flipper_ui::bundle::roots());
+                                                offer_labels(offers, &flipper_ui::app::roots());
                                         }
                                         mgr_info = None;
                                         mgr_selected =
@@ -9215,7 +9215,7 @@ fn panel(
                         _ => &[],
                     };
                     if let Some(offer) = offers.get(mgr_selected as usize) {
-                        let roots = flipper_ui::bundle::roots();
+                        let roots = flipper_ui::app::roots();
                         dialog = Some(if offer.present(&roots) {
                             // Nothing to ask, so it goes by itself like the others.
                             let lines = vec![offer.name.clone(), "is already installed".into()];
@@ -9339,7 +9339,7 @@ fn panel(
                             // is what earns a card. It stays in the stack until Close
                             // or Kill, the same as a tracked submenu.
                             recents.open(MANAGER_TITLE, flipper_ui::switcher::Kind::Screen);
-                            apps = flipper_ui::bundle::discover_all(&flipper_ui::bundle::roots());
+                            apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
                             apps_dirty = true;
                             mgr_install = false;
                             mgr_selected = 0;
@@ -9362,7 +9362,7 @@ fn panel(
                             // Read the folder again: a bundle copied onto the
                             // device between two visits belongs in this list.
                             let scan = Instant::now();
-                            apps = flipper_ui::bundle::discover_all(&flipper_ui::bundle::roots());
+                            apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
                             apps_dirty = true;
                             eprintln!(
                                 "apps           {} found in {:.1}ms",
@@ -9939,7 +9939,7 @@ fn panel(
             // over.
             #[cfg(feature = "wayland")]
             if net_now.portal && !was {
-                apps = flipper_ui::bundle::discover_all(&flipper_ui::bundle::roots());
+                apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
                 apps_dirty = true;
                 let browser = apps
                     .iter()
