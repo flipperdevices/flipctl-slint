@@ -9,23 +9,9 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
-/// Run a command and return stdout, or None if it could not be run or failed.
-///
-/// Every failure means the same thing to a detail screen: the field is unknown and
-/// shows as `--`. There is nothing useful to distinguish a missing binary from a
-/// refused D-Bus call here.
-///
-/// Shared with the modules that ask the system the same way: the radios and the boot
-/// menu's store discovery. It lived in three files before, identically.
-pub(crate) fn output(args: &[&str]) -> Option<String> {
-    let out = Command::new(args[0]).args(&args[1..]).stderr(Stdio::null()).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8(out.stdout).ok()
-}
+use crate::cmd::output;
 
 fn read_i64(path: impl AsRef<Path>) -> Option<i64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
@@ -756,7 +742,7 @@ pub struct Source {
 /// them now. It takes root and a subprocess, so it is not part of [`system`]: read it
 /// once per look, not every poll. Empty without one, or without the tool to read it.
 pub fn install() -> Install {
-    crate::boot::sudo(&["flipmeta", "get"]).map(|json| parse_metadata(&json)).unwrap_or_default()
+    crate::cmd::sudo(&["flipmeta", "get"]).map(|json| parse_metadata(&json)).unwrap_or_default()
 }
 
 /// The whole metadata document: `install` as the installer wrote it, and `updates`,
@@ -1469,7 +1455,7 @@ pub fn sd_switch_of(status: &[u8; 64]) -> SdSwitch {
 /// command, so it is read once per card, not every poll. Empty when it cannot be.
 pub fn sd_switch() -> SdSwitch {
     let Ok(exe) = std::env::current_exe() else { return SdSwitch::default() };
-    crate::boot::sudo(&[&exe.to_string_lossy(), "sd-modes"])
+    crate::cmd::sudo(&[&exe.to_string_lossy(), "sd-modes"])
         .map(|out| SdSwitch::from_text(&out))
         .unwrap_or_default()
 }

@@ -12,6 +12,7 @@ pub mod bundle;
 pub mod catalogue;
 pub mod charging;
 pub mod claim;
+pub mod cmd;
 pub mod component;
 pub mod dropdown;
 #[cfg(feature = "device")]

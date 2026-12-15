@@ -16,10 +16,10 @@
 //! flipctl laid them out as rows, cards, logs or a blitted canvas. It is gone, with
 //! the screens that drew it. An app that wants those widgets links them.
 
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::cmd::run_logged;
 use crate::key::FlipperKey;
 
 /// The manifest, at the root of a bundle.
@@ -636,76 +636,6 @@ pub fn install(missing: &Missing, mut log: impl FnMut(String)) -> Result<(), Str
     Ok(())
 }
 
-/// Read one of a child's pipes on a thread, a line at a time, onto a shared channel.
-///
-/// Generic because stdout and stderr are different types and this is the same job
-/// twice.
-fn pump<R: std::io::Read + Send + 'static>(
-    pipe: Option<R>,
-    is_err: bool,
-    tx: &std::sync::mpsc::Sender<(bool, String)>,
-) {
-    let Some(pipe) = pipe else { return };
-    let tx = tx.clone();
-    std::thread::spawn(move || {
-        for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-            if tx.send((is_err, line)).is_err() {
-                return;
-            }
-        }
-    });
-}
-
-/// Run a command, passing each output line to `log`, and fail on a non-zero exit.
-pub(crate) fn run_logged(cmd: &mut Command, log: &mut impl FnMut(String)) -> Result<(), String> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        // Name the program. Without it a missing curl or an unavailable sudo reads
-        // as "cannot start: No such file or directory (os error 2)" on a log screen
-        // with no other context, which says nothing about what to install.
-        .map_err(|e| format!("cannot start {}: {e}", cmd.get_program().to_string_lossy()))?;
-
-    // Both pipes, on threads of their own, onto one channel. stderr is where the
-    // interesting output is: apt reports its problems there, so collecting it to
-    // print at the end left the screen still for the length of an install. A reader
-    // per pipe also means neither can fill and block the other.
-    let (tx, lines) = std::sync::mpsc::channel::<(bool, String)>();
-    pump(child.stdout.take(), false, &tx);
-    pump(child.stderr.take(), true, &tx);
-    // The loop below ends when every sender is gone, so this one cannot be held.
-    drop(tx);
-
-    // The last of stderr, for the message a failure ends with.
-    const TAIL: usize = 20;
-    let mut tail: Vec<String> = Vec::new();
-    for (is_err, line) in lines {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if is_err {
-            if tail.len() == TAIL {
-                tail.remove(0);
-            }
-            tail.push(line.clone());
-        }
-        log(line);
-    }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(tail
-            .iter()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .cloned()
-            .unwrap_or_else(|| format!("exited with {status}")))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -810,16 +740,6 @@ mod tests {
         assert_eq!(human_size(1536), "1.5 KB");
         assert_eq!(human_size(41_716_736), "40 MB");
         assert_eq!(human_size(1_400_000), "1.3 MB");
-    }
-
-    /// A program that is not there says which one, since the log screen is all
-    /// the context there is.
-    #[test]
-    fn a_missing_program_is_named() {
-        let mut log = |_: String| {};
-        let err = run_logged(&mut Command::new("definitely-not-a-program"), &mut log)
-            .expect_err("it cannot start");
-        assert!(err.starts_with("cannot start definitely-not-a-program:"), "{err}");
     }
 
     #[test]

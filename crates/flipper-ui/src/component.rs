@@ -600,7 +600,7 @@ fn same_commit(short: &str, full: &str) -> bool {
 /// The sha256 of the first `bytes` of `node`, read past the page cache so a check
 /// after a write sees the device and not what was just handed to it.
 fn digest(node: &str, bytes: u64) -> Option<String> {
-    let out = crate::boot::sudo(&["sh", "-c", &digest_script(node, bytes)])?;
+    let out = crate::cmd::sudo(&["sh", "-c", &digest_script(node, bytes)])?;
     out.split_whitespace().next().map(str::to_string)
 }
 
@@ -633,7 +633,7 @@ pub fn mcu_build() -> Option<(String, String)> {
         "stty -F {tty} {MCU_CONSOLE_BAUD} raw -echo cs8 -cstopb -parenb clocal -crtscts \
          && exec 3<>{tty} && printf '\\rdevice_info\\r' >&3 && timeout 1 cat <&3; true"
     );
-    parse_build(&crate::boot::sudo(&["sh", "-c", &script])?)
+    parse_build(&crate::cmd::sudo(&["sh", "-c", &script])?)
 }
 
 /// `rp2350_firmware_commit` and `rp2350_firmware_branch` out of `device_info`.
@@ -680,7 +680,7 @@ fn write_block(file: &Path, node: &str, capacity: u64, build: &Build) -> Result<
         return Err(format!("{} does not fit", crate::fetch::megabytes(bytes)));
     }
     let file = file.to_string_lossy();
-    let ok = crate::boot::tool(&[
+    let ok = crate::cmd::tool(&[
         "dd",
         &format!("if={file}"),
         &format!("of={node}"),
@@ -719,7 +719,7 @@ fn upload_mcu(file: &Path, say: &mut dyn FnMut(u8)) -> Result<(), String> {
         c = MCU_CLASS,
         f = file.to_string_lossy()
     );
-    if crate::boot::sudo(&["sh", "-c", &script]).is_none() {
+    if crate::cmd::sudo(&["sh", "-c", &script]).is_none() {
         return Err("the driver did not take the image".into());
     }
     let start = Instant::now();
@@ -751,7 +751,7 @@ fn upload_mcu(file: &Path, say: &mut dyn FnMut(u8)) -> Result<(), String> {
 /// The part is written by now, so a record that fails is logged and not a failure.
 fn record(part: Part, build: &Build) {
     let key = format!("updates.{}", part.key());
-    if crate::boot::sudo(&["flipmeta", "set", "--json", &key, &build.record]).is_none() {
+    if crate::cmd::sudo(&["flipmeta", "set", "--json", &key, &build.record]).is_none() {
         eprintln!("component: cannot record {key} in the metadata partition");
     }
 }
