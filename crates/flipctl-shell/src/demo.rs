@@ -604,3 +604,24 @@ pub fn menu_labels(row: Option<&Row>) -> [&'static str; 5] {
         _ => SOFT_LABELS,
     }
 }
+
+/// Where the menus are: the levels walked into, and what the current one shows.
+pub(crate) struct Nav {
+    /// The menu navigation stack: one entry per level, holding that level's
+    /// selection and scroll. Pushing a submenu starts it at the top, which is what
+    /// the prototype does by constructing a fresh SubMenuScene; popping restores
+    /// the parent's position, which it gets for free by keeping the scene object.
+    pub(crate) stack: Vec<(&'static Menu, i32, i32)>,
+    /// The top level's position, kept out of the stack while it is being edited so
+    /// the hot path is not a Vec index. Written back on push, read back on pop.
+    pub(crate) selected: i32,
+    pub(crate) scroll: i32,
+    /// The Network menu's `5G Modem` entries as last drawn, so a change in what
+    /// ModemManager says redraws the menu only when an entry reads differently: the
+    /// signal moving every few seconds is not one.
+    pub(crate) modem_entries: Vec<flipper_ui::modem::Entry>,
+    /// Which chevron of a selected toggle row is flashing, and until when.
+    pub(crate) arrow: Option<(i32, std::time::Instant)>,
+    /// The menu's soft key labels as last drawn, which follow the selected row.
+    pub(crate) labels_shown: [&'static str; 5],
+}

@@ -334,24 +334,19 @@ pub fn panel(
     // installer benefit from it.
     let mut frame = Vec::new();
 
-    // The menu navigation stack: one entry per level, holding that level's
-    // selection and scroll. Pushing a submenu starts it at the top, which is what
-    // the prototype does by constructing a fresh SubMenuScene; popping restores
-    // the parent's position, which it gets for free by keeping the scene object.
-    let mut stack: Vec<(&'static demo::Menu, i32, i32)> = vec![(&demo::MAIN, 0, 0)];
-    // The top level's position, kept out of the stack while it is being edited so
-    // the hot path is not a Vec index. Written back on push, read back on pop.
-    let mut selected = 0i32;
-    let mut scroll = 0i32;
+    let mut nav = demo::Nav {
+        stack: vec![(&demo::MAIN, 0, 0)],
+        selected: 0i32,
+        scroll: 0i32,
+        modem_entries: demo::modem_entries(),
+        arrow: None,
+        labels_shown: demo::SOFT_LABELS,
+    };
 
     // Radio state for the Network rows. Polled off-thread: `nmcli` takes tens of
     // milliseconds at best and the render loop cannot wait on it.
     let net = flipper_ui::net::NetSource::spawn();
     let mut net_now = net.get();
-    // The Network menu's `5G Modem` entries as last drawn, so a change in what
-    // ModemManager says redraws the menu only when an entry reads differently: the
-    // signal moving every few seconds is not one.
-    let mut modem_entries = demo::modem_entries();
 
     // The blocking dialog, when one is open. `right` is what the run key does; the
     // left key always just closes.
@@ -394,9 +389,6 @@ pub fn panel(
     // it: the switcher's cards, or an app in front. Both hide the question
     // without answering it, and uncovering has to bring it back.
     let mut last_dialog: (bool, Option<(Vec<String>, &'static str, &'static str)>) = (false, None);
-
-    // Which chevron of a selected toggle row is flashing, and until when.
-    let mut arrow: Option<(i32, Instant)> = None;
 
     let mut detail_page = detail::Page {
         live: None,
@@ -540,7 +532,8 @@ pub fn panel(
                         let _ = tx.send(flipper_ui::app::missing(&for_check));
                     })
                     .ok();
-                let front = front_card(pending_front!(), open_screen(screen.get_screen(), &stack));
+                let front =
+                    front_card(pending_front!(), open_screen(screen.get_screen(), &nav.stack));
                 stash_front(&mut deck.recents, front, &frame);
                 // In the stack from the moment it is started, not from the moment it
                 // succeeds: an app waiting on an install is something the user set
@@ -576,7 +569,7 @@ pub fn panel(
     // to come back with it: the main menu draws none and a submenu draws its own.
     macro_rules! menu_again {
         () => {{
-            let menu = stack.last().unwrap().0;
+            let menu = nav.stack.last().unwrap().0;
             demo::apply_menu(&screen, menu, &net_now);
             screen.set_breadcrumb(demo::menu_trail(menu).as_str().into());
             screen.set_screen(Screen::Menu);
@@ -713,8 +706,6 @@ pub fn panel(
 
     let flash = Duration::from_millis(timing::PRESS_FLASH_MS as u64);
     let mut press = Flash::default();
-    // The menu's soft key labels as last drawn, which follow the selected row.
-    let mut menu_labels_shown = demo::SOFT_LABELS;
     // Which soft slot is showing its pressed state, and what to do when the flash
     // ends. The prototype flashes first and acts after: `btn.press()`, then a 30ms
     // timer calls `release()` and the handler. Acting immediately would switch the
@@ -949,7 +940,10 @@ pub fn panel(
             let which: demo::Detail = $which;
             // A `5G Modem` entry opens its own modem.
             detail_page.live = Some(if which == demo::Detail::Modem {
-                detail::Live::modem(demo::modem_key(&demo::rows(stack.last().unwrap().0), selected))
+                detail::Live::modem(demo::modem_key(
+                    &demo::rows(nav.stack.last().unwrap().0),
+                    nav.selected,
+                ))
             } else {
                 detail::Live::open(which)
             });
@@ -964,9 +958,9 @@ pub fn panel(
             detail_page.apply_rx = None;
             // Push the crumb so the trail reads "> Settings > Battery info", which is
             // what the prototype's stack-derived breadcrumb gives.
-            stack.last_mut().unwrap().1 = selected;
-            stack.last_mut().unwrap().2 = scroll;
-            let trail = demo::crumb(&stack, which.title());
+            nav.stack.last_mut().unwrap().1 = nav.selected;
+            nav.stack.last_mut().unwrap().2 = nav.scroll;
+            let trail = demo::crumb(&nav.stack, which.title());
             screen.set_breadcrumb(trail.as_str().into());
             screen.set_screen(match which {
                 demo::Detail::Ethernet => Screen::Ethernet,
@@ -983,15 +977,16 @@ pub fn panel(
     macro_rules! set_debug {
         ($on:expr) => {{
             let on: bool = $on;
-            let top = stack.last_mut().unwrap();
-            (top.1, top.2) = (selected, scroll);
-            let held: Vec<_> = stack
+            let top = nav.stack.last_mut().unwrap();
+            (top.1, top.2) = (nav.selected, nav.scroll);
+            let held: Vec<_> = nav
+                .stack
                 .iter()
                 .map(|(menu, sel, _)| demo::rows(menu).get(*sel as usize).copied())
                 .collect();
             flipper_ui::settings::set_debug_mode(on);
             eprintln!("settings       debug mode {}", if on { "on" } else { "off" });
-            for ((menu, sel, scroll), row) in stack.iter_mut().zip(held) {
+            for ((menu, sel, scroll), row) in nav.stack.iter_mut().zip(held) {
                 let Some(row) = row else { continue };
                 if let Some(at) = demo::rows(menu).iter().position(|r| std::ptr::eq(*r, row)) {
                     let moved = at as i32 - *sel;
@@ -999,8 +994,8 @@ pub fn panel(
                     *scroll = (*scroll + moved).max(0);
                 }
             }
-            (_, selected, scroll) = *stack.last().unwrap();
-            demo::apply_menu(&screen, stack.last().unwrap().0, &net_now);
+            (_, nav.selected, nav.scroll) = *nav.stack.last().unwrap();
+            demo::apply_menu(&screen, nav.stack.last().unwrap().0, &net_now);
         }};
     }
 
@@ -1059,9 +1054,9 @@ pub fn panel(
                 Some(Deps::Done(..)) if !deps_view.detached => {}
                 other => deps_view.stage = other,
             }
-            stack.truncate(1);
-            (_, selected, scroll) = stack[0];
-            demo::apply_menu(&screen, stack[0].0, &net_now);
+            nav.stack.truncate(1);
+            (_, nav.selected, nav.scroll) = nav.stack[0];
+            demo::apply_menu(&screen, nav.stack[0].0, &net_now);
             screen.set_breadcrumb("".into());
             screen.set_screen(Screen::Idle);
             window.request_redraw();
@@ -1438,7 +1433,7 @@ pub fn panel(
             }
             apply_status(&screen, now);
             // The Ethernet row follows the bar: no watcher says when a cable goes in.
-            if std::ptr::eq(stack.last().unwrap().0, &demo::NETWORK)
+            if std::ptr::eq(nav.stack.last().unwrap().0, &demo::NETWORK)
                 && screen.get_screen() == Screen::Menu
             {
                 demo::apply_menu(&screen, &demo::NETWORK, &net_now);
@@ -1548,7 +1543,7 @@ pub fn panel(
                 }
                 // The Settings row shows the set on offer.
                 if screen.get_screen() == Screen::Menu {
-                    demo::apply_menu(&screen, stack.last().unwrap().0, &net_now);
+                    demo::apply_menu(&screen, nav.stack.last().unwrap().0, &net_now);
                 }
             }
         }
@@ -2354,7 +2349,7 @@ pub fn panel(
                             launch_card(
                                 &screen,
                                 &mut deck.recents,
-                                &mut stack,
+                                &mut nav.stack,
                                 &name,
                                 kind,
                                 &net_now,
@@ -2433,7 +2428,7 @@ pub fn panel(
             // assuming it.
             let slot = FlipperKey::SOFT_ROW.iter().position(|k| *k == event.key);
             let menu_labels = demo::menu_labels(
-                demo::rows(stack.last().unwrap().0).get(selected as usize).copied(),
+                demo::rows(nav.stack.last().unwrap().0).get(nav.selected as usize).copied(),
             );
             match slot {
                 Some(i) if menu_labels[i].is_empty() => {
@@ -2448,7 +2443,7 @@ pub fn panel(
                 "  handled on   screen={:?} switcher={} stack={}",
                 screen.get_screen(),
                 if deck.switcher.is_some() { "open" } else { "closed" },
-                stack.len()
+                nav.stack.len()
             );
 
             // A labelled soft key must do something, or the label is a lie.
@@ -2481,7 +2476,8 @@ pub fn panel(
                 // What the user is looking at is the top card when it is a focused
                 // app or one of our tracked screens, and either way that is what
                 // the panel is showing right now.
-                let front = front_card(pending_front!(), open_screen(screen.get_screen(), &stack));
+                let front =
+                    front_card(pending_front!(), open_screen(screen.get_screen(), &nav.stack));
                 // Something of ours in front means the focus starts one below it,
                 // which is what makes Tab twice a switch to the previous app. An
                 // app waiting on a question counts: it is what the user is looking
@@ -2819,7 +2815,7 @@ pub fn panel(
                             // nothing is opening, so the selector must not fill.
                             FlipperKey::Left | FlipperKey::Right if radio => {
                                 net.set_wifi_enabled(!net_now.wifi_enabled);
-                                arrow = Some((
+                                nav.arrow = Some((
                                     if event.key == FlipperKey::Left { 1 } else { 2 },
                                     Instant::now()
                                         + Duration::from_millis(timing::CHEVRON_FLASH_MS as u64),
@@ -3142,7 +3138,7 @@ pub fn panel(
                     FlipperKey::Left | FlipperKey::Right => {
                         let forward = event.key == FlipperKey::Right;
                         if detail_page.live.as_mut().is_some_and(|l| l.step_version(forward)) {
-                            arrow = Some((
+                            nav.arrow = Some((
                                 if forward { 2 } else { 1 },
                                 Instant::now()
                                     + Duration::from_millis(timing::CHEVRON_FLASH_MS as u64),
@@ -3413,7 +3409,7 @@ pub fn panel(
                     // happened to store.
                     flipper_ui::boot_menu::Outcome::Leave => {
                         close_boot!();
-                        let menu = stack.last().unwrap().0;
+                        let menu = nav.stack.last().unwrap().0;
                         demo::apply_menu(&screen, menu, &net_now);
                         screen.set_screen(Screen::Menu);
                     }
@@ -3428,9 +3424,9 @@ pub fn panel(
                 continue;
             }
 
-            let visible = demo::rows(stack.last().unwrap().0);
+            let visible = demo::rows(nav.stack.last().unwrap().0);
             let rows = visible.len() as i32;
-            let Some(row) = visible.get(selected as usize).copied() else {
+            let Some(row) = visible.get(nav.selected as usize).copied() else {
                 continue;
             };
             let is_toggle = matches!(row.act, demo::Act::Airplane | demo::Act::DebugMode);
@@ -3453,11 +3449,11 @@ pub fn panel(
                 // press of the leftmost soft key took the whole screen down.
                 // systemctl stop, or --frames, ends it instead.
                 (true, FlipperKey::Back) | (true, FlipperKey::Escape) => {
-                    if stack.len() > 1 {
-                        stack.pop();
-                        let (menu, sel, scr) = *stack.last().unwrap();
-                        selected = sel;
-                        scroll = scr;
+                    if nav.stack.len() > 1 {
+                        nav.stack.pop();
+                        let (menu, sel, scr) = *nav.stack.last().unwrap();
+                        nav.selected = sel;
+                        nav.scroll = scr;
                         demo::apply_menu(&screen, menu, &net_now);
                         eprintln!(
                             "menu           back to {}",
@@ -3468,14 +3464,14 @@ pub fn panel(
                         eprintln!("screen         idle");
                     }
                 }
-                (true, FlipperKey::Down) => selected = (selected + 1).rem_euclid(rows),
-                (true, FlipperKey::Up) => selected = (selected - 1).rem_euclid(rows),
+                (true, FlipperKey::Down) => nav.selected = (nav.selected + 1).rem_euclid(rows),
+                (true, FlipperKey::Up) => nav.selected = (nav.selected - 1).rem_euclid(rows),
                 // Left and right adjust a toggle row and are ignored elsewhere.
                 // The chevron flashes rather than the whole row: nothing is being
                 // opened, so the selector must not fill.
                 (true, FlipperKey::Left) | (true, FlipperKey::Right) if is_toggle => {
                     toggle!(row);
-                    arrow = Some((
+                    nav.arrow = Some((
                         if event.key == FlipperKey::Left { 1 } else { 2 },
                         Instant::now() + Duration::from_millis(timing::CHEVRON_FLASH_MS as u64),
                     ));
@@ -3489,12 +3485,12 @@ pub fn panel(
                         let next = flipper_ui::leds::step(now, up);
                         if next != now {
                             flipper_ui::leds::set(group, next);
-                            arrow = Some((
+                            nav.arrow = Some((
                                 if up { 2 } else { 1 },
                                 Instant::now()
                                     + Duration::from_millis(timing::CHEVRON_FLASH_MS as u64),
                             ));
-                            demo::apply_menu(&screen, stack.last().unwrap().0, &net_now);
+                            demo::apply_menu(&screen, nav.stack.last().unwrap().0, &net_now);
                         }
                     }
                 }
@@ -3502,11 +3498,11 @@ pub fn panel(
                 (true, FlipperKey::Left) | (true, FlipperKey::Right) if anim.is_some() => {
                     let up = event.key == FlipperKey::Right;
                     if flipper_ui::net_leds::step(anim.unwrap(), up) {
-                        arrow = Some((
+                        nav.arrow = Some((
                             if up { 2 } else { 1 },
                             Instant::now() + Duration::from_millis(timing::CHEVRON_FLASH_MS as u64),
                         ));
-                        demo::apply_menu(&screen, stack.last().unwrap().0, &net_now);
+                        demo::apply_menu(&screen, nav.stack.last().unwrap().0, &net_now);
                     }
                 }
                 (true, FlipperKey::Ok) if anim.is_some() => {}
@@ -3618,7 +3614,7 @@ pub fn panel(
                                         }
                                         m.page = flipper_ui::modem::Page::Main;
                                         let trail =
-                                            demo::crumb(&stack, demo::Detail::Modem.title());
+                                            demo::crumb(&nav.stack, demo::Detail::Modem.title());
                                         screen.set_breadcrumb(trail.as_str().into());
                                         screen.set_screen(Screen::Modem);
                                     }
@@ -3985,7 +3981,7 @@ pub fn panel(
                             }
                             detail_page.offset = 0;
                             let trail =
-                                demo::crumb(&stack, &format!("5G Modem > {}", page.title()));
+                                demo::crumb(&nav.stack, &format!("5G Modem > {}", page.title()));
                             screen.set_breadcrumb(trail.as_str().into());
                             screen.set_screen(Screen::Detail);
                             detail_page.dirty = true;
@@ -4034,7 +4030,7 @@ pub fn panel(
                             if let Some(detail::Live::Modem(m)) = detail_page.live.as_mut() {
                                 m.page = flipper_ui::modem::Page::Main;
                             }
-                            let trail = demo::crumb(&stack, demo::Detail::Modem.title());
+                            let trail = demo::crumb(&nav.stack, demo::Detail::Modem.title());
                             screen.set_breadcrumb(trail.as_str().into());
                             screen.set_screen(Screen::Modem);
                             detail_page.dirty = true;
@@ -4044,7 +4040,7 @@ pub fn panel(
                                 detail_page.live = Some(system);
                                 detail_page.offset = offset;
                             }
-                            let trail = demo::crumb(&stack, demo::Detail::System.title());
+                            let trail = demo::crumb(&nav.stack, demo::Detail::System.title());
                             screen.set_breadcrumb(trail.as_str().into());
                             detail_page.dirty = true;
                         }
@@ -4084,7 +4080,7 @@ pub fn panel(
                             detail_page.live = Some(detail::Live::Revisions(install));
                             detail_page.offset = 0;
                             let trail = demo::crumb(
-                                &stack,
+                                &nav.stack,
                                 &format!(
                                     "{} > {}",
                                     demo::Detail::System.title(),
@@ -4323,15 +4319,16 @@ pub fn panel(
                     && slot == Some(4)
                     && screen.get_screen() == Screen::Menu
                 {
-                    let visible = demo::rows(stack.last().unwrap().0);
-                    if let Some(demo::Act::Anim(p)) = visible.get(selected as usize).map(|r| &r.act)
+                    let visible = demo::rows(nav.stack.last().unwrap().0);
+                    if let Some(demo::Act::Anim(p)) =
+                        visible.get(nav.selected as usize).map(|r| &r.act)
                     {
                         eprintln!("action         led preview {}", p.label());
                         flipper_ui::net_leds::preview(*p);
                     }
                 } else if key == FlipperKey::Ok && screen.get_screen() == Screen::Menu {
-                    let visible = demo::rows(stack.last().unwrap().0);
-                    let Some(row) = visible.get(selected as usize).copied() else {
+                    let visible = demo::rows(nav.stack.last().unwrap().0);
+                    let Some(row) = visible.get(nav.selected as usize).copied() else {
                         continue;
                     };
                     match &row.act {
@@ -4343,11 +4340,11 @@ pub fn panel(
                             if demo::is_card_menu(next) {
                                 deck.recents.open(next.title, flipper_ui::switcher::Kind::Screen);
                             }
-                            stack.last_mut().unwrap().1 = selected;
-                            stack.last_mut().unwrap().2 = scroll;
-                            stack.push((next, 0, 0));
-                            selected = 0;
-                            scroll = 0;
+                            nav.stack.last_mut().unwrap().1 = nav.selected;
+                            nav.stack.last_mut().unwrap().2 = nav.scroll;
+                            nav.stack.push((next, 0, 0));
+                            nav.selected = 0;
+                            nav.scroll = 0;
                             demo::apply_menu(&screen, next, &net_now);
                             eprintln!("menu           {}", next.title);
                         }
@@ -4436,9 +4433,9 @@ pub fn panel(
                             wifi_page.modal = wifi::Modal::None;
                             wifi_page.toast = None;
                             wifi_page.dirty = true;
-                            stack.last_mut().unwrap().1 = selected;
-                            stack.last_mut().unwrap().2 = scroll;
-                            let trail = demo::crumb(&stack, "Wi-Fi");
+                            nav.stack.last_mut().unwrap().1 = nav.selected;
+                            nav.stack.last_mut().unwrap().2 = nav.scroll;
+                            let trail = demo::crumb(&nav.stack, "Wi-Fi");
                             screen.set_breadcrumb(trail.as_str().into());
                             screen.set_screen(Screen::Wifi);
                             // `pressed` is shared, so a flash still running here
@@ -4504,7 +4501,7 @@ pub fn panel(
                         demo::Act::AnimReset => {
                             flipper_ui::net_leds::reset();
                             eprintln!("action         led animation defaults");
-                            demo::apply_menu(&screen, stack.last().unwrap().0, &net_now);
+                            demo::apply_menu(&screen, nav.stack.last().unwrap().0, &net_now);
                         }
                     }
                 }
@@ -4513,8 +4510,8 @@ pub fn panel(
 
         // The chevron flash is its own timer: it is shorter-lived than a scene
         // change and must not be tangled up with the press flash.
-        if arrow.is_some_and(|(_, until)| Instant::now() >= until) {
-            arrow = None;
+        if nav.arrow.is_some_and(|(_, until)| Instant::now() >= until) {
+            nav.arrow = None;
         }
 
         // Every hosted app's card, once a second, in front or not. Kept out of the
@@ -4591,7 +4588,7 @@ pub fn panel(
         // something in front worth photographing.
         if deck.switcher.is_none() && deck.card_stash.elapsed() >= Duration::from_secs(1) {
             deck.card_stash = Instant::now();
-            let front = front_card(pending_front!(), open_screen(screen.get_screen(), &stack));
+            let front = front_card(pending_front!(), open_screen(screen.get_screen(), &nav.stack));
             stash_front(&mut deck.recents, front, &frame);
         }
 
@@ -4629,7 +4626,7 @@ pub fn panel(
                         eprintln!("app            back to the install log (card, tick)");
                         continue;
                     }
-                    launch_card(&screen, &mut deck.recents, &mut stack, &name, kind, &net_now);
+                    launch_card(&screen, &mut deck.recents, &mut nav.stack, &name, kind, &net_now);
                     mgr.dirty |= name == MANAGER_TITLE;
                 }
                 Some(flipper_ui::switcher::Action::Close) => {
@@ -4942,12 +4939,12 @@ pub fn panel(
         }
 
         // A modem came, went, or its entry says something new.
-        if std::ptr::eq(stack.last().unwrap().0, &demo::NETWORK)
+        if std::ptr::eq(nav.stack.last().unwrap().0, &demo::NETWORK)
             && screen.get_screen() == Screen::Menu
         {
             let fresh = demo::modem_entries();
-            if fresh != modem_entries {
-                modem_entries = fresh;
+            if fresh != nav.modem_entries {
+                nav.modem_entries = fresh;
                 demo::apply_menu(&screen, &demo::NETWORK, &net_now);
             }
         }
@@ -4982,7 +4979,7 @@ pub fn panel(
                     }
                 }
             }
-            demo::apply_menu(&screen, stack.last().unwrap().0, &net_now);
+            demo::apply_menu(&screen, nav.stack.last().unwrap().0, &net_now);
             // The settings modal puts Disconnect at the top only for the live
             // connection, and which one that is may be what just changed.
             if let wifi::Modal::Details(d) = &mut wifi_page.modal {
@@ -5143,7 +5140,8 @@ pub fn panel(
             Duration::from_millis(timing::ICON_FRAME_MS as u64)
         };
         if auto && last_auto.elapsed() >= auto_period {
-            selected = (selected + 1).rem_euclid(demo::rows(stack.last().unwrap().0).len() as i32);
+            nav.selected =
+                (nav.selected + 1).rem_euclid(demo::rows(nav.stack.last().unwrap().0).len() as i32);
             last_auto = Instant::now();
         }
 
@@ -5181,23 +5179,25 @@ pub fn panel(
         // Keep the selection inside the viewport. Navigation wraps, so jumping
         // from the last row to the first has to scroll all the way back.
         let visible = flipper_ui::theme::count::LIST_VISIBLE_ROWS;
-        scroll = scroll.clamp(
-            (selected - visible + 1).max(0),
-            selected.min((demo::rows(stack.last().unwrap().0).len() as i32 - visible).max(0)),
+        nav.scroll = nav.scroll.clamp(
+            (nav.selected - visible + 1).max(0),
+            nav.selected
+                .min((demo::rows(nav.stack.last().unwrap().0).len() as i32 - visible).max(0)),
         );
 
-        screen.set_selected(selected);
-        screen.set_scroll(scroll);
-        let want_labels =
-            demo::menu_labels(demo::rows(stack.last().unwrap().0).get(selected as usize).copied());
-        if want_labels != menu_labels_shown {
+        screen.set_selected(nav.selected);
+        screen.set_scroll(nav.scroll);
+        let want_labels = demo::menu_labels(
+            demo::rows(nav.stack.last().unwrap().0).get(nav.selected as usize).copied(),
+        );
+        if want_labels != nav.labels_shown {
             screen.set_menu_buttons(demo::labels(&want_labels));
-            menu_labels_shown = want_labels;
+            nav.labels_shown = want_labels;
         }
         // A dialog's press flash belongs to its own button, so the row underneath
         // must not fill at the same time.
         screen.set_pressed(press.row_pressed());
-        screen.set_arrow_pressed(arrow.map_or(0, |(dir, _)| dir));
+        screen.set_arrow_pressed(nav.arrow.map_or(0, |(dir, _)| dir));
         // A notice whose time is up closes, though not while one of its buttons is
         // flashing: that press would then land on the screen underneath once the
         // dialog had gone.
@@ -5285,8 +5285,8 @@ pub fn panel(
         // first frame drawn after a row lights up is frame 1. Without the reset a
         // newly selected row can land on frame 0, which is what the unselected row
         // was already showing, and the motion is missed entirely.
-        if selected != last_selected {
-            last_selected = selected;
+        if nav.selected != last_selected {
+            last_selected = nav.selected;
             tick = 0;
             icon_tick = Instant::now();
             screen.set_tick(tick);
