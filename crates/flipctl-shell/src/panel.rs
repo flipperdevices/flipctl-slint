@@ -676,18 +676,15 @@ pub fn panel(
         }};
     }
 
-    // The Wi-Fi page: where the cursor is, what is polling for it, and whichever
-    // modal is over it. The pollers live in `wifi_live` so that leaving the page
-    // drops them, which is what the prototype's exit() does.
-    let mut wifi_selected = 0i32;
-    let mut wifi_live: Option<wifi::Live> = None;
-    let mut wifi_modal = wifi::Modal::None;
-    let mut wifi_dirty = true;
-    // The nmcli write that is out, and what its failure means.
-    let mut wifi_op: Option<(wifi::Op, std::sync::mpsc::Receiver<Result<(), String>>)> = None;
-    // A pill at the foot of the open modal, and when it goes.
-    let mut wifi_toast: Option<(String, Instant)> = None;
-    let mut wifi_spin = 0i32;
+    let mut wifi_page = wifi::Page {
+        selected: 0i32,
+        live: None,
+        modal: wifi::Modal::None,
+        dirty: true,
+        op: None,
+        toast: None,
+        spin: 0i32,
+    };
 
     // Back to the menu a screen was opened from, with that level's own crumb.
     //
@@ -1164,10 +1161,10 @@ pub fn panel(
             detail_qr = false;
             eth_open = false;
             eth_scroll = 0.0;
-            wifi_live = None;
-            wifi_op = None;
-            wifi_toast = None;
-            wifi_modal = wifi::Modal::None;
+            wifi_page.live = None;
+            wifi_page.op = None;
+            wifi_page.toast = None;
+            wifi_page.modal = wifi::Modal::None;
             app_path.clear();
             app_selected = 0;
             app_scroll = 0;
@@ -2520,10 +2517,10 @@ pub fn panel(
                 // it is on screen in plain text, and a key that had to be pressed
                 // twice to hide it again would be a way to leave it there.
                 if screen.get_screen() == Screen::Wifi && event.key == FlipperKey::Ok {
-                    if let wifi::Modal::Details(d) = &mut wifi_modal {
+                    if let wifi::Modal::Details(d) = &mut wifi_page.modal {
                         if d.reveal {
                             d.reveal = false;
-                            wifi_dirty = true;
+                            wifi_page.dirty = true;
                         }
                     }
                 }
@@ -2898,19 +2895,19 @@ pub fn panel(
                 // Assigned after the match rather than inside it: the arms hold a
                 // borrow of the modal they would be replacing.
                 let mut next: Option<wifi::Modal> = None;
-                match &mut wifi_modal {
+                match &mut wifi_page.modal {
                     wifi::Modal::None => {
-                        let act = page.get(wifi_selected as usize).map(|r| r.act);
+                        let act = page.get(wifi_page.selected as usize).map(|r| r.act);
                         let radio = act == Some(wifi::Act::Radio);
                         match event.key {
                             FlipperKey::Down | FlipperKey::Up => {
                                 let reachable: Vec<bool> =
                                     page.iter().map(|r| r.act != wifi::Act::Divider).collect();
-                                let at = wifi::next_selectable(&reachable, wifi_selected, dir);
+                                let at = wifi::next_selectable(&reachable, wifi_page.selected, dir);
                                 if at >= 0 {
-                                    wifi_selected = at;
+                                    wifi_page.selected = at;
                                 }
-                                wifi_dirty = true;
+                                wifi_page.dirty = true;
                             }
                             // Left, right and ok all flip the radio: wifi.js wires
                             // onToggle to all three. Only the chevron flashes -
@@ -2922,11 +2919,11 @@ pub fn panel(
                                     Instant::now()
                                         + Duration::from_millis(timing::CHEVRON_FLASH_MS as u64),
                                 ));
-                                wifi_dirty = true;
+                                wifi_page.dirty = true;
                             }
                             FlipperKey::Ok | FlipperKey::Run if radio => {
                                 net.set_wifi_enabled(!net_now.wifi_enabled);
-                                wifi_dirty = true;
+                                wifi_page.dirty = true;
                             }
                             FlipperKey::Ok | FlipperKey::Run => {
                                 next = match act {
@@ -2944,7 +2941,7 @@ pub fn panel(
                                     // unported rows: a row that swallows the key
                                     // looks like a bug.
                                     Some(wifi::Act::Hidden) => {
-                                        let row = &page[wifi_selected as usize];
+                                        let row = &page[wifi_page.selected as usize];
                                         dialog = Some(Dialog {
                                             lines: vec![
                                                 row.text.clone().into(),
@@ -2959,7 +2956,7 @@ pub fn panel(
                                     }
                                     _ => None,
                                 };
-                                wifi_dirty = true;
+                                wifi_page.dirty = true;
                             }
                             _ if leaving => {
                                 // Leaving gives up what the page was waiting on as
@@ -2967,16 +2964,17 @@ pub fn panel(
                                 // carries on -- nmcli is not ours to stop -- but a
                                 // result nobody is looking at must not sit here
                                 // blocking the next one.
-                                wifi_live = None;
-                                wifi_op = None;
-                                wifi_toast = None;
+                                wifi_page.live = None;
+                                wifi_page.op = None;
+                                wifi_page.toast = None;
                                 menu_again!();
                             }
                             _ => {}
                         }
                     }
                     wifi::Modal::Visible(list) => {
-                        let scan = wifi_live.as_ref().map(|l| l.scan.get()).unwrap_or_default();
+                        let scan =
+                            wifi_page.live.as_ref().map(|l| l.scan.get()).unwrap_or_default();
                         let count = scan.networks.len() as i32;
                         let layout = wifi::visible_layout(scan.ready, count);
                         match event.key {
@@ -2988,24 +2986,26 @@ pub fn panel(
                                     layout.visible,
                                     count,
                                 );
-                                wifi_dirty = true;
+                                wifi_page.dirty = true;
                             }
                             // One join at a time: a spinner is already up because
                             // nmcli is busy with the last one.
-                            FlipperKey::Ok | FlipperKey::Run if count > 0 && wifi_op.is_none() => {
+                            FlipperKey::Ok | FlipperKey::Run
+                                if count > 0 && wifi_page.op.is_none() =>
+                            {
                                 press.row(FlipperKey::Ok, Instant::now() + flash);
-                                wifi_dirty = true;
+                                wifi_page.dirty = true;
                             }
                             _ if leaving => {
                                 next = Some(wifi::Modal::None);
-                                wifi_toast = None;
-                                wifi_dirty = true;
+                                wifi_page.toast = None;
+                                wifi_page.dirty = true;
                             }
                             _ => {}
                         }
                     }
                     wifi::Modal::Saved(list) => {
-                        let saved = wifi_live.as_ref().and_then(|l| l.saved.get());
+                        let saved = wifi_page.live.as_ref().and_then(|l| l.saved.get());
                         let names = wifi::saved_names(saved.as_deref().unwrap_or(&[]));
                         let count = names.len() as i32;
                         let layout = wifi::saved_layout(&names);
@@ -3019,15 +3019,15 @@ pub fn panel(
                                     wifi::saved_content_h(count),
                                     list.scroll,
                                 );
-                                wifi_dirty = true;
+                                wifi_page.dirty = true;
                             }
                             FlipperKey::Ok | FlipperKey::Run if count > 0 => {
                                 press.row(FlipperKey::Ok, Instant::now() + flash);
-                                wifi_dirty = true;
+                                wifi_page.dirty = true;
                             }
                             _ if leaving => {
                                 next = Some(wifi::Modal::None);
-                                wifi_dirty = true;
+                                wifi_page.dirty = true;
                             }
                             _ => {}
                         }
@@ -3055,13 +3055,13 @@ pub fn panel(
                                         d.scroll,
                                     );
                                 }
-                                wifi_dirty = true;
+                                wifi_page.dirty = true;
                             }
                             FlipperKey::Left | FlipperKey::Right
                                 if act == wifi::DetailAct::AutoJoin =>
                             {
                                 d.set_autoconnect();
-                                wifi_dirty = true;
+                                wifi_page.dirty = true;
                             }
                             FlipperKey::Ok | FlipperKey::Run => match act {
                                 // Held, not pressed: the reveal lasts as long as the
@@ -3069,25 +3069,25 @@ pub fn panel(
                                 // press to do the row does not flash either.
                                 wifi::DetailAct::Password => {
                                     d.reveal = true;
-                                    wifi_dirty = true;
+                                    wifi_page.dirty = true;
                                 }
                                 wifi::DetailAct::None => {}
-                                _ if wifi_op.is_none() => {
+                                _ if wifi_page.op.is_none() => {
                                     press.row(FlipperKey::Ok, Instant::now() + flash);
-                                    wifi_dirty = true;
+                                    wifi_page.dirty = true;
                                 }
                                 _ => {}
                             },
                             _ if leaving => {
                                 next = Some(wifi::Modal::None);
-                                wifi_dirty = true;
+                                wifi_page.dirty = true;
                             }
                             _ => {}
                         }
                     }
                 }
                 if let Some(modal) = next {
-                    wifi_modal = modal;
+                    wifi_page.modal = modal;
                 }
                 continue;
             }
@@ -3456,7 +3456,7 @@ pub fn panel(
                             if let Some(password) = text {
                                 let ssid = ssid.clone();
                                 let joining = ssid.clone();
-                                wifi_op = Some((
+                                wifi_page.op = Some((
                                     wifi::Op::JoinKeyed(ssid),
                                     wifi::spawn_op(move || {
                                         flipper_ui::wifi::connect(&joining, &password)
@@ -3465,7 +3465,7 @@ pub fn panel(
                             }
                             kb = None;
                             press.cancel();
-                            wifi_dirty = true;
+                            wifi_page.dirty = true;
                             screen.set_screen(Screen::Wifi);
                         }
                         #[cfg(feature = "wayland")]
@@ -3881,18 +3881,22 @@ pub fn panel(
                 } else if screen.get_screen() == Screen::Wifi {
                     let toast_for = Duration::from_millis(timing::TOAST_MS as u64);
                     let mut next: Option<wifi::Modal> = None;
-                    match &mut wifi_modal {
+                    match &mut wifi_page.modal {
                         wifi::Modal::Visible(list) => {
-                            let scan = wifi_live.as_ref().map(|l| l.scan.get()).unwrap_or_default();
-                            let saved =
-                                wifi_live.as_ref().and_then(|l| l.saved.get()).unwrap_or_default();
+                            let scan =
+                                wifi_page.live.as_ref().map(|l| l.scan.get()).unwrap_or_default();
+                            let saved = wifi_page
+                                .live
+                                .as_ref()
+                                .and_then(|l| l.saved.get())
+                                .unwrap_or_default();
                             if let Some(picked) = scan.networks.get(list.selected as usize) {
                                 let ssid = picked.ssid.clone();
                                 let known = wifi::saved_match(&saved, &ssid);
                                 if net_now.wifi_connected && net_now.ssid == ssid {
                                     // Nothing to do, said out loud: without this the
                                     // press looks like it was swallowed.
-                                    wifi_toast = Some((
+                                    wifi_page.toast = Some((
                                         "Already connected".into(),
                                         Instant::now() + toast_for,
                                     ));
@@ -3900,7 +3904,7 @@ pub fn panel(
                                     // A profile for it already exists, so nmcli has
                                     // the passphrase and there is nothing to ask.
                                     let name = profile.clone();
-                                    wifi_op = Some((
+                                    wifi_page.op = Some((
                                         wifi::Op::JoinSaved(ssid),
                                         wifi::spawn_op(move || {
                                             flipper_ui::wifi::connect(&name, "")
@@ -3909,7 +3913,7 @@ pub fn panel(
                                 } else if picked.security.is_empty() {
                                     // An open network has no passphrase to collect.
                                     let name = ssid.clone();
-                                    wifi_op = Some((
+                                    wifi_page.op = Some((
                                         wifi::Op::JoinOpen,
                                         wifi::spawn_op(move || {
                                             flipper_ui::wifi::connect(&name, "")
@@ -3925,15 +3929,18 @@ pub fn panel(
                                     screen.set_screen(Screen::TextInput);
                                 }
                             }
-                            wifi_dirty = true;
+                            wifi_page.dirty = true;
                         }
                         // A saved profile opens its settings, and the list it was
                         // picked from closes rather than staying behind it: back
                         // from the settings is back to the page, which is what
                         // wifi.js does here.
                         wifi::Modal::Saved(list) => {
-                            let saved =
-                                wifi_live.as_ref().and_then(|l| l.saved.get()).unwrap_or_default();
+                            let saved = wifi_page
+                                .live
+                                .as_ref()
+                                .and_then(|l| l.saved.get())
+                                .unwrap_or_default();
                             if let Some(profile) = saved.get(list.selected as usize) {
                                 let title = if profile.ssid.is_empty() {
                                     &profile.name
@@ -3947,20 +3954,20 @@ pub fn panel(
                                     active,
                                 )));
                             }
-                            wifi_dirty = true;
+                            wifi_page.dirty = true;
                         }
                         wifi::Modal::Details(d) => {
                             let view = d.view();
                             let name = d.name.clone();
                             match view.rows.get(d.selected as usize).map(|r| r.act) {
                                 Some(wifi::DetailAct::Disconnect) => {
-                                    wifi_op = Some((
+                                    wifi_page.op = Some((
                                         wifi::Op::Profile,
                                         wifi::spawn_op(move || flipper_ui::wifi::disconnect(&name)),
                                     ));
                                 }
                                 Some(wifi::DetailAct::Forget) => {
-                                    wifi_op = Some((
+                                    wifi_page.op = Some((
                                         wifi::Op::Profile,
                                         wifi::spawn_op(move || flipper_ui::wifi::forget(&name)),
                                     ));
@@ -3987,12 +3994,12 @@ pub fn panel(
                                 }
                                 _ => {}
                             }
-                            wifi_dirty = true;
+                            wifi_page.dirty = true;
                         }
                         wifi::Modal::None => {}
                     }
                     if let Some(modal) = next {
-                        wifi_modal = modal;
+                        wifi_page.modal = modal;
                     }
                 } else if screen.get_screen() == Screen::Modem {
                     use flipper_ui::modem::{Page, What};
@@ -4490,11 +4497,11 @@ pub fn panel(
                         // are several nmcli processes a minute between them, and
                         // nothing else on the device wants either.
                         demo::Act::Wifi => {
-                            wifi_live = Some(wifi::Live::open());
-                            wifi_selected = 0;
-                            wifi_modal = wifi::Modal::None;
-                            wifi_toast = None;
-                            wifi_dirty = true;
+                            wifi_page.live = Some(wifi::Live::open());
+                            wifi_page.selected = 0;
+                            wifi_page.modal = wifi::Modal::None;
+                            wifi_page.toast = None;
+                            wifi_page.dirty = true;
                             stack.last_mut().unwrap().1 = selected;
                             stack.last_mut().unwrap().2 = scroll;
                             let trail = demo::crumb(&stack, "Wi-Fi");
@@ -4981,17 +4988,17 @@ pub fn panel(
         {
             close_boot!();
         }
-        if wifi_live.is_some()
+        if wifi_page.live.is_some()
             && !matches!(screen.get_screen(), Screen::Wifi | Screen::Switcher)
             // The passphrase keyboard is this page's own: the scan list is still
             // open behind it and the join it is collecting for needs the watcher.
             && !(screen.get_screen() == Screen::TextInput
                 && matches!(kb_for, KbFor::Passphrase { .. }))
         {
-            wifi_live = None;
-            wifi_op = None;
-            wifi_toast = None;
-            wifi_modal = wifi::Modal::None;
+            wifi_page.live = None;
+            wifi_page.op = None;
+            wifi_page.toast = None;
+            wifi_page.modal = wifi::Modal::None;
         }
 
         // A modem came, went, or its entry says something new.
@@ -5037,23 +5044,23 @@ pub fn panel(
             demo::apply_menu(&screen, stack.last().unwrap().0, &net_now);
             // The settings modal puts Disconnect at the top only for the live
             // connection, and which one that is may be what just changed.
-            if let wifi::Modal::Details(d) = &mut wifi_modal {
+            if let wifi::Modal::Details(d) = &mut wifi_page.modal {
                 d.active = net_now.wifi_connected && net_now.ssid == d.name;
             }
-            wifi_dirty = true;
+            wifi_page.dirty = true;
         }
 
         // The Wi-Fi page: what landed on its own since the last frame, and then the
         // frame itself.
         if screen.get_screen() == Screen::Wifi {
             // A profile's settings arrived.
-            if let wifi::Modal::Details(d) = &mut wifi_modal {
+            if let wifi::Modal::Details(d) = &mut wifi_page.modal {
                 if let Some(rx) = d.rx.as_ref() {
                     match rx.try_recv() {
                         Ok(details) => {
                             d.details = Some(details);
                             d.rx = None;
-                            wifi_dirty = true;
+                            wifi_page.dirty = true;
                         }
                         Err(std::sync::mpsc::TryRecvError::Empty) => {}
                         Err(_) => d.rx = None,
@@ -5063,15 +5070,15 @@ pub fn panel(
 
             // A write landed. What its failure means depends on what was asked
             // for, which is why the op is remembered alongside the receiver.
-            if let Some((op, rx)) = wifi_op.take() {
+            if let Some((op, rx)) = wifi_page.op.take() {
                 let toast_for = Duration::from_millis(timing::TOAST_MS as u64);
                 match rx.try_recv() {
                     // Joined, left or deleted. Either way the modal was about a
                     // state that has just changed, so it closes and the page behind
                     // it reports the new one; its own poller picks the rest up.
                     Ok(Ok(())) => {
-                        wifi_modal = wifi::Modal::None;
-                        wifi_dirty = true;
+                        wifi_page.modal = wifi::Modal::None;
+                        wifi_page.dirty = true;
                     }
                     Ok(Err(e)) => {
                         eprintln!("wifi           {e}");
@@ -5111,11 +5118,11 @@ pub fn panel(
                             // An open network has no passphrase to ask for, so
                             // there is nowhere to go but back to the list.
                             wifi::Op::JoinOpen => {
-                                wifi_toast =
+                                wifi_page.toast =
                                     Some(("Connection failed".into(), Instant::now() + toast_for));
                             }
                             wifi::Op::Profile => {
-                                wifi_toast = Some((
+                                wifi_page.toast = Some((
                                     wifi::one_line(
                                         &e,
                                         flipper_ui::theme::metric::WIFI_MODAL_W
@@ -5125,26 +5132,26 @@ pub fn panel(
                                 ));
                             }
                         }
-                        wifi_dirty = true;
+                        wifi_page.dirty = true;
                     }
                     // Still out: put it back and look again next frame.
-                    Err(std::sync::mpsc::TryRecvError::Empty) => wifi_op = Some((op, rx)),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => wifi_page.op = Some((op, rx)),
                     Err(_) => {}
                 }
             }
 
-            if wifi_toast.as_ref().is_some_and(|(_, until)| Instant::now() >= *until) {
-                wifi_toast = None;
-                wifi_dirty = true;
+            if wifi_page.toast.as_ref().is_some_and(|(_, until)| Instant::now() >= *until) {
+                wifi_page.toast = None;
+                wifi_page.dirty = true;
             }
 
             // The spinner turns while a modal is waiting on something. The loop
             // repaints only when something moved, so the frame index is what says
             // it did.
-            let waiting = wifi_op.is_some()
-                || match &wifi_modal {
+            let waiting = wifi_page.op.is_some()
+                || match &wifi_page.modal {
                     wifi::Modal::Visible(_) => {
-                        !wifi_live.as_ref().is_some_and(|l| l.scan.get().ready)
+                        !wifi_page.live.as_ref().is_some_and(|l| l.scan.get().ready)
                     }
                     wifi::Modal::Details(d) => d.loading(),
                     _ => false,
@@ -5153,29 +5160,29 @@ pub fn panel(
                 let frame = (started.elapsed().as_millis() / timing::SPIN_FRAME_MS.max(1) as u128)
                     as i32
                     % flipper_ui::theme::metric::SPIN_FRAMES;
-                if frame != wifi_spin {
-                    wifi_spin = frame;
-                    wifi_dirty = true;
+                if frame != wifi_page.spin {
+                    wifi_page.spin = frame;
+                    wifi_page.dirty = true;
                 }
             }
 
-            if wifi_live.as_ref().is_some_and(|l| l.take_dirty()) || wifi_dirty {
-                wifi_dirty = false;
+            if wifi_page.live.as_ref().is_some_and(|l| l.take_dirty()) || wifi_page.dirty {
+                wifi_page.dirty = false;
                 // The rows can shrink underneath the cursor: turning the radio off
                 // leaves the toggle and nothing else.
                 let page = wifi::page_rows(&net_now);
-                wifi_selected = wifi_selected.clamp(0, (page.len() as i32 - 1).max(0));
+                wifi_page.selected = wifi_page.selected.clamp(0, (page.len() as i32 - 1).max(0));
                 apply_wifi(
                     &screen,
                     &net_now,
-                    wifi_selected,
-                    &wifi_modal,
-                    wifi_live.as_ref(),
-                    wifi_spin,
-                    wifi_toast.as_ref().map(|(t, _)| t.as_str()).unwrap_or(""),
-                    wifi_op.is_some(),
+                    wifi_page.selected,
+                    &wifi_page.modal,
+                    wifi_page.live.as_ref(),
+                    wifi_page.spin,
+                    wifi_page.toast.as_ref().map(|(t, _)| t.as_str()).unwrap_or(""),
+                    wifi_page.op.is_some(),
                     if press.row_pressed() {
-                        match &wifi_modal {
+                        match &wifi_page.modal {
                             wifi::Modal::Visible(list) | wifi::Modal::Saved(list) => list.selected,
                             wifi::Modal::Details(d) => d.selected,
                             wifi::Modal::None => -1,

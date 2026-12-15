@@ -206,3 +206,18 @@ pub fn detail_model(rows: &[DetailRow]) -> slint::ModelRc<flipper_ui::ui::WifiDe
             .collect::<Vec<_>>(),
     ))
 }
+
+/// The Wi-Fi page: where the cursor is, what is polling for it, and whichever
+/// modal is over it. The pollers live in `live` so that leaving the page drops
+/// them, which is what the prototype's exit() does.
+pub(crate) struct Page {
+    pub(crate) selected: i32,
+    pub(crate) live: Option<Live>,
+    pub(crate) modal: Modal,
+    pub(crate) dirty: bool,
+    /// The nmcli write that is out, and what its failure means.
+    pub(crate) op: Option<(Op, std::sync::mpsc::Receiver<Result<(), String>>)>,
+    /// A pill at the foot of the open modal, and when it goes.
+    pub(crate) toast: Option<(String, std::time::Instant)>,
+    pub(crate) spin: i32,
+}
