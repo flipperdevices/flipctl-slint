@@ -5925,7 +5925,7 @@ fn panel(
                 }
             }
             press.cancel();
-            usb_ask = Some((port.choice(), port));
+            usb_ask = Some((flipper_ui::usb_power::choice(&port), port));
             usb_dirty = true;
         }};
     }
@@ -8553,7 +8553,7 @@ fn panel(
                         wl_fresh = true;
                     }
                     if slot == Some(4) {
-                        if let Some(pick) = port.pick(choice.selected) {
+                        if let Some(pick) = flipper_ui::usb_power::pick(&port, choice.selected) {
                             eprintln!("usb power      {pick:?}");
                             let (tx, rx) = std::sync::mpsc::channel();
                             let charging = charging.handle();

@@ -67,6 +67,7 @@ pub mod system;
 pub mod tui;
 pub mod update;
 pub mod usb_pd;
+pub mod usb_power;
 pub mod watch;
 pub mod wifi;
 #[cfg(feature = "wayland")]
