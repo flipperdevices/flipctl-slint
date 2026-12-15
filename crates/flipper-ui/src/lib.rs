@@ -48,6 +48,7 @@ pub mod profile_update;
 #[cfg(feature = "remote")]
 pub mod remote;
 pub mod route_watch;
+pub mod rundir;
 pub mod scale;
 pub mod screen_rec;
 pub mod script;

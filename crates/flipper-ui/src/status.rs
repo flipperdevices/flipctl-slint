@@ -140,7 +140,7 @@ fn take() -> Status {
 fn from_flipctl() -> Option<Status> {
     let socket = std::env::var_os("FLIPCTL_SOCKET")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(crate::ipc::socket_path);
+        .unwrap_or_else(crate::rundir::socket_path);
     ask(&socket)
 }
 
