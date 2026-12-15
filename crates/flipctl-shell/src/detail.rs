@@ -2212,3 +2212,27 @@ fn profile_rows(p: &ProfileScreen) -> Vec<DetailRow> {
     }
     out
 }
+
+/// The detail screen that is open, and where it is scrolled to.
+pub(crate) struct Page {
+    /// The open detail screen and its poller, or None on a menu. Dropping this is
+    /// the equivalent of the prototype's `exit()`: the polling thread stops.
+    pub(crate) live: Option<Live>,
+    pub(crate) offset: i32,
+    /// Whether the detail page is showing as its QR code.
+    pub(crate) qr: bool,
+    /// System info while Software Revisions is open over it, with where it was
+    /// scrolled to. Kept rather than reopened, so its poller stays warm and Back
+    /// lands on the same line.
+    pub(crate) parked: Option<(Live, i32)>,
+    /// The Ethernet page's selected card, and its open dump.
+    pub(crate) eth_selected: i32,
+    pub(crate) eth_open: bool,
+    pub(crate) eth_scroll: f32,
+    pub(crate) eth_content_h: f32,
+    /// Set when a key moved the scroll, so the rows are rebuilt on the next frame
+    /// even though the poller has nothing new.
+    pub(crate) dirty: bool,
+    pub(crate) applying: Applying,
+    pub(crate) apply_rx: Option<std::sync::mpsc::Receiver<flipper_ui::update::Progress>>,
+}
