@@ -193,3 +193,88 @@ pub(crate) fn dialog_wrap(apt: &[String]) -> Vec<String> {
     }
     lines
 }
+
+/// The blocking dialog, when one is open. `right` is what the run key does; the
+/// left key always just closes.
+pub(crate) struct Dialog {
+    pub(crate) lines: Vec<String>,
+    pub(crate) left: &'static str,
+    pub(crate) right: &'static str,
+    pub(crate) act: DialogAct,
+}
+
+/// What the dialog's right button does. Only one dialog has one so far: the
+/// airplane block, whose "Turn Off" clears airplane mode and then proceeds to
+/// the row that was blocked.
+#[derive(PartialEq)]
+pub(crate) enum DialogAct {
+    None,
+    /// No buttons drawn, Back closes it (the Not implemented stub). The opening row's icon.
+    Notice(i32),
+    ClearAirplane,
+    InstallDeps,
+    /// Remove the app at this index of the list, once the person has said so.
+    Uninstall(usize),
+    /// Fetch the catalogue entry at this index, and whatever it needs with it.
+    Install(usize),
+    /// Put back the build the last profile update kept.
+    Rollback,
+    /// Update a modified profile, losing its changes outside /etc.
+    ForceUpdate,
+    /// Move the M.2 modem to the other SIM card and restart it.
+    SimSwitch,
+}
+
+/// What the keyboard is collecting. A profile's new name is checked as it is
+/// typed, and the line under the field says why it is refused; a passphrase is
+/// never refused by us, so that line carries the AP's own last refusal instead.
+pub(crate) enum KbFor {
+    Profile(String),
+    Passphrase {
+        ssid: String,
+        error: String,
+    },
+    /// The app in front asked: its name, its request to answer, and the screen of
+    /// ours the keyboard went up over.
+    #[cfg(feature = "wayland")]
+    App {
+        name: String,
+        asked: flipper_ui::ipc::Pending,
+        over: flipper_ui::ui::Screen,
+    },
+}
+
+/// The dialog over the screen, if any, and what was last handed to the window.
+pub(crate) struct Modal {
+    pub(crate) dialog: Option<Dialog>,
+    /// A dialog that only reports, and when it closes by itself: the lines it was
+    /// opened with, so a different dialog shown since is never the one closed.
+    pub(crate) notice: Option<(Vec<String>, std::time::Instant)>,
+    /// What was last pushed to the window, so an unchanged dialog is not pushed
+    /// again. See the note at the push site.
+    /// The dialog as it was last handed over, plus whether anything is covering
+    /// it: the switcher's cards, or an app in front. Both hide the question
+    /// without answering it, and uncovering has to bring it back.
+    pub(crate) shown: (bool, Option<(Vec<String>, &'static str, &'static str)>),
+}
+
+/// The on-screen keyboard, and what it is collecting for.
+pub(crate) struct Keyboard {
+    /// The text-input screen, open only while something is being named. It carries
+    /// the name it will rename, because the list can be re-read while it is up.
+    pub(crate) input: Option<flipper_ui::keyboard::TextInput>,
+    pub(crate) purpose: KbFor,
+    pub(crate) dirty: bool,
+    pub(crate) cursor_shown: bool,
+}
+
+/// The USB-C power question: when the port is read next, and the answer being applied.
+pub(crate) struct UsbAsk {
+    /// Read at startup too: a reboot puts the port back on the 5V set, so whatever
+    /// is plugged in at boot is asked about again.
+    pub(crate) settle: Option<std::time::Instant>,
+    pub(crate) asked: bool,
+    pub(crate) question: Option<(flipper_ui::popup::Choice, flipper_ui::usb_pd::Port)>,
+    pub(crate) dirty: bool,
+    pub(crate) applying: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+}
