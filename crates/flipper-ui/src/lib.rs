@@ -24,6 +24,7 @@ pub mod gpu;
 #[cfg(feature = "device")]
 pub mod haptic;
 pub mod ipc;
+pub(crate) mod json;
 pub mod key;
 pub mod keyboard;
 #[cfg(feature = "device")]

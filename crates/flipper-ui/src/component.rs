@@ -27,7 +27,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::update::{json, SERVER};
+use crate::json;
+use crate::update::SERVER;
 
 /// The update directory: channels, each with its versions, each with its files.
 pub const DIRECTORY: &str = "https://cdn-update.flipper.net.flipp.dev/flipper-one/directory.json";

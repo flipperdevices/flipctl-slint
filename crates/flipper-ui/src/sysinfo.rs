@@ -748,7 +748,7 @@ pub fn install() -> Install {
 /// The whole metadata document: `install` as the installer wrote it, and `updates`,
 /// a record per part flipctl has written since.
 pub fn parse_metadata(text: &str) -> Install {
-    use crate::update::json;
+    use crate::json;
     let mut install = json::object(text, "install").map(parse_install).unwrap_or_default();
     if let Some(updates) = json::object(text, "updates") {
         install.updates = PARTS
@@ -762,7 +762,7 @@ pub fn parse_metadata(text: &str) -> Install {
 /// One build record: `{build, sourcestamps}` off the build server, or a version of
 /// the update directory, `{channel, version, url, sha256}`.
 fn read_record(name: &str, record: &str) -> Installed {
-    use crate::update::json;
+    use crate::json;
     let build = json::object(record, "build").unwrap_or("");
     let field = |record: &str, key: &str| json::string(record, key).unwrap_or_default();
     Installed {
@@ -786,7 +786,7 @@ fn read_record(name: &str, record: &str) -> Installed {
 /// `flipmeta get install`: `bundle` for a bundle install, `components` for a custom
 /// one, each holding the `build` and `sourcestamps` records of its manifest.
 pub fn parse_install(text: &str) -> Install {
-    use crate::update::json;
+    use crate::json;
     let bundle = json::object(text, "bundle").map(|b| Installed {
         name: json::string(b, "channel").unwrap_or_default(),
         // The bundle's channel is its name here, not an update's channel.

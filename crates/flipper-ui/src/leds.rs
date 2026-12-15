@@ -149,7 +149,7 @@ fn metadata() -> Option<String> {
 
 /// A group's saved percentage out of `flipmeta get leds`.
 fn saved(meta: &str, group: Group) -> Option<u8> {
-    let p = crate::update::json::number(meta, group.meta())?;
+    let p = crate::json::number(meta, group.meta())?;
     u8::try_from(p).ok().filter(|p| *p <= 100)
 }
 
