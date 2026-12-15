@@ -1,5 +1,9 @@
 //! An app hosted through the compositor: starting it, its size and its status strip.
 
+use std::time::{Duration, Instant};
+
+use flipper_ui::FlipperKey;
+
 /// An app running as a client of the host compositor.
 ///
 /// One headless output and workspace of its own in the shared sway, sized to whatever
@@ -294,4 +298,87 @@ pub(crate) fn paint_status(
             }
         }
     }
+}
+
+#[cfg(feature = "wayland")]
+/// An app hosted through the compositor, and what the loop keeps about hosting.
+pub(crate) struct Hosting {
+    /// The per-second cost probes. Off by default: they are how hosting was measured
+    /// and they are worth having, but a line a second for as long as an app is in
+    /// front is 86400 a day into a journal on flash, to say a number nobody is reading.
+    /// FLIPCTL_PERFLOG=1 turns them back on.
+    pub(crate) perflog: bool,
+    /// Which workspace the compositor's keyboard is on, so it is asked to move only
+    /// when the front app changes rather than every turn.
+    pub(crate) focused_place: Option<u32>,
+    /// Apps hosted by the compositor, and which of them is in front. The IPC
+    /// connection is opened once and kept: a switch should cost one write.
+    pub(crate) wl_apps: Vec<WlApp>,
+    /// Arguments for the next start of the app with this name, and only that start:
+    /// what a network behind a captive portal hands the Browser, the page to open.
+    pub(crate) launch_args: Option<(String, Vec<String>)>,
+    pub(crate) wl_front: Option<String>,
+    /// When the front app was launched, so an app that never manages to put a window
+    /// on its workspace gives the panel back rather than holding it dark.
+    pub(crate) wl_since: Instant,
+    /// When the front app's card was last refreshed. Once a second while it is in
+    /// front, so the deck shows what it looked like a moment ago rather than
+    /// whenever it was last left.
+    pub(crate) carded: Instant,
+    /// How often every running app's card is photographed while the deck is open, which
+    /// is the only time it happens. Measured, with three apps running: a refresh costs
+    /// about 10ms per app, so 10Hz is 30% of a core and, because the captures are
+    /// serial in this loop, it took Doom from 21.9 fps to 14.8. Nothing is in front
+    /// while the deck is open, so that cost falls on nothing at all.
+    pub(crate) card_watched: Duration,
+    /// What the cards have cost since the last report: how many, and how long in
+    /// capture and in fitting.
+    pub(crate) card_count: u32,
+    pub(crate) card_time: Duration,
+    pub(crate) card_reported: Instant,
+    /// When the front app's own frame was last kept as its card.
+    pub(crate) front_carded: Instant,
+    /// One compositor for every hosted app, started with the first of them. flipctl owns
+    /// the panel throughout: sway runs headless and its frames reach the panel only
+    /// because they are captured.
+    pub(crate) host: Option<flipper_ui::sway::Host>,
+    /// What each app's output was last set to, so an unchanged one is not re-moded on
+    /// every turn of the loop.
+    pub(crate) attention: std::collections::HashMap<String, flipper_ui::sway::Attention>,
+    /// What it costs to put a hosted app's frame on the panel. A buffer of our own only
+    /// when the app asked for the status bar, since painting it means owning the copy.
+    pub(crate) app_view: Vec<flipper_ui::pixel::Gray8>,
+    /// The status bar as an app borrows it, and how long it is: the panel's width for a
+    /// landscape app, the panel's height for one that is turned. Refreshed on a clock
+    /// rather than per frame, since the battery and the radios do not change at 60Hz.
+    pub(crate) status_strip: Vec<flipper_ui::pixel::Gray8>,
+    pub(crate) status_long: u16,
+    /// Which app's top edge the status strip was drawn for, or None when there is no
+    /// strip yet. A landscape bar is 256 long and a turned one 144, so wearing one on
+    /// the wrong app is a garbled bar at best; the name is here too because two apps
+    /// can be turned the same way and still want their own.
+    pub(crate) strip_for: Option<(String, flipper_ui::Rotate)>,
+    /// The app recording the panel, while one is: every frame committed goes to it too.
+    pub(crate) rec_tap: Option<flipper_ui::screen_rec::Tap>,
+    /// What a canvas app costs, per second while one is sending. The pixels arrive in
+    /// the panel's own format, are expanded to RGB for Slint and reduced again on the
+    /// way out, and the question is what that is worth.
+    pub(crate) app_frames: u32,
+    pub(crate) app_capture: Duration,
+    pub(crate) app_commit: Duration,
+    pub(crate) app_counted: Instant,
+    /// Whether the app in front has ever drawn. An app that starts and shows nothing
+    /// must not keep the panel, and "nothing yet" is not the same as "never".
+    pub(crate) wl_drawn: bool,
+    /// The spinner shown while an app starts, and which frame of it is up.
+    pub(crate) app_starting: bool,
+    pub(crate) app_spin: i32,
+    /// Set when an app comes to the front, cleared by its first frame. A static app
+    /// produces no damage, so waiting for some leaves whatever was on the panel: the
+    /// deck, complete with its Kill button, until the app was touched.
+    pub(crate) wl_fresh: bool,
+    /// The keys the front app has been sent a press for and not yet the release. A
+    /// release that arrives while flipctl has the keys still goes to the app: one it
+    /// never got leaves the key held there, and its client repeats it.
+    pub(crate) wl_held: Vec<FlipperKey>,
 }

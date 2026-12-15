@@ -113,7 +113,7 @@ pub fn panel(
     };
     #[cfg(feature = "wayland")]
     use crate::hosted::{
-        paint_status, portrait_status, start_hosted, take_args, Away, WlApp, BROWSER_BUNDLE,
+        paint_status, portrait_status, start_hosted, take_args, Away, Hosting, BROWSER_BUNDLE,
     };
     use crate::screens::{apply_boot, apply_idle, apply_status, apply_wifi};
     #[cfg(feature = "wayland")]
@@ -870,12 +870,6 @@ pub fn panel(
     // delivered. Everywhere else the two are the same thing and are read together.
     let mut pending_remote: Vec<flipper_ui::KeyEvent> = Vec::new();
     let keylog = std::env::var_os("FLIPCTL_KEYLOG").is_some();
-    // The per-second cost probes. Off by default: they are how hosting was measured
-    // and they are worth having, but a line a second for as long as an app is in
-    // front is 86400 a day into a journal on flash, to say a number nobody is reading.
-    // FLIPCTL_PERFLOG=1 turns them back on.
-    #[cfg(feature = "wayland")]
-    let perflog = std::env::var_os("FLIPCTL_PERFLOG").is_some();
     /// What paces one turn of the loop.
     ///
     /// Headless has no SPI transfer to wait on, so without this it spins a core
@@ -894,127 +888,54 @@ pub fn panel(
     // Set when an app is launched, so the keys pressed before it existed are dropped
     // rather than acted on as if they were aimed at it.
     let mut drop_pending = false;
-    // Which workspace the compositor's keyboard is on, so it is asked to move only
-    // when the front app changes rather than every turn.
-    #[cfg(feature = "wayland")]
-    let mut focused_place: Option<u32> = None;
-    // Apps hosted by the compositor, and which of them is in front. The IPC
-    // connection is opened once and kept: a switch should cost one write.
-    #[cfg(feature = "wayland")]
-    let mut wl_apps: Vec<WlApp> = Vec::new();
-    // Arguments for the next start of the app with this name, and only that start:
-    // what a network behind a captive portal hands the Browser, the page to open.
-    #[cfg(feature = "wayland")]
-    let mut launch_args: Option<(String, Vec<String>)> = None;
-    #[cfg(feature = "wayland")]
-    let mut wl_front: Option<String> = None;
-    // When the front app was launched, so an app that never manages to put a window
-    // on its workspace gives the panel back rather than holding it dark.
-    #[cfg(feature = "wayland")]
-    let mut wl_since = Instant::now();
-    // The panel as the compositor sees it, which is our own surface when nothing is
-    // in front and the app's when one is. Attached lazily, because reading the output
-    // is only worth doing while a browser view or the deck is watching.
-    // When the front app's card was last refreshed. Once a second while it is in
-    // front, so the deck shows what it looked like a moment ago rather than
-    // whenever it was last left.
-    #[cfg(feature = "wayland")]
-    let mut carded = Instant::now();
-    // How often every running app's card is photographed while the deck is open, which
-    // is the only time it happens. Measured, with three apps running: a refresh costs
-    // about 10ms per app, so 10Hz is 30% of a core and, because the captures are
-    // serial in this loop, it took Doom from 21.9 fps to 14.8. Nothing is in front
-    // while the deck is open, so that cost falls on nothing at all.
-    #[cfg(feature = "wayland")]
-    let card_watched = std::env::var("FLIPCTL_CARD_MS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .map(Duration::from_millis)
-        .unwrap_or(Duration::from_millis(100));
 
-    // What the cards have cost since the last report: how many, and how long in
-    // capture and in fitting.
-    #[cfg(feature = "wayland")]
-    let mut card_count: u32 = 0;
-    #[cfg(feature = "wayland")]
-    let mut card_time = Duration::ZERO;
-    #[cfg(feature = "wayland")]
-    let mut card_reported = Instant::now();
-    // When the front app's own frame was last kept as its card.
-    #[cfg(feature = "wayland")]
-    let mut front_carded = Instant::now();
     #[cfg(feature = "remote")]
     let mut rebind = Instant::now();
-    // One compositor for every hosted app, started with the first of them. flipctl owns
-    // the panel throughout: sway runs headless and its frames reach the panel only
-    // because they are captured.
-    #[cfg(feature = "wayland")]
-    let mut host: Option<flipper_ui::sway::Host> = None;
-    // What each app's output was last set to, so an unchanged one is not re-moded on
-    // every turn of the loop.
-    #[cfg(feature = "wayland")]
-    let mut attention: std::collections::HashMap<String, flipper_ui::sway::Attention> =
-        std::collections::HashMap::new();
 
-    // What it costs to put a hosted app's frame on the panel. A buffer of our own only
-    // when the app asked for the status bar, since painting it means owning the copy.
-    #[cfg(feature = "wayland")]
-    let mut app_view =
-        vec![flipper_ui::pixel::Gray8::BLACK; usize::from(PANEL_W) * usize::from(PANEL_H)];
-    // The status bar as an app borrows it, and how long it is: the panel's width for a
-    // landscape app, the panel's height for one that is turned. Refreshed on a clock
-    // rather than per frame, since the battery and the radios do not change at 60Hz.
-    #[cfg(feature = "wayland")]
-    let mut status_strip = vec![
-        flipper_ui::pixel::Gray8::WHITE;
-        usize::from(PANEL_W)
-            * flipper_ui::theme::metric::STATUS_BAR_H as usize
-    ];
-    #[cfg(feature = "wayland")]
-    let mut status_long = PANEL_W;
-    #[cfg(feature = "wayland")]
-    // Which app's top edge the status strip was drawn for, or None when there is no
-    // strip yet. A landscape bar is 256 long and a turned one 144, so wearing one on
-    // the wrong app is a garbled bar at best; the name is here too because two apps
-    // can be turned the same way and still want their own.
-    #[cfg(feature = "wayland")]
-    let mut strip_for: Option<(String, flipper_ui::Rotate)> = None;
-    // The app recording the panel, while one is: every frame committed goes to it too.
-    #[cfg(feature = "wayland")]
-    let mut rec_tap: Option<flipper_ui::screen_rec::Tap> = None;
-    // What a canvas app costs, per second while one is sending. The pixels arrive in
-    // the panel's own format, are expanded to RGB for Slint and reduced again on the
-    // way out, and the question is what that is worth.
-    #[cfg(feature = "wayland")]
-    let mut app_frames: u32 = 0;
-    #[cfg(feature = "wayland")]
-    let mut app_capture = Duration::ZERO;
-    #[cfg(feature = "wayland")]
-    let mut app_commit = Duration::ZERO;
-    #[cfg(feature = "wayland")]
-    let mut app_counted = Instant::now();
-    // Whether the app in front has ever drawn. An app that starts and shows nothing
-    // must not keep the panel, and "nothing yet" is not the same as "never".
-    #[cfg(feature = "wayland")]
-    let mut wl_drawn = false;
-    // The spinner shown while an app starts, and which frame of it is up.
-    #[cfg(feature = "wayland")]
-    let mut app_starting = false;
-    #[cfg(feature = "wayland")]
-    let mut app_spin = 0i32;
     // Whether an app had the panel on the previous turn, so the turn it stops having
     // it can be committed in full.
     let mut was_app_panel = false;
-    // Set when an app comes to the front, cleared by its first frame. A static app
-    // produces no damage, so waiting for some leaves whatever was on the panel: the
-    // deck, complete with its Kill button, until the app was touched.
     #[cfg(feature = "wayland")]
-    let mut wl_fresh = false;
-    // The keys the front app has been sent a press for and not yet the release. A
-    // release that arrives while flipctl has the keys still goes to the app: one it
-    // never got leaves the key held there, and its client repeats it.
-    #[cfg(feature = "wayland")]
-    let mut wl_held: Vec<FlipperKey> = Vec::new();
+    let mut hosting = Hosting {
+        perflog: std::env::var_os("FLIPCTL_PERFLOG").is_some(),
+        focused_place: None,
+        wl_apps: Vec::new(),
+        launch_args: None,
+        wl_front: None,
+        wl_since: Instant::now(),
+        carded: Instant::now(),
+        card_watched: std::env::var("FLIPCTL_CARD_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(Duration::from_millis(100)),
+        card_count: 0,
+        card_time: Duration::ZERO,
+        card_reported: Instant::now(),
+        front_carded: Instant::now(),
+        host: None,
+        attention: std::collections::HashMap::new(),
+        app_view: vec![
+            flipper_ui::pixel::Gray8::BLACK;
+            usize::from(PANEL_W) * usize::from(PANEL_H)
+        ],
+        status_strip: vec![
+            flipper_ui::pixel::Gray8::WHITE;
+            usize::from(PANEL_W) * flipper_ui::theme::metric::STATUS_BAR_H as usize
+        ],
+        status_long: PANEL_W,
+        strip_for: None,
+        rec_tap: None,
+        app_frames: 0,
+        app_capture: Duration::ZERO,
+        app_commit: Duration::ZERO,
+        app_counted: Instant::now(),
+        wl_drawn: false,
+        app_starting: false,
+        app_spin: 0i32,
+        wl_fresh: false,
+        wl_held: Vec::new(),
+    };
 
     // The USB-C power question: asked once for each thing plugged in that speaks PD
     // and takes power from the Flipper, and from the Settings row whenever someone
@@ -1041,10 +962,11 @@ pub fn panel(
             let port: flipper_ui::usb_pd::Port = $port;
             #[cfg(feature = "wayland")]
             {
-                let backdrop = wl_front
+                let backdrop = hosting
+                    .wl_front
                     .as_ref()
-                    .filter(|_| wl_drawn)
-                    .and_then(|front| wl_apps.iter_mut().find(|a| &a.name == front))
+                    .filter(|_| hosting.wl_drawn)
+                    .and_then(|front| hosting.wl_apps.iter_mut().find(|a| &a.name == front))
                     .and_then(|a| a.session.latest());
                 screen.set_choice_has_backdrop(backdrop.is_some());
                 if let Some(grey) = backdrop {
@@ -1083,12 +1005,12 @@ pub fn panel(
             let at: usize = $at;
             let name = apps[at].name.clone();
             #[cfg(feature = "wayland")]
-            if wl_apps.iter().any(|a| a.name == name) {
+            if hosting.wl_apps.iter().any(|a| a.name == name) {
                 switcher = None;
-                wl_front = Some(name.clone());
-                wl_since = Instant::now();
-                wl_drawn = false;
-                wl_fresh = true;
+                hosting.wl_front = Some(name.clone());
+                hosting.wl_since = Instant::now();
+                hosting.wl_drawn = false;
+                hosting.wl_fresh = true;
                 screen.set_screen(Screen::Apps);
                 launched_from = Screen::Apps;
                 recents.open(&name, flipper_ui::switcher::Kind::App);
@@ -1144,7 +1066,7 @@ pub fn panel(
                 if screen.get_screen() == Screen::TextInput {
                     screen.set_screen(over);
                 }
-                wl_fresh = true;
+                hosting.wl_fresh = true;
                 window.request_redraw();
             }
         };
@@ -1296,10 +1218,11 @@ pub fn panel(
                     // them to come back as text.
                     #[cfg(feature = "wayland")]
                     {
-                        let asker = wl_front
+                        let asker = hosting
+                            .wl_front
                             .as_deref()
-                            .filter(|_| wl_drawn && kb.is_none() && usb_ask.is_none())
-                            .and_then(|name| wl_apps.iter().find(|a| a.name == name))
+                            .filter(|_| hosting.wl_drawn && kb.is_none() && usb_ask.is_none())
+                            .and_then(|name| hosting.wl_apps.iter().find(|a| a.name == name))
                             .filter(|a| a.owns(pid));
                         if let Some(app) = asker {
                             eprintln!("app            {} asks for text", app.name);
@@ -1328,9 +1251,10 @@ pub fn panel(
                     // Only from the app in front, the one the Back it answers went to.
                     #[cfg(feature = "wayland")]
                     {
-                        let asker = wl_front
+                        let asker = hosting
+                            .wl_front
                             .as_deref()
-                            .and_then(|name| wl_apps.iter().find(|a| a.name == name))
+                            .and_then(|name| hosting.wl_apps.iter().find(|a| a.name == name))
                             .filter(|a| a.owns(pid));
                         if asker.is_some() {
                             asked_leave = Some(home);
@@ -1351,10 +1275,11 @@ pub fn panel(
                     // answered so that what it records is the screen underneath.
                     #[cfg(feature = "wayland")]
                     {
-                        let asker = wl_front
+                        let asker = hosting
+                            .wl_front
                             .as_deref()
-                            .filter(|_| rec_tap.is_none())
-                            .and_then(|name| wl_apps.iter().find(|a| a.name == name))
+                            .filter(|_| hosting.rec_tap.is_none())
+                            .and_then(|name| hosting.wl_apps.iter().find(|a| a.name == name))
                             .filter(|a| a.owns(pid))
                             .map(|a| a.name.clone());
                         match asker {
@@ -1364,10 +1289,10 @@ pub fn panel(
                             {
                                 Ok(tap) => {
                                     eprintln!("app            {name} records the panel");
-                                    rec_tap = Some(tap);
+                                    hosting.rec_tap = Some(tap);
                                     asked_leave = Some(false);
                                     screen.set_recording(true);
-                                    strip_for = None;
+                                    hosting.strip_for = None;
                                 }
                                 Err(e) => eprintln!("app            {name} cannot record: {e}"),
                             },
@@ -1424,22 +1349,22 @@ pub fn panel(
         // front holds it, before that app's first frame is committed, so the recorder
         // never films itself.
         #[cfg(feature = "wayland")]
-        if let Some(tap) = rec_tap.as_mut() {
-            let quit = !wl_apps.iter().any(|a| a.name == tap.owner());
+        if let Some(tap) = hosting.rec_tap.as_mut() {
+            let quit = !hosting.wl_apps.iter().any(|a| a.name == tap.owner());
             if quit || tap.over() {
                 eprintln!("app            {} stops recording the panel", tap.owner());
-                rec_tap = None;
+                hosting.rec_tap = None;
                 screen.set_recording(false);
-                strip_for = None;
+                hosting.strip_for = None;
             } else {
-                tap.front(wl_front.as_deref());
+                tap.front(hosting.wl_front.as_deref());
             }
         }
 
         // An app's keyboard outlives nothing: the app that asked has gone, or is no
         // longer the one in front, so nobody is waiting for the text.
         #[cfg(feature = "wayland")]
-        if matches!(&kb_for, KbFor::App { name, .. } if wl_front.as_deref() != Some(name.as_str()))
+        if matches!(&kb_for, KbFor::App { name, .. } if hosting.wl_front.as_deref() != Some(name.as_str()))
         {
             app_kb_done!(None);
         }
@@ -1497,8 +1422,8 @@ pub fn panel(
         // told which one is the app's until it draws. Asked every turn until it takes,
         // which is a single IPC call and stops as soon as it lands.
         #[cfg(feature = "wayland")]
-        if let Some(host) = host.as_mut() {
-            for app in wl_apps.iter_mut().filter(|a| !a.placed) {
+        if let Some(host) = hosting.host.as_mut() {
+            for app in hosting.wl_apps.iter_mut().filter(|a| !a.placed) {
                 let pid = app.session.pid();
                 match host.claim(&app.place, pid) {
                     Ok(true) => {
@@ -1508,7 +1433,7 @@ pub fn panel(
                         // finishing its startup took the keyboard off whatever was in
                         // front. Forgetting where the focus was sends it back there on
                         // this same turn.
-                        focused_place = None;
+                        hosting.focused_place = None;
                         eprintln!(
                             "app            {} placed on {} (pid {pid})",
                             app.name, app.place.output
@@ -1526,17 +1451,17 @@ pub fn panel(
         #[cfg(feature = "wayland")]
         {
             let mut at = 0;
-            while at < wl_apps.len() {
-                if wl_apps[at].session.alive() {
+            while at < hosting.wl_apps.len() {
+                if hosting.wl_apps[at].session.alive() {
                     at += 1;
                     continue;
                 }
-                let gone = wl_apps.remove(at);
+                let gone = hosting.wl_apps.remove(at);
                 eprintln!("app            {} ended", gone.name);
-                if let Some(host) = host.as_mut() {
+                if let Some(host) = hosting.host.as_mut() {
                     host.release(gone.place.clone(), gone.size.0, gone.size.1);
                 }
-                attention.remove(&gone.name);
+                hosting.attention.remove(&gone.name);
                 recents.close(&gone.name);
                 if let Some(sw) = switcher.as_mut() {
                     if sw.drop_card(&gone.name) {
@@ -1547,8 +1472,8 @@ pub fn panel(
                         }
                     }
                 }
-                if wl_front.as_deref() == Some(gone.name.as_str()) {
-                    wl_front = None;
+                if hosting.wl_front.as_deref() == Some(gone.name.as_str()) {
+                    hosting.wl_front = None;
                     screen.set_screen(launched_from);
                     window.request_redraw();
                 }
@@ -1561,39 +1486,40 @@ pub fn panel(
         // than at each launch, because a card coming forward and a window being placed
         // are two ways into the same state, and one IPC call per change is the cost.
         #[cfg(feature = "wayland")]
-        if let Some(host) = host.as_mut() {
-            let want = wl_front
+        if let Some(host) = hosting.host.as_mut() {
+            let want = hosting
+                .wl_front
                 .as_deref()
-                .and_then(|name| wl_apps.iter().find(|a| a.name == name))
+                .and_then(|name| hosting.wl_apps.iter().find(|a| a.name == name))
                 .filter(|a| a.placed)
                 .map(|a| a.place.clone());
             if let Some(place) = want {
-                if focused_place.as_ref() != Some(&place.workspace) {
+                if hosting.focused_place.as_ref() != Some(&place.workspace) {
                     match host.focus(&place) {
                         Ok(()) => {
-                            focused_place = Some(place.workspace);
+                            hosting.focused_place = Some(place.workspace);
                             eprintln!("app            keys go to {}", place.output);
                         }
                         Err(e) => eprintln!("app            cannot focus {}: {e}", place.output),
                     }
                 }
             } else {
-                focused_place = None;
+                hosting.focused_place = None;
             }
         }
 
         // How fast each app's output runs, by what is looking at it: the panel, the
         // deck, or nothing. One IPC call per change, and none when nothing changed.
         #[cfg(feature = "wayland")]
-        if let Some(host) = host.as_mut() {
+        if let Some(host) = hosting.host.as_mut() {
             // Every app the deck is showing, since every one of them is on screen.
             let watched: Vec<String> = switcher
                 .as_ref()
                 .map(|sw| sw.shown().into_iter().map(str::to_string).collect())
                 .unwrap_or_default();
-            for app in wl_apps.iter() {
+            for app in hosting.wl_apps.iter() {
                 let typing = matches!(kb_for, KbFor::App { .. });
-                let want = if wl_front.as_deref() == Some(app.name.as_str()) && !typing {
+                let want = if hosting.wl_front.as_deref() == Some(app.name.as_str()) && !typing {
                     // An app in front that has drawn the same picture for a while is
                     // not worth sixty repaints a second. Half a second of stillness at
                     // the front rate, so a pause between frames is not mistaken for an
@@ -1608,9 +1534,9 @@ pub fn panel(
                 } else {
                     flipper_ui::sway::Attention::Idle
                 };
-                if attention.get(&app.name) != Some(&want) {
+                if hosting.attention.get(&app.name) != Some(&want) {
                     if host.attend(&app.place, want, app.size.0, app.size.1).is_ok() {
-                        attention.insert(app.name.clone(), want);
+                        hosting.attention.insert(app.name.clone(), want);
                     }
                 }
             }
@@ -1636,7 +1562,7 @@ pub fn panel(
             {
                 // The bar an app wears over its own frame is drawn from the scene's own
                 // numbers, so it is worth lifting again once they have changed.
-                strip_for = None;
+                hosting.strip_for = None;
             }
             apply_status(&screen, now);
             // The Ethernet row follows the bar: no watcher says when a cable goes in.
@@ -1701,8 +1627,8 @@ pub fn panel(
         // app's problem but all of them at once. Said plainly rather than left as a
         // panel of dead cards, and the next launch starts a new one.
         #[cfg(feature = "wayland")]
-        if host.as_mut().is_some_and(|h| !h.alive()) {
-            let lost: Vec<String> = wl_apps.iter().map(|a| a.name.clone()).collect();
+        if hosting.host.as_mut().is_some_and(|h| !h.alive()) {
+            let lost: Vec<String> = hosting.wl_apps.iter().map(|a| a.name.clone()).collect();
             eprintln!(
                 "host           the compositor died, taking {} with it",
                 if lost.is_empty() { "no apps".into() } else { lost.join(", ") }
@@ -1710,10 +1636,10 @@ pub fn panel(
             for name in &lost {
                 recents.close(name);
             }
-            wl_apps.clear();
-            host = None;
-            if wl_front.is_some() {
-                wl_front = None;
+            hosting.wl_apps.clear();
+            hosting.host = None;
+            if hosting.wl_front.is_some() {
+                hosting.wl_front = None;
                 screen.set_screen(launched_from);
                 window.request_redraw();
             }
@@ -1735,7 +1661,7 @@ pub fn panel(
                         usb_dirty = true;
                         #[cfg(feature = "wayland")]
                         {
-                            wl_fresh = true;
+                            hosting.wl_fresh = true;
                         }
                     }
                 } else if USB_ASK_ON_PLUG
@@ -1787,16 +1713,21 @@ pub fn panel(
                             }
                             #[cfg(feature = "wayland")]
                             {
-                                let args = take_args(&mut launch_args, &entry.name);
-                                wl_front =
-                                    start_hosted(entry, &apps, &mut host, &mut wl_apps, &args);
-                                wl_since = Instant::now();
-                                wl_drawn = false;
-                                wl_fresh = true;
+                                let args = take_args(&mut hosting.launch_args, &entry.name);
+                                hosting.wl_front = start_hosted(
+                                    entry,
+                                    &apps,
+                                    &mut hosting.host,
+                                    &mut hosting.wl_apps,
+                                    &args,
+                                );
+                                hosting.wl_since = Instant::now();
+                                hosting.wl_drawn = false;
+                                hosting.wl_fresh = true;
                                 // As above: a press that predates the app is not a
                                 // request to leave it.
                                 drop_pending = true;
-                                if wl_front.is_some() {
+                                if hosting.wl_front.is_some() {
                                     recents.open(&entry.name, flipper_ui::switcher::Kind::App);
                                     continue;
                                 }
@@ -1855,7 +1786,7 @@ pub fn panel(
                             // using, to announce a build, is worse than letting them come
                             // back to it through the card.
                             #[cfg(feature = "wayland")]
-                            let busy = wl_front.is_some();
+                            let busy = hosting.wl_front.is_some();
                             #[cfg(not(feature = "wayland"))]
                             let busy = false;
                             eprintln!(
@@ -1884,7 +1815,7 @@ pub fn panel(
         #[cfg(feature = "remote")]
         if let Some(view) = web.as_ref() {
             #[cfg(feature = "wayland")]
-            view.set_running(wl_apps.iter().map(|a| a.name.clone()).collect());
+            view.set_running(hosting.wl_apps.iter().map(|a| a.name.clone()).collect());
             #[cfg(not(feature = "wayland"))]
             view.set_running(Vec::new());
             if view.take_apps_changed() {
@@ -2091,11 +2022,13 @@ pub fn panel(
         // itself when it has no step left to go back.
         // Not while the USB-C question is up: it has the panel and the keys.
         #[cfg(feature = "wayland")]
-        if let Some(front) =
-            wl_front.clone().filter(|_| usb_ask.is_none() && !matches!(kb_for, KbFor::App { .. }))
+        if let Some(front) = hosting
+            .wl_front
+            .clone()
+            .filter(|_| usb_ask.is_none() && !matches!(kb_for, KbFor::App { .. }))
         {
             let mut leave = asked_leave.map(|home| if home { Away::Home } else { Away::Back });
-            let takes_back = wl_apps.iter().any(|a| a.name == front && a.takes_back);
+            let takes_back = hosting.wl_apps.iter().any(|a| a.name == front && a.takes_back);
             for event in pending_input.drain(..).chain(pending_remote.drain(..)) {
                 if keylog {
                     eprintln!("key            {:?} down={} to {front}", event.key, event.down);
@@ -2112,7 +2045,7 @@ pub fn panel(
                         }
                     }
                     key => {
-                        if let Some(app) = wl_apps.iter_mut().find(|a| a.name == front) {
+                        if let Some(app) = hosting.wl_apps.iter_mut().find(|a| a.name == front) {
                             // A portrait app's directions are its own: the compositor turns
                             // its frame onto the glass, so the panel's up is the page's
                             // right and the d-pad has to turn with it. `Ok` and the soft
@@ -2122,9 +2055,9 @@ pub fn panel(
                             // What the app was given is what has to come back up: a held
                             // direction is tracked turned, or the release lands on a key
                             // the app never saw held.
-                            wl_held.retain(|k| *k != sent);
+                            hosting.wl_held.retain(|k| *k != sent);
                             if event.down {
-                                wl_held.push(sent);
+                                hosting.wl_held.push(sent);
                             }
                             // The frame this press causes is the one being waited for,
                             // so the app is quick again before it draws rather than a
@@ -2139,30 +2072,36 @@ pub fn panel(
             // frame, scale it to the panel and put it there ourselves, which is what
             // makes chrome over an app, a transition between two of them and a live
             // card for one in the background all possible at all.
-            for app in wl_apps.iter_mut() {
+            for app in hosting.wl_apps.iter_mut() {
                 let on = app.name == front;
                 app.session.stream(on);
             }
 
-            if let Some(app) = wl_apps.iter_mut().find(|a| a.name == front) {
+            if let Some(app) = hosting.wl_apps.iter_mut().find(|a| a.name == front) {
                 let read = Instant::now();
                 // Read on the app's own thread, so the next frame is being fetched
                 // while this one goes out over SPI. The first frame after coming to
                 // the front is taken as it is: an app that is not changing is still
                 // what should be on the panel.
-                let taken = if wl_fresh { app.session.latest() } else { app.session.fresh() };
+                let taken =
+                    if hosting.wl_fresh { app.session.latest() } else { app.session.fresh() };
                 if let Some(bytes) = taken {
                     let captured = read.elapsed();
-                    wl_fresh = false;
+                    hosting.wl_fresh = false;
                     // Nothing to convert and nothing to scale: the reader hands over a
                     // panel-sized greyscale frame, which is exactly what the sink takes.
                     // An app that asked for the status bar gets a copy with our own top
                     // rows painted in, which is the one case worth 36KB.
                     let (wants_status, turn) = (app.status, app.rotate);
                     let ready: &[flipper_ui::pixel::Gray8] = if wants_status {
-                        app_view.copy_from_slice(flipper_ui::pixel::from_bytes(&bytes));
-                        paint_status(&mut app_view, &status_strip, status_long, turn);
-                        &app_view
+                        hosting.app_view.copy_from_slice(flipper_ui::pixel::from_bytes(&bytes));
+                        paint_status(
+                            &mut hosting.app_view,
+                            &hosting.status_strip,
+                            hosting.status_long,
+                            turn,
+                        );
+                        &hosting.app_view
                     } else {
                         flipper_ui::pixel::from_bytes(&bytes)
                     };
@@ -2175,7 +2114,7 @@ pub fn panel(
                             eprintln!("app            frame not shown: {e}");
                         }
                     }
-                    if let Some(tap) = rec_tap.as_mut() {
+                    if let Some(tap) = hosting.rec_tap.as_mut() {
                         tap.frame(Some(&front), ready, PANEL_W, PANEL_H);
                     }
                     // The browser view shows the panel, so it gets the same frame, and
@@ -2194,13 +2133,13 @@ pub fn panel(
                         app_frame_seen.clear();
                         app_frame_seen.extend_from_slice(ready);
                     }
-                    app_frames += 1;
-                    app_capture += captured;
-                    app_commit += put.elapsed();
-                    wl_drawn = true;
+                    hosting.app_frames += 1;
+                    hosting.app_capture += captured;
+                    hosting.app_commit += put.elapsed();
+                    hosting.wl_drawn = true;
                     // Its card is the frame itself, shared rather than copied.
-                    if front_carded.elapsed() >= Duration::from_secs(1) {
-                        front_carded = Instant::now();
+                    if hosting.front_carded.elapsed() >= Duration::from_secs(1) {
+                        hosting.front_carded = Instant::now();
                         recents.snapshot(&front, bytes.clone());
                         switch_dirty = true;
                     }
@@ -2217,11 +2156,12 @@ pub fn panel(
             // poller says when any of those changed. A second's worth of rendering a
             // frame of our own to copy thirteen rows out of it, every second an app is
             // in front, bought nothing.
-            if let Some(turn) = wl_apps
+            if let Some(turn) = hosting
+                .wl_apps
                 .iter()
                 .find(|a| a.name == front && a.status)
                 .map(|a| a.rotate)
-                .filter(|turn| strip_for.as_ref() != Some(&(front.clone(), *turn)))
+                .filter(|turn| hosting.strip_for.as_ref() != Some(&(front.clone(), *turn)))
             {
                 // Recorded only once there is a strip to show for it, so a render
                 // that failed is tried again on the next turn rather than leaving the
@@ -2233,12 +2173,12 @@ pub fn panel(
                     render_into(&window, &mut frame).is_some() && {
                         let rows =
                             usize::from(PANEL_W) * flipper_ui::theme::metric::STATUS_BAR_H as usize;
-                        status_long = PANEL_W;
+                        hosting.status_long = PANEL_W;
                         // Rebuilt rather than truncated: a turned app leaves a strip as
                         // long as the panel's height, and truncate cannot grow it back
                         // to the panel's width for a landscape one.
-                        status_strip.clear();
-                        status_strip.extend_from_slice(&frame[..rows]);
+                        hosting.status_strip.clear();
+                        hosting.status_strip.extend_from_slice(&frame[..rows]);
                         true
                     }
                 } else {
@@ -2248,54 +2188,57 @@ pub fn panel(
                     // and the next turn tries again.
                     match portrait_status(&window, &screen, PANEL_H) {
                         Some(strip) => {
-                            status_long = PANEL_H;
-                            status_strip = strip;
+                            hosting.status_long = PANEL_H;
+                            hosting.status_strip = strip;
                             true
                         }
                         None => false,
                     }
                 };
                 if lifted {
-                    strip_for = Some((front.clone(), turn));
+                    hosting.strip_for = Some((front.clone(), turn));
                 }
             }
 
             // What hosting costs, once a second, because it is the number that decides
             // whether compositing every app is the right trade. Counted always and
             // said only when asked: the counters are cheap and the line is not.
-            if app_frames > 0 && app_counted.elapsed() >= Duration::from_secs(1) {
-                let secs = app_counted.elapsed().as_secs_f32();
-                if perflog {
+            if hosting.app_frames > 0 && hosting.app_counted.elapsed() >= Duration::from_secs(1) {
+                let secs = hosting.app_counted.elapsed().as_secs_f32();
+                if hosting.perflog {
                     eprintln!(
                         "app            {front} {:.1} fps, capture {:.1} ms, fit and commit {:.1} ms",
-                        app_frames as f32 / secs,
-                        app_capture.as_secs_f32() * 1000.0 / app_frames as f32,
-                        app_commit.as_secs_f32() * 1000.0 / app_frames as f32,
+                        hosting.app_frames as f32 / secs,
+                        hosting.app_capture.as_secs_f32() * 1000.0 / hosting.app_frames as f32,
+                        hosting.app_commit.as_secs_f32() * 1000.0 / hosting.app_frames as f32,
                     );
                 }
-                app_frames = 0;
-                app_capture = Duration::ZERO;
-                app_commit = Duration::ZERO;
-                app_counted = Instant::now();
+                hosting.app_frames = 0;
+                hosting.app_capture = Duration::ZERO;
+                hosting.app_commit = Duration::ZERO;
+                hosting.app_counted = Instant::now();
             }
 
             // An app that has gone, or one that has shown nothing at all since it
             // started, must not keep the panel: flipctl would go on committing the
             // last frame with no way back.
-            let alive =
-                wl_apps.iter_mut().find(|a| a.name == front).is_some_and(|a| a.session.alive());
-            let silent = !wl_drawn && wl_since.elapsed() > Duration::from_secs(10);
+            let alive = hosting
+                .wl_apps
+                .iter_mut()
+                .find(|a| a.name == front)
+                .is_some_and(|a| a.session.alive());
+            let silent = !hosting.wl_drawn && hosting.wl_since.elapsed() > Duration::from_secs(10);
             if !alive || silent {
                 if alive {
                     eprintln!("app            {front} drew nothing in 10s, giving the panel back");
                 } else {
                     eprintln!("app            {front} exited, giving the panel back");
-                    if let Some(at) = wl_apps.iter().position(|a| a.name == front) {
-                        let gone = wl_apps.remove(at);
-                        if let Some(host) = host.as_mut() {
+                    if let Some(at) = hosting.wl_apps.iter().position(|a| a.name == front) {
+                        let gone = hosting.wl_apps.remove(at);
+                        if let Some(host) = hosting.host.as_mut() {
                             host.release(gone.place.clone(), gone.size.0, gone.size.1);
                         }
-                        attention.remove(&gone.name);
+                        hosting.attention.remove(&gone.name);
                         // And its card, which the reaper further up would have closed
                         // had it still been in wl_apps: this branch takes it out first,
                         // so an app that ended while it was in front used to leave a
@@ -2303,7 +2246,7 @@ pub fn panel(
                         recents.close(&gone.name);
                     }
                 }
-                wl_front = None;
+                hosting.wl_front = None;
                 screen.set_screen(launched_from);
                 window.request_redraw();
             }
@@ -2315,12 +2258,12 @@ pub fn panel(
                 // Released before it goes: the Back it asked to leave on is usually
                 // still down, and a release that came to us instead would leave the
                 // key held in the app, which its client repeats.
-                if let Some(app) = wl_apps.iter_mut().find(|a| a.name == front) {
-                    for key in wl_held.drain(..) {
+                if let Some(app) = hosting.wl_apps.iter_mut().find(|a| a.name == front) {
+                    for key in hosting.wl_held.drain(..) {
                         app.session.key(u32::from(key.to_evdev()), false);
                     }
                 }
-                wl_front = None;
+                hosting.wl_front = None;
                 window.request_redraw();
                 match away {
                     // The deck opens over the screen the app was started from, not
@@ -2342,7 +2285,7 @@ pub fn panel(
             // is running and its output goes back to the host rather than being
             // leaked, since sway can create an output and cannot destroy one.
             let mut ended: Vec<(flipper_ui::sway::Placement, (u32, u32), String)> = Vec::new();
-            wl_apps.retain_mut(|a| {
+            hosting.wl_apps.retain_mut(|a| {
                 if a.session.alive() {
                     true
                 } else {
@@ -2352,10 +2295,10 @@ pub fn panel(
                 }
             });
             for (place, size, name) in ended {
-                if let Some(host) = host.as_mut() {
+                if let Some(host) = hosting.host.as_mut() {
                     host.release(place, size.0, size.1);
                 }
-                attention.remove(&name);
+                hosting.attention.remove(&name);
             }
 
             // With an app on the panel, none of flipctl's own screens are visible: not
@@ -2381,12 +2324,14 @@ pub fn panel(
             // Nothing below this may be work the loop owes every turn: this `continue`
             // skips the whole rest of the body, and what has to happen whoever owns the
             // panel goes in the housekeeping section above instead.
-            if leave.is_none() && wl_front.is_some() && wl_drawn {
+            if leave.is_none() && hosting.wl_front.is_some() && hosting.wl_drawn {
                 if bench {
                     continue;
                 }
-                if let Some(app) =
-                    wl_apps.iter().find(|a| Some(a.name.as_str()) == wl_front.as_deref())
+                if let Some(app) = hosting
+                    .wl_apps
+                    .iter()
+                    .find(|a| Some(a.name.as_str()) == hosting.wl_front.as_deref())
                 {
                     let cap = if app.session.still() > 30 { 33 } else { 8 };
                     app.session.wait_ready(Duration::from_millis(cap));
@@ -2417,7 +2362,7 @@ pub fn panel(
                     {
                         #[cfg(feature = "wayland")]
                         {
-                            wl_front.as_deref()
+                            hosting.wl_front.as_deref()
                         }
                         #[cfg(not(feature = "wayland"))]
                         {
@@ -2459,11 +2404,13 @@ pub fn panel(
             #[cfg(feature = "wayland")]
             if matches!(kb_for, KbFor::App { .. }) {
                 if !event.down {
-                    let front = wl_front.as_deref();
-                    if let Some(app) = wl_apps.iter_mut().find(|a| Some(a.name.as_str()) == front) {
+                    let front = hosting.wl_front.as_deref();
+                    if let Some(app) =
+                        hosting.wl_apps.iter_mut().find(|a| Some(a.name.as_str()) == front)
+                    {
                         let sent = app.rotate.turn_key(event.key);
-                        if wl_held.contains(&sent) {
-                            wl_held.retain(|k| *k != sent);
+                        if hosting.wl_held.contains(&sent) {
+                            hosting.wl_held.retain(|k| *k != sent);
                             app.session.key(u32::from(sent.to_evdev()), false);
                             continue;
                         }
@@ -2533,19 +2480,19 @@ pub fn panel(
                             // compositor stays up for the other apps, so its output and
                             // workspace are handed back separately, just below.
                             #[cfg(feature = "wayland")]
-                            if let Some(at) = wl_apps.iter().position(|a| a.name == name) {
-                                let gone = wl_apps.remove(at);
+                            if let Some(at) = hosting.wl_apps.iter().position(|a| a.name == name) {
+                                let gone = hosting.wl_apps.remove(at);
                                 // The output goes back to the host rather than being
                                 // abandoned: sway can create an output and cannot destroy
                                 // one, so an afternoon of launching and killing would climb
                                 // to HEADLESS-40.
-                                if let Some(host) = host.as_mut() {
+                                if let Some(host) = hosting.host.as_mut() {
                                     host.release(gone.place.clone(), gone.size.0, gone.size.1);
                                 }
-                                attention.remove(&gone.name);
+                                hosting.attention.remove(&gone.name);
                                 drop(gone);
-                                if wl_front.as_deref() == Some(name.as_str()) {
-                                    wl_front = None;
+                                if hosting.wl_front.as_deref() == Some(name.as_str()) {
+                                    hosting.wl_front = None;
                                     screen.set_screen(launched_from);
                                     window.request_redraw();
                                 }
@@ -2798,17 +2745,18 @@ pub fn panel(
                                         }
                                         #[cfg(feature = "wayland")]
                                         {
-                                            let args = take_args(&mut launch_args, &entry.name);
-                                            wl_front = start_hosted(
+                                            let args =
+                                                take_args(&mut hosting.launch_args, &entry.name);
+                                            hosting.wl_front = start_hosted(
                                                 entry,
                                                 &apps,
-                                                &mut host,
-                                                &mut wl_apps,
+                                                &mut hosting.host,
+                                                &mut hosting.wl_apps,
                                                 &args,
                                             );
-                                            wl_since = Instant::now();
-                                            wl_drawn = false;
-                                            wl_fresh = true;
+                                            hosting.wl_since = Instant::now();
+                                            hosting.wl_drawn = false;
+                                            hosting.wl_fresh = true;
                                             // Anything pressed before the app existed
                                             // was not aimed at it. Back and AppSwitch
                                             // put the front app away, so a press left
@@ -2817,7 +2765,7 @@ pub fn panel(
                                             // which read as "it shows nothing until I
                                             // switch to it and back".
                                             drop_pending = true;
-                                            if wl_front.is_some() {
+                                            if hosting.wl_front.is_some() {
                                                 recents.open(
                                                     &entry.name,
                                                     flipper_ui::switcher::Kind::App,
@@ -3679,7 +3627,7 @@ pub fn panel(
                     // current frame rather than waiting for its next one.
                     #[cfg(feature = "wayland")]
                     {
-                        wl_fresh = true;
+                        hosting.wl_fresh = true;
                     }
                     if slot == Some(4) {
                         if let Some(pick) = flipper_ui::usb_power::pick(&port, choice.selected) {
@@ -3850,7 +3798,7 @@ pub fn panel(
                             // A running app holds its files open and its window on the
                             // panel; removing it under itself is not what anyone meant.
                             #[cfg(feature = "wayland")]
-                            let running = wl_apps.iter().any(|a| a.name == app.name);
+                            let running = hosting.wl_apps.iter().any(|a| a.name == app.name);
                             #[cfg(not(feature = "wayland"))]
                             let running = false;
                             if running {
@@ -4636,8 +4584,8 @@ pub fn panel(
         // Nothing is on the panel for us, so nobody reads frames: a backgrounded app
         // keeps drawing for its own sake and we stop looking.
         #[cfg(feature = "wayland")]
-        if wl_front.is_none() {
-            for app in wl_apps.iter_mut() {
+        if hosting.wl_front.is_none() {
+            for app in hosting.wl_apps.iter_mut() {
                 app.session.stream(false);
             }
         }
@@ -4647,14 +4595,14 @@ pub fn panel(
         // that stopped moving is exactly what a dead tile looks like. An app with no
         // card in the deck is not photographed into a drawer.
         #[cfg(feature = "wayland")]
-        if switcher.is_some() && carded.elapsed() >= card_watched {
-            carded = Instant::now();
+        if switcher.is_some() && hosting.carded.elapsed() >= hosting.card_watched {
+            hosting.carded = Instant::now();
             let shown: Vec<String> = switcher
                 .as_ref()
                 .map(|sw| sw.shown().into_iter().map(str::to_string).collect())
                 .unwrap_or_default();
             for name in shown {
-                if let Some(app) = wl_apps.iter_mut().find(|a| a.name == name) {
+                if let Some(app) = hosting.wl_apps.iter_mut().find(|a| a.name == name) {
                     let took = Instant::now();
                     // Whatever the reader has fetched since last time, then ask for the
                     // next. The frame is already panel-sized and grey, so a card is the
@@ -4662,8 +4610,8 @@ pub fn panel(
                     if let Some(bytes) = app.session.fresh() {
                         recents.snapshot(&name, bytes);
                         switch_dirty = true;
-                        card_count += 1;
-                        card_time += took.elapsed();
+                        hosting.card_count += 1;
+                        hosting.card_time += took.elapsed();
                     }
                     app.session.snap();
                 }
@@ -4681,20 +4629,20 @@ pub fn panel(
         // What the cards cost, as a share of one core, so the refresh rate is chosen
         // on a number rather than on a feeling.
         #[cfg(feature = "wayland")]
-        if card_count > 0 && card_reported.elapsed() >= Duration::from_secs(1) {
-            let secs = card_reported.elapsed().as_secs_f32();
-            if perflog {
+        if hosting.card_count > 0 && hosting.card_reported.elapsed() >= Duration::from_secs(1) {
+            let secs = hosting.card_reported.elapsed().as_secs_f32();
+            if hosting.perflog {
                 eprintln!(
                     "cards          {} in {:.1}s, {:.1} ms each, {:.0}% of a core",
-                    card_count,
+                    hosting.card_count,
                     secs,
-                    card_time.as_secs_f32() * 1000.0 / card_count as f32,
-                    card_time.as_secs_f32() * 100.0 / secs,
+                    hosting.card_time.as_secs_f32() * 1000.0 / hosting.card_count as f32,
+                    hosting.card_time.as_secs_f32() * 100.0 / secs,
                 );
             }
-            card_count = 0;
-            card_time = Duration::ZERO;
-            card_reported = Instant::now();
+            hosting.card_count = 0;
+            hosting.card_time = Duration::ZERO;
+            hosting.card_reported = Instant::now();
         }
 
         // A second's worth of staleness at most, and only a 36KB copy when there is
@@ -4716,11 +4664,11 @@ pub fn panel(
                     // bringing it back is naming it: the next turn of the loop reads
                     // its frame and puts it on the panel.
                     #[cfg(feature = "wayland")]
-                    if wl_apps.iter().any(|a| a.name == name) {
-                        wl_front = Some(name.clone());
-                        wl_since = Instant::now();
-                        wl_drawn = false;
-                        wl_fresh = true;
+                    if hosting.wl_apps.iter().any(|a| a.name == name) {
+                        hosting.wl_front = Some(name.clone());
+                        hosting.wl_since = Instant::now();
+                        hosting.wl_drawn = false;
+                        hosting.wl_fresh = true;
                         // Our own UI goes back to the screen behind the deck. Left on
                         // the deck it would draw a switcher that is no longer open.
                         screen.set_screen(before_switcher);
@@ -4756,15 +4704,15 @@ pub fn panel(
                     // and the shell that launched it go together. The host compositor
                     // stays up, and its output is released just below.
                     #[cfg(feature = "wayland")]
-                    if let Some(at) = wl_apps.iter().position(|a| a.name == name) {
-                        let gone = wl_apps.remove(at);
-                        if let Some(host) = host.as_mut() {
+                    if let Some(at) = hosting.wl_apps.iter().position(|a| a.name == name) {
+                        let gone = hosting.wl_apps.remove(at);
+                        if let Some(host) = hosting.host.as_mut() {
                             host.release(gone.place.clone(), gone.size.0, gone.size.1);
                         }
-                        attention.remove(&gone.name);
+                        hosting.attention.remove(&gone.name);
                         drop(gone);
-                        if wl_front.as_deref() == Some(name.as_str()) {
-                            wl_front = None;
+                        if hosting.wl_front.as_deref() == Some(name.as_str()) {
+                            hosting.wl_front = None;
                             screen.set_screen(launched_from);
                             window.request_redraw();
                         }
@@ -5078,7 +5026,7 @@ pub fn panel(
                     Some(at) if demo::can_host_apps() => {
                         let page = flipper_ui::net::portal_page();
                         eprintln!("net            behind a captive portal, opening {page}");
-                        launch_args = Some((apps[at].name.clone(), vec![page]));
+                        hosting.launch_args = Some((apps[at].name.clone(), vec![page]));
                         let _ = open_app!(at, "for a captive portal");
                     }
                     _ => {
@@ -5447,20 +5395,21 @@ pub fn panel(
         // with nothing to say it is working.
         #[cfg(feature = "wayland")]
         {
-            let starting = wl_front.is_some() && !wl_drawn;
+            let starting = hosting.wl_front.is_some() && !hosting.wl_drawn;
             if starting {
                 // Phase from the launch, not from the process, so the first turn of
                 // the spinner is the moment the app was asked for.
-                let step = wl_since.elapsed().as_millis() / timing::SPIN_FRAME_MS.max(1) as u128;
+                let step =
+                    hosting.wl_since.elapsed().as_millis() / timing::SPIN_FRAME_MS.max(1) as u128;
                 let frame = (step % flipper_ui::theme::metric::SPIN_FRAMES.max(1) as u128) as i32;
-                if frame != app_spin {
-                    app_spin = frame;
+                if frame != hosting.app_spin {
+                    hosting.app_spin = frame;
                     screen.set_app_spin(frame);
                     window.request_redraw();
                 }
             }
-            if starting != app_starting {
-                app_starting = starting;
+            if starting != hosting.app_starting {
+                hosting.app_starting = starting;
                 screen.set_app_starting(starting);
                 window.request_redraw();
             }
@@ -5471,8 +5420,8 @@ pub fn panel(
         // is damage, which would put the Apps list on top of a running game for a
         // frame every second.
         #[cfg(feature = "wayland")]
-        let app_owns_panel = wl_front.is_some()
-            && wl_drawn
+        let app_owns_panel = hosting.wl_front.is_some()
+            && hosting.wl_drawn
             && usb_ask.is_none()
             && !matches!(kb_for, KbFor::App { .. });
         #[cfg(not(feature = "wayland"))]
@@ -5520,8 +5469,8 @@ pub fn panel(
                 }
             }
             #[cfg(feature = "wayland")]
-            if let Some(tap) = rec_tap.as_mut().filter(|_| !app_owns_panel) {
-                tap.frame(wl_front.as_deref(), &frame, PANEL_W, PANEL_H);
+            if let Some(tap) = hosting.rec_tap.as_mut().filter(|_| !app_owns_panel) {
+                tap.frame(hosting.wl_front.as_deref(), &frame, PANEL_W, PANEL_H);
             }
             #[cfg(feature = "remote")]
             if let Some(view) = web.as_mut() {
