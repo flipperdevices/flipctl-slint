@@ -116,7 +116,7 @@ pub fn panel(
     use crate::hosted::{
         paint_status, portrait_status, start_hosted, take_args, Away, Hosting, BROWSER_BUNDLE,
     };
-    use crate::screens::{apply_boot, apply_idle, apply_status, apply_wifi};
+    use crate::screens::{apply_boot, apply_idle, apply_status, apply_wifi, BootScreen, Home};
     #[cfg(feature = "wayland")]
     use crate::switcher::grey_image;
     use crate::switcher::{card_of, front_card, launch_card, open_screen, stash_front, Deck};
@@ -256,18 +256,17 @@ pub fn panel(
     if bench {
         screen.set_screen(Screen::Menu);
     }
-    // Three cadences, by what actually moves: sensors every 5s as desktop.js
-    // does, addresses every 30s because a cable or a lease can change them, and
-    // hostname and profile once because the booted subvol cannot change without a
-    // reboot.
-    let mut idle = flipper_ui::status::Idle::read_all();
-    // The idle screen's address list, scrolled this many lines down.
-    let mut link_scroll = apply_idle(&screen, &idle, 0);
-    let mut sensor_poll = Instant::now();
-    let mut link_poll = Instant::now();
-    // The charger's power reading, polled only while the idle screen is up: every
-    // read is I2C on the bus the Type-C controller shares.
-    let mut power_live: Option<flipper_ui::watch::Watch<Option<i32>>> = None;
+    let mut home = Home {
+        idle: flipper_ui::status::Idle::read_all(),
+        link_scroll: 0,
+        sensor_poll: Instant::now(),
+        link_poll: Instant::now(),
+        power_live: None,
+        hdmi_live: None,
+        talk: flipper_ui::mascot::Talk::new(0),
+        talk_fresh: true,
+    };
+    home.link_scroll = apply_idle(&screen, &home.idle, 0);
 
     // The socket a desktop hands a bundle to. Not fatal without it: the panel is the
     // product and the hand-off a convenience.
@@ -373,21 +372,13 @@ pub fn panel(
         missing: None,
     };
 
-    // The boot menu, while it is open. All of it -- the profiles, the cursor, the
-    // countdown, the popups and their actions -- lives in flipper-ui, because the
-    // boot menu image draws the same screen and neither copy would stay the same as
-    // the other for long. What is left here is the keyboard a rename asks for, and
-    // where Back goes.
-    let mut boot: Option<flipper_ui::boot_menu::BootMenu> = None;
+    let mut boot_screen = BootScreen { menu: None, buzzed: false };
     let mut keyboard = Keyboard {
         input: None,
         purpose: KbFor::Profile(String::new()),
         dirty: false,
         cursor_shown: false,
     };
-    // Whether what the menu has committed to -- a boot, or the reboot a factory
-    // reset of the running profile ends with -- has been acknowledged with the motor.
-    let mut buzzed_boot = false;
     // The app a pending question belongs to, by name. Its card is what the user is
     // looking at while the question is up.
     // Start the install for one app, from the answer already given. Both the dialog's
@@ -526,7 +517,7 @@ pub fn panel(
     // time. Leaving it there costs that memory until something boots or arms again.
     macro_rules! close_boot {
         () => {
-            if let Some(menu) = boot.take() {
+            if let Some(menu) = boot_screen.menu.take() {
                 if menu.holds_an_arm() {
                     flipper_ui::boot::disarm();
                     // The same sink as everything else the boot menu says, which is
@@ -545,7 +536,7 @@ pub fn panel(
                 KbFor::Profile(name) => {
                     let being =
                         flipper_ui::boot::Profile { name: name.clone(), ..Default::default() };
-                    let existing = boot.as_ref().map(|m| m.profiles()).unwrap_or(&[]);
+                    let existing = boot_screen.menu.as_ref().map(|m| m.profiles()).unwrap_or(&[]);
                     flipper_ui::boot::rename_warning(&$input.text, &being, existing)
                 }
                 KbFor::Passphrase { error, .. } if !error.is_empty() => error.clone(),
@@ -665,9 +656,6 @@ pub fn panel(
     // The bar polls sysfs on its own cadence and only reports a change, so an
     // unchanged battery reading never dirties the screen.
     let mut status = flipper_ui::StatusSource::new(Duration::from_secs(1));
-    let mut hdmi_live: Option<flipper_ui::watch::Watch<String>> = None;
-    let mut talk = flipper_ui::mascot::Talk::new(0);
-    let mut talk_fresh = true;
     // Merged queue so panel buttons and browser clicks take the same path.
     let mut pending_input: Vec<flipper_ui::KeyEvent> = Vec::new();
     // The browser view's presses, kept apart only so a console app in front can tell
@@ -1395,7 +1383,7 @@ pub fn panel(
         // under the deck, dropped anywhere else.
         match screen.get_screen() {
             Screen::Menu if screen.get_menu_head_card() => {
-                let w = hdmi_live.get_or_insert_with(|| {
+                let w = home.hdmi_live.get_or_insert_with(|| {
                     flipper_ui::watch::Watch::spawn(
                         "watch-hdmi",
                         Duration::from_secs(1),
@@ -1408,7 +1396,7 @@ pub fn panel(
                 }
             }
             Screen::Switcher => {}
-            _ => hdmi_live = None,
+            _ => home.hdmi_live = None,
         }
 
         // The browser view's retry is machine work too: a port busy at startup frees
@@ -2485,7 +2473,7 @@ pub fn panel(
                     Some(Deps::Checking(..))
                 )
                 && (screen.get_screen() != Screen::Boot
-                    || boot.as_ref().is_some_and(|m| m.can_leave()))
+                    || boot_screen.menu.as_ref().is_some_and(|m| m.can_leave()))
             {
                 go_home!();
                 eprintln!("screen         idle (esc)");
@@ -2950,7 +2938,7 @@ pub fn panel(
                 && screen.get_idle_mascot()
             {
                 let now = started.elapsed();
-                if talk.close(now.as_millis() as u64, now.as_nanos() as u64 / 1000) {
+                if home.talk.close(now.as_millis() as u64, now.as_nanos() as u64 / 1000) {
                     screen.set_idle_talk(false);
                     screen.set_idle_mouth(false);
                     window.request_redraw();
@@ -2966,13 +2954,13 @@ pub fn panel(
                 && screen.get_idle_classic()
                 && matches!(event.key, FlipperKey::Up | FlipperKey::Down)
             {
-                let lines = flipper_ui::idle::idle_lines(&idle.links);
+                let lines = flipper_ui::idle::idle_lines(&home.idle.links);
                 let last = flipper_ui::idle::idle_scroll_max(&lines, screen.get_links_h() as i32);
-                link_scroll = match event.key {
-                    FlipperKey::Down => (link_scroll + 1).min(last),
-                    _ => link_scroll.saturating_sub(1),
+                home.link_scroll = match event.key {
+                    FlipperKey::Down => (home.link_scroll + 1).min(last),
+                    _ => home.link_scroll.saturating_sub(1),
                 };
-                screen.set_link_offset(lines.get(link_scroll).map_or(0.0, |l| l.y as f32));
+                screen.set_link_offset(lines.get(home.link_scroll).map_or(0.0, |l| l.y as f32));
                 window.request_redraw();
                 continue;
             }
@@ -3308,7 +3296,7 @@ pub fn panel(
                         // told either way, since it is showing the name being
                         // edited while this is up.
                         (Some(text), KbFor::Profile(name)) => {
-                            if let Some(menu) = boot.as_mut() {
+                            if let Some(menu) = boot_screen.menu.as_mut() {
                                 menu.renamed(name, text.as_deref());
                                 apply_boot(&screen, menu);
                             }
@@ -3343,7 +3331,7 @@ pub fn panel(
             }
 
             if screen.get_screen() == Screen::Boot {
-                let Some(menu) = boot.as_mut() else { continue };
+                let Some(menu) = boot_screen.menu.as_mut() else { continue };
                 let outcome = menu.key(event);
                 // Push what the key changed. Only tick() did this before, which is
                 // every landing but no key at all: the cursor moved, the popup
@@ -4411,7 +4399,7 @@ pub fn panel(
                                 kernels,
                             );
                             apply_boot(&screen, &menu);
-                            boot = Some(menu);
+                            boot_screen.menu = Some(menu);
                             screen.set_breadcrumb("".into());
                             screen.set_screen(Screen::Boot);
                             eprintln!("screen         boot menu");
@@ -4675,7 +4663,7 @@ pub fn panel(
         // the countdown running out, the boot answering -- and then the view it
         // produces, mapped onto this program's own components.
         if screen.get_screen() == Screen::Boot {
-            if let Some(menu) = boot.as_mut() {
+            if let Some(menu) = boot_screen.menu.as_mut() {
                 if menu.tick() {
                     apply_boot(&screen, menu);
                 }
@@ -4690,8 +4678,8 @@ pub fn panel(
                 // commits to has its own acknowledgement.
                 let view = menu.view();
                 let committing = !view.booting.is_empty() || view.going_down;
-                if committing != buzzed_boot {
-                    buzzed_boot = committing;
+                if committing != boot_screen.buzzed {
+                    boot_screen.buzzed = committing;
                     if let Some(buzz) = buzz.as_mut().filter(|_| committing) {
                         // A step above the per-key tick and below the hardest thing
                         // the motor can do: the difference between saying "that is
@@ -4874,7 +4862,7 @@ pub fn panel(
         // principle as a screen's pollers, and the same two exceptions -- the deck
         // is an overlay the user returns from, and a rename is this menu's own
         // keyboard with its list still behind it.
-        if boot.is_some()
+        if boot_screen.menu.is_some()
             && !matches!(screen.get_screen(), Screen::Boot | Screen::Switcher)
             && !(screen.get_screen() == Screen::TextInput
                 && matches!(keyboard.purpose, KbFor::Profile(_)))
@@ -5101,34 +5089,34 @@ pub fn panel(
             last_auto = Instant::now();
         }
 
-        if sensor_poll.elapsed() >= Duration::from_secs(1) {
-            sensor_poll = Instant::now();
-            if idle.refresh_sensors() {
-                link_scroll = apply_idle(&screen, &idle, link_scroll);
+        if home.sensor_poll.elapsed() >= Duration::from_secs(1) {
+            home.sensor_poll = Instant::now();
+            if home.idle.refresh_sensors() {
+                home.link_scroll = apply_idle(&screen, &home.idle, home.link_scroll);
             }
         }
         // Started on the idle screen, kept under the deck, dropped anywhere else.
         match screen.get_screen() {
-            Screen::Idle if power_live.is_none() => {
-                power_live = Some(flipper_ui::watch::Watch::spawn(
+            Screen::Idle if home.power_live.is_none() => {
+                home.power_live = Some(flipper_ui::watch::Watch::spawn(
                     "watch-power",
                     Duration::from_secs(1),
-                    idle.power_mw,
+                    home.idle.power_mw,
                     flipper_ui::status::charger_power_mw,
                 ));
             }
             Screen::Idle | Screen::Switcher => {}
-            _ => power_live = None,
+            _ => home.power_live = None,
         }
-        if let Some(power) = power_live.as_ref().filter(|w| w.take_dirty()) {
-            idle.power_mw = power.get();
-            link_scroll = apply_idle(&screen, &idle, link_scroll);
+        if let Some(power) = home.power_live.as_ref().filter(|w| w.take_dirty()) {
+            home.idle.power_mw = power.get();
+            home.link_scroll = apply_idle(&screen, &home.idle, home.link_scroll);
         }
-        if link_poll.elapsed() >= Duration::from_secs(3) {
-            link_poll = Instant::now();
-            if idle.refresh_links() {
-                link_scroll = apply_idle(&screen, &idle, link_scroll);
-                eprintln!("links          {} interface(s)", idle.links.len());
+        if home.link_poll.elapsed() >= Duration::from_secs(3) {
+            home.link_poll = Instant::now();
+            if home.idle.refresh_links() {
+                home.link_scroll = apply_idle(&screen, &home.idle, home.link_scroll);
+                eprintln!("links          {} interface(s)", home.idle.links.len());
             }
         }
 
@@ -5264,20 +5252,20 @@ pub fn panel(
         }
         // Basic's dolphin: now and then a bubble, typed out while the mouth moves.
         // Leaving the home screen ends whatever the dolphin was saying, greeting included.
-        if screen.get_screen() != Screen::Idle && !talk_fresh && screen.get_idle_talk() {
+        if screen.get_screen() != Screen::Idle && !home.talk_fresh && screen.get_idle_talk() {
             let now = started.elapsed();
-            talk.close(now.as_millis() as u64, now.as_nanos() as u64 / 1000);
+            home.talk.close(now.as_millis() as u64, now.as_nanos() as u64 / 1000);
             screen.set_idle_talk(false);
             screen.set_idle_mouth(false);
         }
         if screen.get_idle_mascot() && screen.get_screen() == Screen::Idle {
             let now = started.elapsed();
             // The first arrival on the home screen after start opens with a greeting.
-            if talk_fresh {
-                talk = flipper_ui::mascot::Talk::new(now.as_millis() as u64);
-                talk_fresh = false;
+            if home.talk_fresh {
+                home.talk = flipper_ui::mascot::Talk::new(now.as_millis() as u64);
+                home.talk_fresh = false;
             }
-            let v = talk.tick(now.as_millis() as u64, now.as_nanos() as u64 / 1000);
+            let v = home.talk.tick(now.as_millis() as u64, now.as_nanos() as u64 / 1000);
             if v.shown && v.line != screen.get_idle_joke().as_str() {
                 eprintln!("mascot         says {:?}", v.line);
             }

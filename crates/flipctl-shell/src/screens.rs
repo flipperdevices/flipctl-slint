@@ -261,3 +261,34 @@ pub(crate) fn apply_status(screen: &flipper_ui::ui::Root, s: flipper_ui::Status)
     screen.set_access_tech(s.access_tech.into());
     screen.set_modem_quality(s.modem_quality);
 }
+
+/// The home screen: what it reads, when it next reads it, and the dolphin's line.
+pub(crate) struct Home {
+    /// Three cadences, by what actually moves: sensors every 5s as desktop.js
+    /// does, addresses every 30s because a cable or a lease can change them, and
+    /// hostname and profile once because the booted subvol cannot change without a
+    /// reboot.
+    pub(crate) idle: flipper_ui::status::Idle,
+    /// The idle screen's address list, scrolled this many lines down.
+    pub(crate) link_scroll: usize,
+    pub(crate) sensor_poll: std::time::Instant,
+    pub(crate) link_poll: std::time::Instant,
+    /// The charger's power reading, polled only while the idle screen is up: every
+    /// read is I2C on the bus the Type-C controller shares.
+    pub(crate) power_live: Option<flipper_ui::watch::Watch<Option<i32>>>,
+    pub(crate) hdmi_live: Option<flipper_ui::watch::Watch<String>>,
+    pub(crate) talk: flipper_ui::mascot::Talk,
+    pub(crate) talk_fresh: bool,
+}
+
+/// The boot menu, while it is open. All of it -- the profiles, the cursor, the
+/// countdown, the popups and their actions -- lives in flipper-ui, because the
+/// boot menu image draws the same screen and neither copy would stay the same as
+/// the other for long. What is left here is the keyboard a rename asks for, and
+/// where Back goes.
+pub(crate) struct BootScreen {
+    pub(crate) menu: Option<flipper_ui::boot_menu::BootMenu>,
+    /// Whether what the menu has committed to -- a boot, or the reboot a factory
+    /// reset of the running profile ends with -- has been acknowledged with the motor.
+    pub(crate) buzzed: bool,
+}
