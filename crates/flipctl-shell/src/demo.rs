@@ -1,7 +1,17 @@
 //! The menus: their rows, and what each item opens.
 
 #[cfg(feature = "device")]
+use crate::apps::{app_labels, app_rows, apply_app_list, apply_manager, MANAGER_TITLE};
+#[cfg(feature = "device")]
 use crate::detail;
+#[cfg(feature = "device")]
+use crate::dialog::{Dialog, DialogAct};
+#[cfg(feature = "device")]
+use crate::panel::{Turn, EMPTY_BUTTONS};
+#[cfg(feature = "device")]
+use crate::screens::apply_boot;
+#[cfg(feature = "device")]
+use crate::wifi;
 use flipper_ui::leds::Group;
 use flipper_ui::net_leds::Param;
 #[cfg(feature = "device")]
@@ -838,5 +848,191 @@ impl crate::panel::Shell {
             },
             _ => {}
         }
+    }
+
+    /// Run on a light pattern's row, once it has flashed: show it on the LEDs.
+    pub(crate) fn preview_act(&mut self) {
+        let visible = rows(self.nav.stack.last().unwrap().0);
+        if let Some(Act::Anim(p)) = visible.get(self.nav.selected as usize).map(|r| &r.act) {
+            eprintln!("action         led preview {}", p.label());
+            flipper_ui::net_leds::preview(*p);
+        }
+    }
+
+    /// Ok on a menu row, once it has flashed: do what the row says.
+    pub(crate) fn menu_act(&mut self, kernels: flipper_ui::boot::Kernels) -> Turn {
+        let visible = rows(self.nav.stack.last().unwrap().0);
+        let Some(row) = visible.get(self.nav.selected as usize).copied() else {
+            return Turn::Next;
+        };
+        match &row.act {
+            Act::Sub(next) => {
+                // A submenu the switcher tracks joins the stack, and
+                // stays there: leaving it is not closing it, any more
+                // than backing out of an app stops the app. Kill in the
+                // switcher is what removes one.
+                if is_card_menu(next) {
+                    self.deck.recents.open(next.title, flipper_ui::switcher::Kind::Screen);
+                }
+                self.nav.stack.last_mut().unwrap().1 = self.nav.selected;
+                self.nav.stack.last_mut().unwrap().2 = self.nav.scroll;
+                self.nav.stack.push((next, 0, 0));
+                self.nav.selected = 0;
+                self.nav.scroll = 0;
+                apply_menu(&self.screen, next, &self.net_now);
+                eprintln!("menu           {}", next.title);
+            }
+            Act::Manager => {
+                // A place a person settles into and comes back to, which
+                // is what earns a card. It stays in the stack until Close
+                // or Kill, the same as a tracked submenu.
+                self.deck.recents.open(MANAGER_TITLE, flipper_ui::switcher::Kind::Screen);
+                self.app_list.apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
+                self.app_list.dirty = true;
+                self.mgr.install = false;
+                self.mgr.selected = 0;
+                self.mgr.scroll = 0;
+                self.mgr.info = None;
+                apply_manager(
+                    &self.screen,
+                    &self.app_list.apps,
+                    &self.mgr.offers,
+                    self.mgr.pickable,
+                    self.mgr.install,
+                    self.mgr.selected,
+                    self.mgr.scroll,
+                );
+                self.screen.set_screen(Screen::Manager);
+                self.press.cancel();
+                eprintln!("screen         app manager");
+            }
+            Act::Apps => {
+                // Read the folder again: a bundle copied onto the
+                // device between two visits belongs in this list.
+                let scan = Instant::now();
+                self.app_list.apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
+                self.app_list.dirty = true;
+                eprintln!(
+                    "apps           {} found in {:.1}ms",
+                    self.app_list.apps.len(),
+                    scan.elapsed().as_secs_f32() * 1000.0
+                );
+                // Opened at the top, whatever folder was last looked in:
+                // the list is entered from the menu, and arriving deep
+                // inside it with no sign of where would read as a bug.
+                self.app_list.path.clear();
+                self.app_list.selected = 0;
+                self.app_list.scroll = 0;
+                let rows = app_rows(&self.app_list.apps, &self.app_list.path);
+                apply_app_list(
+                    &self.screen,
+                    &app_labels(&self.app_list.apps, &rows, &self.app_list.path),
+                    self.app_list.selected,
+                    &EMPTY_BUTTONS,
+                    self.app_list.scroll,
+                    &self.app_list.path,
+                );
+                self.screen.set_screen(Screen::Apps);
+                // `pressed` is shared by both lists, so a flash still
+                // running here would land on whichever app row is
+                // selected on arrival.
+                self.press.cancel();
+                eprintln!("screen         apps");
+            }
+            // The prototype blocks this row while airplane mode is on
+            // and offers to turn it off, rather than opening a modem
+            // whose radio is off.
+            Act::Detail(Detail::Modem) if self.net_now.airplane => {
+                self.modal.dialog = Some(Dialog {
+                    lines: vec![
+                        "To use 5G Modem you need".into(),
+                        "to turn off Airplane Mode".into(),
+                    ],
+                    left: "Cancel",
+                    right: "Turn Off",
+                    act: DialogAct::ClearAirplane,
+                });
+            }
+            Act::Detail(which) => self.open_detail(*which),
+            // The Wi-Fi page, with its two pollers. They start here and
+            // stop when the page is left, which is what wifi.js's
+            // enter() and exit() do: a scan list and the saved profiles
+            // are several nmcli processes a minute between them, and
+            // nothing else on the device wants either.
+            Act::Wifi => {
+                self.wifi_page.live = Some(wifi::Live::open());
+                self.wifi_page.selected = 0;
+                self.wifi_page.modal = wifi::Modal::None;
+                self.wifi_page.toast = None;
+                self.wifi_page.dirty = true;
+                self.nav.stack.last_mut().unwrap().1 = self.nav.selected;
+                self.nav.stack.last_mut().unwrap().2 = self.nav.scroll;
+                let trail = crumb(&self.nav.stack, "Wi-Fi");
+                self.screen.set_breadcrumb(trail.as_str().into());
+                self.screen.set_screen(Screen::Wifi);
+                // `pressed` is shared, so a flash still running here
+                // would land on whichever row is selected on arrival.
+                self.press.cancel();
+                eprintln!("screen         wi-fi");
+            }
+            Act::Boot => {
+                // The menu owns its own state, including the read it
+                // starts here.
+                //
+                // No auto-start: this menu was opened by somebody
+                // already using the machine, so there is nothing for a
+                // timer to rescue and the only thing it could do is
+                // take the session away from whoever opened it. The
+                // standalone boot menu keeps it.
+                let menu = flipper_ui::boot_menu::BootMenu::open(
+                    flipper_ui::theme::count::BOOT_VISIBLE_ROWS as i32,
+                    flipper_ui::boot_menu::AutoStart::Off,
+                    kernels,
+                );
+                apply_boot(&self.screen, &menu);
+                self.boot_screen.menu = Some(menu);
+                self.screen.set_breadcrumb("".into());
+                self.screen.set_screen(Screen::Boot);
+                eprintln!("screen         boot menu");
+            }
+            Act::Reboot => {
+                eprintln!("action         reboot");
+                flipper_ui::system::reboot();
+            }
+            Act::Shutdown => {
+                eprintln!("action         shutdown");
+                flipper_ui::system::shutdown();
+            }
+            // Nothing to draw while this happens: the handover stops
+            // us, so the last frame on the panel is this menu until
+            // cog takes over.
+            Act::Flipctl2 => {
+                eprintln!("action         flipctl2");
+                flipper_ui::old_flipctl_loader::start();
+            }
+            // Say so rather than doing nothing: a row that swallows
+            // the key looks like a bug.
+            Act::Unported | Act::Profile => {
+                self.modal.dialog = Some(Dialog {
+                    lines: vec![label(row).into(), "Not implemented".into()],
+                    left: "",
+                    right: "",
+                    act: DialogAct::Notice(row.icon),
+                });
+            }
+            Act::UsbPower => {
+                if let Some(port) = flipper_ui::usb_pd::Port::read() {
+                    self.ask_usb_power(port);
+                }
+            }
+            // Changed in place by the key itself, with no flash to wait out.
+            Act::Airplane | Act::DebugMode | Act::Led(_) | Act::Anim(_) => {}
+            Act::AnimReset => {
+                flipper_ui::net_leds::reset();
+                eprintln!("action         led animation defaults");
+                apply_menu(&self.screen, self.nav.stack.last().unwrap().0, &self.net_now);
+            }
+        }
+        Turn::Carry
     }
 }
