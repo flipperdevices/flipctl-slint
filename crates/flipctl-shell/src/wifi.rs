@@ -8,7 +8,11 @@
 #[cfg(feature = "device")]
 use crate::dialog::{Dialog, DialogAct, KbFor};
 #[cfg(feature = "device")]
+use crate::dialog::{DIALOG_MAX_LINES, DIALOG_TEXT_W, KB_WARNING_W};
+#[cfg(feature = "device")]
 use crate::panel::Key;
+#[cfg(feature = "device")]
+use crate::screens::apply_wifi;
 #[cfg(feature = "device")]
 use flipper_ui::theme::timing;
 #[cfg(feature = "device")]
@@ -538,6 +542,152 @@ impl crate::panel::Shell {
         }
         if let Some(modal) = next {
             self.wifi_page.modal = modal;
+        }
+    }
+
+    /// The Wi-Fi page, while it is the screen: what landed since the last frame,
+    /// and then the frame.
+    pub(crate) fn wifi_tick(&mut self, started: Instant) {
+        if self.screen.get_screen() == Screen::Wifi {
+            // A profile's settings arrived.
+            if let Modal::Details(d) = &mut self.wifi_page.modal {
+                if let Some(rx) = d.rx.as_ref() {
+                    match rx.try_recv() {
+                        Ok(details) => {
+                            d.details = Some(details);
+                            d.rx = None;
+                            self.wifi_page.dirty = true;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                        Err(_) => d.rx = None,
+                    }
+                }
+            }
+
+            // A write landed. What its failure means depends on what was asked
+            // for, which is why the op is remembered alongside the receiver.
+            if let Some((op, rx)) = self.wifi_page.op.take() {
+                let toast_for = Duration::from_millis(timing::TOAST_MS as u64);
+                match rx.try_recv() {
+                    // Joined, left or deleted. Either way the modal was about a
+                    // state that has just changed, so it closes and the page behind
+                    // it reports the new one; its own poller picks the rest up.
+                    Ok(Ok(())) => {
+                        self.wifi_page.modal = Modal::None;
+                        self.wifi_page.dirty = true;
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!("wifi           {e}");
+                        match &op {
+                            // The saved passphrase is not the right one any more,
+                            // or the one just typed was wrong. Either way the
+                            // keyboard comes back with nmcli's own reason on it.
+                            Op::JoinSaved(ssid) | Op::JoinKeyed(ssid) => {
+                                self.keyboard.input = Some(flipper_ui::keyboard::TextInput::new(
+                                    &format!("Password for {ssid}"),
+                                    "",
+                                ));
+                                self.keyboard.purpose =
+                                    KbFor::Passphrase { ssid: ssid.clone(), error: reason(&e) };
+                                // More than the keyboard's two lines can hold is
+                                // read in full first, over it.
+                                let whole = whole(&e);
+                                if flipper_ui::font::wrap(&whole, KB_WARNING_W, usize::MAX).len()
+                                    > 2
+                                {
+                                    self.modal.dialog = Some(Dialog {
+                                        lines: flipper_ui::font::wrap(
+                                            &whole,
+                                            DIALOG_TEXT_W,
+                                            DIALOG_MAX_LINES,
+                                        ),
+                                        left: "Back",
+                                        right: "",
+                                        act: DialogAct::None,
+                                    });
+                                }
+                                self.keyboard.dirty = true;
+                                self.screen.set_screen(Screen::TextInput);
+                            }
+                            // An open network has no passphrase to ask for, so
+                            // there is nowhere to go but back to the list.
+                            Op::JoinOpen => {
+                                self.wifi_page.toast =
+                                    Some(("Connection failed".into(), Instant::now() + toast_for));
+                            }
+                            Op::Profile => {
+                                self.wifi_page.toast = Some((
+                                    one_line(
+                                        &e,
+                                        flipper_ui::theme::metric::WIFI_MODAL_W
+                                            - 2 * flipper_ui::theme::metric::WIFI_TOAST_PAD,
+                                    ),
+                                    Instant::now() + toast_for,
+                                ));
+                            }
+                        }
+                        self.wifi_page.dirty = true;
+                    }
+                    // Still out: put it back and look again next frame.
+                    Err(std::sync::mpsc::TryRecvError::Empty) => self.wifi_page.op = Some((op, rx)),
+                    Err(_) => {}
+                }
+            }
+
+            if self.wifi_page.toast.as_ref().is_some_and(|(_, until)| Instant::now() >= *until) {
+                self.wifi_page.toast = None;
+                self.wifi_page.dirty = true;
+            }
+
+            // The spinner turns while a modal is waiting on something. The loop
+            // repaints only when something moved, so the frame index is what says
+            // it did.
+            let waiting = self.wifi_page.op.is_some()
+                || match &self.wifi_page.modal {
+                    Modal::Visible(_) => {
+                        !self.wifi_page.live.as_ref().is_some_and(|l| l.scan.get().ready)
+                    }
+                    Modal::Details(d) => d.loading(),
+                    _ => false,
+                };
+            if waiting {
+                let frame = (started.elapsed().as_millis() / timing::SPIN_FRAME_MS.max(1) as u128)
+                    as i32
+                    % flipper_ui::theme::metric::SPIN_FRAMES;
+                if frame != self.wifi_page.spin {
+                    self.wifi_page.spin = frame;
+                    self.wifi_page.dirty = true;
+                }
+            }
+
+            if self.wifi_page.live.as_ref().is_some_and(|l| l.take_dirty()) || self.wifi_page.dirty
+            {
+                self.wifi_page.dirty = false;
+                // The rows can shrink underneath the cursor: turning the radio off
+                // leaves the toggle and nothing else.
+                let page = page_rows(&self.net_now);
+                self.wifi_page.selected =
+                    self.wifi_page.selected.clamp(0, (page.len() as i32 - 1).max(0));
+                apply_wifi(
+                    &self.screen,
+                    &self.net_now,
+                    self.wifi_page.selected,
+                    &self.wifi_page.modal,
+                    self.wifi_page.live.as_ref(),
+                    self.wifi_page.spin,
+                    self.wifi_page.toast.as_ref().map(|(t, _)| t.as_str()).unwrap_or(""),
+                    self.wifi_page.op.is_some(),
+                    if self.press.row_pressed() {
+                        match &self.wifi_page.modal {
+                            Modal::Visible(list) | Modal::Saved(list) => list.selected,
+                            Modal::Details(d) => d.selected,
+                            Modal::None => -1,
+                        }
+                    } else {
+                        -1
+                    },
+                );
+            }
         }
     }
 }

@@ -279,13 +279,10 @@ pub fn panel(
     #[cfg(feature = "remote")]
     use crate::apps::offer_labels;
     use crate::apps::{AppList, Deps, DepsView, Manager, Shop, MANAGER_TITLE};
-    use crate::dialog::{
-        apply_choice, Dialog, DialogAct, KbFor, Keyboard, Modal, UsbAsk, DIALOG_MAX_LINES,
-        DIALOG_TEXT_W, KB_WARNING_W,
-    };
+    use crate::dialog::{apply_choice, DialogAct, KbFor, Keyboard, Modal, UsbAsk};
     #[cfg(feature = "wayland")]
-    use crate::hosted::{paint_status, portrait_status, Away, Hosting, BROWSER_BUNDLE};
-    use crate::screens::{apply_idle, apply_status, apply_wifi, BootScreen, Home};
+    use crate::hosted::{paint_status, portrait_status, Away, Hosting};
+    use crate::screens::{apply_idle, apply_status, BootScreen, Home};
     use crate::switcher::{card_of, front_card, launch_card, open_screen, stash_front, Deck};
     use crate::{detail, menu, wifi};
 
@@ -1986,90 +1983,7 @@ pub fn panel(
 
         // An open detail screen repaints when its poller has something new, and
         // on the frame after a key moved its scroll.
-        if let Some(detail::Live::Ethernet(w)) = shell.detail_page.live.as_ref() {
-            if w.take_dirty() || shell.detail_page.dirty {
-                shell.detail_page.dirty = false;
-                let ifaces = w.get();
-                shell.detail_page.eth_selected =
-                    shell.detail_page.eth_selected.clamp(0, (ifaces.len() as i32 - 1).max(0));
-                shell.screen.set_eth_links(slint::ModelRc::new(slint::VecModel::from(
-                    detail::eth_links(&ifaces),
-                )));
-                shell.screen.set_eth_selected(shell.detail_page.eth_selected);
-                // The dump reads the page's own poll, so it stays live while open.
-                let (rows, total) = match ifaces.get(shell.detail_page.eth_selected as usize) {
-                    Some(iface) if shell.detail_page.eth_open => detail::eth_detail(iface),
-                    _ => (Vec::new(), 0.0),
-                };
-                shell.detail_page.eth_content_h = total;
-                shell.screen.set_eth_detail_content_h(total);
-                shell.screen.set_eth_detail_offset(shell.detail_page.eth_scroll);
-                shell.screen.set_eth_detail_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
-            }
-        } else if let Some(m) = shell.detail_page.live.as_ref().and_then(detail::Live::modem_main) {
-            if m.take_dirty() || shell.detail_page.dirty {
-                shell.detail_page.dirty = false;
-                detail::apply_modem(&shell.screen, m);
-            }
-        } else if let Some(open) = shell.detail_page.live.as_ref() {
-            if open.take_dirty() || shell.detail_page.dirty {
-                shell.detail_page.dirty = false;
-                let rows = open.rows(&shell.detail_page.applying);
-                let max =
-                    (rows.len() as i32 - flipper_ui::theme::count::DETAIL_VISIBLE_ROWS).max(0);
-                shell.detail_page.offset = shell.detail_page.offset.clamp(0, max);
-                shell.screen.set_detail_qr(if shell.detail_page.qr {
-                    open.qr_lines().and_then(|l| detail::qr_image(&l)).unwrap_or_default()
-                } else {
-                    slint::Image::default()
-                });
-                shell.screen.set_detail_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
-                shell.screen.set_detail_selected(open.selected_row());
-                shell.screen.set_detail_asides(open.asides());
-                shell.screen.set_detail_offset(shell.detail_page.offset);
-                shell.screen.set_detail_buttons(menu::labels(&if shell.detail_page.qr {
-                    ["", "", "", "", ""]
-                } else {
-                    open.buttons(&shell.detail_page.applying, shell.detail_page.offset)
-                }));
-                let (at_start, at_end) = open.chevron_ends();
-                shell.screen.set_detail_at_start(at_start);
-                shell.screen.set_detail_at_end(at_end);
-            }
-            if let Some(rx) = shell.detail_page.apply_rx.as_ref() {
-                // Every report the fetch thread has made since the last frame, so a
-                // download that outruns the panel shows its newest number rather
-                // than working through a queue one frame at a time.
-                loop {
-                    match rx.try_recv() {
-                        Ok(flipper_ui::update::Progress::Fetching(so_far, total)) => {
-                            shell.detail_page.applying = detail::Applying::Fetching(so_far, total);
-                            shell.detail_page.dirty = true;
-                        }
-                        // On disk. What follows is the kexec, which does not return.
-                        Ok(flipper_ui::update::Progress::Ready(path)) => {
-                            eprintln!("action         update fetched to {}", path.display());
-                            shell.detail_page.applying = detail::Applying::Booting;
-                            shell.detail_page.dirty = true;
-                        }
-                        Ok(flipper_ui::update::Progress::Failed(e)) => {
-                            eprintln!("action         update failed: {e}");
-                            shell.detail_page.applying = detail::Applying::Failed(e);
-                            shell.detail_page.apply_rx = None;
-                            shell.detail_page.dirty = true;
-                            break;
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                        // The thread is gone. On a real update this is the kexec
-                        // having happened, and nothing after it runs.
-                        Err(_) => {
-                            shell.detail_page.apply_rx = None;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        shell.detail_tick();
 
         // A screen's pollers belong to the screen, so they are dropped here rather
         // than at each way out of it. Every exit was supposed to do it itself and
@@ -2120,205 +2034,14 @@ pub fn panel(
         }
 
         // A modem came, went, or its entry says something new.
-        if std::ptr::eq(shell.nav.stack.last().unwrap().0, &menu::NETWORK)
-            && shell.screen.get_screen() == Screen::Menu
-        {
-            let fresh = menu::modem_entries();
-            if fresh != shell.nav.modem_entries {
-                shell.nav.modem_entries = fresh;
-                menu::apply_menu(&shell.screen, &menu::NETWORK, &shell.net_now);
-            }
-        }
+        shell.modem_rows_tick();
 
         // Radio state moved, so any row whose status reads it has to be rebuilt.
-        if shell.net.take_dirty() {
-            #[cfg(feature = "wayland")]
-            let was = shell.net_now.portal;
-            shell.net_now = shell.net.get();
-            // Behind a captive portal: the Browser opens on the page that brings the
-            // portal's sign-in up. Once each time a network turns out to be one, not on
-            // every reading after, so closing it is not undone by the next recheck.
-            // Nothing when it is not installed: there is no network to install it
-            // over.
-            #[cfg(feature = "wayland")]
-            if shell.net_now.portal && !was {
-                shell.app_list.apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
-                shell.app_list.dirty = true;
-                let browser = shell
-                    .app_list
-                    .apps
-                    .iter()
-                    .position(|a| a.bundle.file_name().is_some_and(|f| f == BROWSER_BUNDLE));
-                match browser {
-                    Some(at) if menu::can_host_apps() => {
-                        let page = flipper_ui::net::portal_page();
-                        eprintln!("net            behind a captive portal, opening {page}");
-                        shell.hosting.launch_args =
-                            Some((shell.app_list.apps[at].name.clone(), vec![page]));
-                        let _ = shell.open_app(at, "for a captive portal");
-                    }
-                    _ => {
-                        eprintln!("net            behind a captive portal, and no Browser to open")
-                    }
-                }
-            }
-            menu::apply_menu(&shell.screen, shell.nav.stack.last().unwrap().0, &shell.net_now);
-            // The settings modal puts Disconnect at the top only for the live
-            // connection, and which one that is may be what just changed.
-            if let wifi::Modal::Details(d) = &mut shell.wifi_page.modal {
-                d.active = shell.net_now.wifi_connected && shell.net_now.ssid == d.name;
-            }
-            shell.wifi_page.dirty = true;
-        }
+        shell.net_tick();
 
         // The Wi-Fi page: what landed on its own since the last frame, and then the
         // frame itself.
-        if shell.screen.get_screen() == Screen::Wifi {
-            // A profile's settings arrived.
-            if let wifi::Modal::Details(d) = &mut shell.wifi_page.modal {
-                if let Some(rx) = d.rx.as_ref() {
-                    match rx.try_recv() {
-                        Ok(details) => {
-                            d.details = Some(details);
-                            d.rx = None;
-                            shell.wifi_page.dirty = true;
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                        Err(_) => d.rx = None,
-                    }
-                }
-            }
-
-            // A write landed. What its failure means depends on what was asked
-            // for, which is why the op is remembered alongside the receiver.
-            if let Some((op, rx)) = shell.wifi_page.op.take() {
-                let toast_for = Duration::from_millis(timing::TOAST_MS as u64);
-                match rx.try_recv() {
-                    // Joined, left or deleted. Either way the modal was about a
-                    // state that has just changed, so it closes and the page behind
-                    // it reports the new one; its own poller picks the rest up.
-                    Ok(Ok(())) => {
-                        shell.wifi_page.modal = wifi::Modal::None;
-                        shell.wifi_page.dirty = true;
-                    }
-                    Ok(Err(e)) => {
-                        eprintln!("wifi           {e}");
-                        match &op {
-                            // The saved passphrase is not the right one any more,
-                            // or the one just typed was wrong. Either way the
-                            // keyboard comes back with nmcli's own reason on it.
-                            wifi::Op::JoinSaved(ssid) | wifi::Op::JoinKeyed(ssid) => {
-                                shell.keyboard.input = Some(flipper_ui::keyboard::TextInput::new(
-                                    &format!("Password for {ssid}"),
-                                    "",
-                                ));
-                                shell.keyboard.purpose = KbFor::Passphrase {
-                                    ssid: ssid.clone(),
-                                    error: wifi::reason(&e),
-                                };
-                                // More than the keyboard's two lines can hold is
-                                // read in full first, over it.
-                                let whole = wifi::whole(&e);
-                                if flipper_ui::font::wrap(&whole, KB_WARNING_W, usize::MAX).len()
-                                    > 2
-                                {
-                                    shell.modal.dialog = Some(Dialog {
-                                        lines: flipper_ui::font::wrap(
-                                            &whole,
-                                            DIALOG_TEXT_W,
-                                            DIALOG_MAX_LINES,
-                                        ),
-                                        left: "Back",
-                                        right: "",
-                                        act: DialogAct::None,
-                                    });
-                                }
-                                shell.keyboard.dirty = true;
-                                shell.screen.set_screen(Screen::TextInput);
-                            }
-                            // An open network has no passphrase to ask for, so
-                            // there is nowhere to go but back to the list.
-                            wifi::Op::JoinOpen => {
-                                shell.wifi_page.toast =
-                                    Some(("Connection failed".into(), Instant::now() + toast_for));
-                            }
-                            wifi::Op::Profile => {
-                                shell.wifi_page.toast = Some((
-                                    wifi::one_line(
-                                        &e,
-                                        flipper_ui::theme::metric::WIFI_MODAL_W
-                                            - 2 * flipper_ui::theme::metric::WIFI_TOAST_PAD,
-                                    ),
-                                    Instant::now() + toast_for,
-                                ));
-                            }
-                        }
-                        shell.wifi_page.dirty = true;
-                    }
-                    // Still out: put it back and look again next frame.
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        shell.wifi_page.op = Some((op, rx))
-                    }
-                    Err(_) => {}
-                }
-            }
-
-            if shell.wifi_page.toast.as_ref().is_some_and(|(_, until)| Instant::now() >= *until) {
-                shell.wifi_page.toast = None;
-                shell.wifi_page.dirty = true;
-            }
-
-            // The spinner turns while a modal is waiting on something. The loop
-            // repaints only when something moved, so the frame index is what says
-            // it did.
-            let waiting = shell.wifi_page.op.is_some()
-                || match &shell.wifi_page.modal {
-                    wifi::Modal::Visible(_) => {
-                        !shell.wifi_page.live.as_ref().is_some_and(|l| l.scan.get().ready)
-                    }
-                    wifi::Modal::Details(d) => d.loading(),
-                    _ => false,
-                };
-            if waiting {
-                let frame = (started.elapsed().as_millis() / timing::SPIN_FRAME_MS.max(1) as u128)
-                    as i32
-                    % flipper_ui::theme::metric::SPIN_FRAMES;
-                if frame != shell.wifi_page.spin {
-                    shell.wifi_page.spin = frame;
-                    shell.wifi_page.dirty = true;
-                }
-            }
-
-            if shell.wifi_page.live.as_ref().is_some_and(|l| l.take_dirty())
-                || shell.wifi_page.dirty
-            {
-                shell.wifi_page.dirty = false;
-                // The rows can shrink underneath the cursor: turning the radio off
-                // leaves the toggle and nothing else.
-                let page = wifi::page_rows(&shell.net_now);
-                shell.wifi_page.selected =
-                    shell.wifi_page.selected.clamp(0, (page.len() as i32 - 1).max(0));
-                apply_wifi(
-                    &shell.screen,
-                    &shell.net_now,
-                    shell.wifi_page.selected,
-                    &shell.wifi_page.modal,
-                    shell.wifi_page.live.as_ref(),
-                    shell.wifi_page.spin,
-                    shell.wifi_page.toast.as_ref().map(|(t, _)| t.as_str()).unwrap_or(""),
-                    shell.wifi_page.op.is_some(),
-                    if shell.press.row_pressed() {
-                        match &shell.wifi_page.modal {
-                            wifi::Modal::Visible(list) | wifi::Modal::Saved(list) => list.selected,
-                            wifi::Modal::Details(d) => d.selected,
-                            wifi::Modal::None => -1,
-                        }
-                    } else {
-                        -1
-                    },
-                );
-            }
-        }
+        shell.wifi_tick(started);
 
         // Nothing repaints unless something changed, so an unattended run needs
         // a reason to redraw. Reuse the animated-icon cadence.
@@ -2333,39 +2056,7 @@ pub fn panel(
             last_auto = Instant::now();
         }
 
-        if shell.home.sensor_poll.elapsed() >= Duration::from_secs(1) {
-            shell.home.sensor_poll = Instant::now();
-            if shell.home.idle.refresh_sensors() {
-                shell.home.link_scroll =
-                    apply_idle(&shell.screen, &shell.home.idle, shell.home.link_scroll);
-            }
-        }
-        // Started on the idle screen, kept under the deck, dropped anywhere else.
-        match shell.screen.get_screen() {
-            Screen::Idle if shell.home.power_live.is_none() => {
-                shell.home.power_live = Some(flipper_ui::watch::Watch::spawn(
-                    "watch-power",
-                    Duration::from_secs(1),
-                    shell.home.idle.power_mw,
-                    flipper_ui::status::charger_power_mw,
-                ));
-            }
-            Screen::Idle | Screen::Switcher => {}
-            _ => shell.home.power_live = None,
-        }
-        if let Some(power) = shell.home.power_live.as_ref().filter(|w| w.take_dirty()) {
-            shell.home.idle.power_mw = power.get();
-            shell.home.link_scroll =
-                apply_idle(&shell.screen, &shell.home.idle, shell.home.link_scroll);
-        }
-        if shell.home.link_poll.elapsed() >= Duration::from_secs(3) {
-            shell.home.link_poll = Instant::now();
-            if shell.home.idle.refresh_links() {
-                shell.home.link_scroll =
-                    apply_idle(&shell.screen, &shell.home.idle, shell.home.link_scroll);
-                eprintln!("links          {} interface(s)", shell.home.idle.links.len());
-            }
-        }
+        shell.home_tick();
 
         // Keep the selection inside the viewport. Navigation wraps, so jumping
         // from the last row to the first has to scroll all the way back.

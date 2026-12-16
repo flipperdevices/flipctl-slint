@@ -2689,4 +2689,92 @@ impl crate::panel::Shell {
             _ => {}
         }
     }
+
+    /// An open detail page: repainted when its poller has something new or a key
+    /// moved its scroll, and an update's progress.
+    pub(crate) fn detail_tick(&mut self) {
+        if let Some(Live::Ethernet(w)) = self.detail_page.live.as_ref() {
+            if w.take_dirty() || self.detail_page.dirty {
+                self.detail_page.dirty = false;
+                let ifaces = w.get();
+                self.detail_page.eth_selected =
+                    self.detail_page.eth_selected.clamp(0, (ifaces.len() as i32 - 1).max(0));
+                self.screen
+                    .set_eth_links(slint::ModelRc::new(slint::VecModel::from(eth_links(&ifaces))));
+                self.screen.set_eth_selected(self.detail_page.eth_selected);
+                // The dump reads the page's own poll, so it stays live while open.
+                let (rows, total) = match ifaces.get(self.detail_page.eth_selected as usize) {
+                    Some(iface) if self.detail_page.eth_open => eth_detail(iface),
+                    _ => (Vec::new(), 0.0),
+                };
+                self.detail_page.eth_content_h = total;
+                self.screen.set_eth_detail_content_h(total);
+                self.screen.set_eth_detail_offset(self.detail_page.eth_scroll);
+                self.screen.set_eth_detail_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+            }
+        } else if let Some(m) = self.detail_page.live.as_ref().and_then(Live::modem_main) {
+            if m.take_dirty() || self.detail_page.dirty {
+                self.detail_page.dirty = false;
+                apply_modem(&self.screen, m);
+            }
+        } else if let Some(open) = self.detail_page.live.as_ref() {
+            if open.take_dirty() || self.detail_page.dirty {
+                self.detail_page.dirty = false;
+                let rows = open.rows(&self.detail_page.applying);
+                let max =
+                    (rows.len() as i32 - flipper_ui::theme::count::DETAIL_VISIBLE_ROWS).max(0);
+                self.detail_page.offset = self.detail_page.offset.clamp(0, max);
+                self.screen.set_detail_qr(if self.detail_page.qr {
+                    open.qr_lines().and_then(|l| qr_image(&l)).unwrap_or_default()
+                } else {
+                    slint::Image::default()
+                });
+                self.screen.set_detail_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+                self.screen.set_detail_selected(open.selected_row());
+                self.screen.set_detail_asides(open.asides());
+                self.screen.set_detail_offset(self.detail_page.offset);
+                self.screen.set_detail_buttons(menu::labels(&if self.detail_page.qr {
+                    ["", "", "", "", ""]
+                } else {
+                    open.buttons(&self.detail_page.applying, self.detail_page.offset)
+                }));
+                let (at_start, at_end) = open.chevron_ends();
+                self.screen.set_detail_at_start(at_start);
+                self.screen.set_detail_at_end(at_end);
+            }
+            if let Some(rx) = self.detail_page.apply_rx.as_ref() {
+                // Every report the fetch thread has made since the last frame, so a
+                // download that outruns the panel shows its newest number rather
+                // than working through a queue one frame at a time.
+                loop {
+                    match rx.try_recv() {
+                        Ok(flipper_ui::update::Progress::Fetching(so_far, total)) => {
+                            self.detail_page.applying = Applying::Fetching(so_far, total);
+                            self.detail_page.dirty = true;
+                        }
+                        // On disk. What follows is the kexec, which does not return.
+                        Ok(flipper_ui::update::Progress::Ready(path)) => {
+                            eprintln!("action         update fetched to {}", path.display());
+                            self.detail_page.applying = Applying::Booting;
+                            self.detail_page.dirty = true;
+                        }
+                        Ok(flipper_ui::update::Progress::Failed(e)) => {
+                            eprintln!("action         update failed: {e}");
+                            self.detail_page.applying = Applying::Failed(e);
+                            self.detail_page.apply_rx = None;
+                            self.detail_page.dirty = true;
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        // The thread is gone. On a real update this is the kexec
+                        // having happened, and nothing after it runs.
+                        Err(_) => {
+                            self.detail_page.apply_rx = None;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

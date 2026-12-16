@@ -14,6 +14,8 @@ use flipper_ui::ui::Screen;
 #[cfg(feature = "device")]
 use flipper_ui::FlipperKey;
 #[cfg(feature = "device")]
+use std::time::Duration;
+#[cfg(feature = "device")]
 use std::time::Instant;
 
 /// Hand the boot menu's view to Slint.
@@ -354,6 +356,43 @@ impl crate::panel::Shell {
                         buzz.play(2, 0);
                     }
                 }
+            }
+        }
+    }
+
+    /// The home screen's sensors, power and links, each on its own cadence.
+    pub(crate) fn home_tick(&mut self) {
+        if self.home.sensor_poll.elapsed() >= Duration::from_secs(1) {
+            self.home.sensor_poll = Instant::now();
+            if self.home.idle.refresh_sensors() {
+                self.home.link_scroll =
+                    apply_idle(&self.screen, &self.home.idle, self.home.link_scroll);
+            }
+        }
+        // Started on the idle screen, kept under the deck, dropped anywhere else.
+        match self.screen.get_screen() {
+            Screen::Idle if self.home.power_live.is_none() => {
+                self.home.power_live = Some(flipper_ui::watch::Watch::spawn(
+                    "watch-power",
+                    Duration::from_secs(1),
+                    self.home.idle.power_mw,
+                    flipper_ui::status::charger_power_mw,
+                ));
+            }
+            Screen::Idle | Screen::Switcher => {}
+            _ => self.home.power_live = None,
+        }
+        if let Some(power) = self.home.power_live.as_ref().filter(|w| w.take_dirty()) {
+            self.home.idle.power_mw = power.get();
+            self.home.link_scroll =
+                apply_idle(&self.screen, &self.home.idle, self.home.link_scroll);
+        }
+        if self.home.link_poll.elapsed() >= Duration::from_secs(3) {
+            self.home.link_poll = Instant::now();
+            if self.home.idle.refresh_links() {
+                self.home.link_scroll =
+                    apply_idle(&self.screen, &self.home.idle, self.home.link_scroll);
+                eprintln!("links          {} interface(s)", self.home.idle.links.len());
             }
         }
     }

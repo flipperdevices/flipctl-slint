@@ -6,6 +6,8 @@ use crate::apps::{app_labels, app_rows, apply_app_list, apply_manager, MANAGER_T
 use crate::detail;
 #[cfg(feature = "device")]
 use crate::dialog::{Dialog, DialogAct};
+#[cfg(all(feature = "device", feature = "wayland"))]
+use crate::hosted::BROWSER_BUNDLE;
 #[cfg(feature = "device")]
 use crate::panel::{Turn, EMPTY_BUTTONS};
 #[cfg(feature = "device")]
@@ -1034,5 +1036,61 @@ impl crate::panel::Shell {
             }
         }
         Turn::Carry
+    }
+
+    /// The Network menu's modem rows, when a modem came, went or changed.
+    pub(crate) fn modem_rows_tick(&mut self) {
+        if std::ptr::eq(self.nav.stack.last().unwrap().0, &NETWORK)
+            && self.screen.get_screen() == Screen::Menu
+        {
+            let fresh = modem_entries();
+            if fresh != self.nav.modem_entries {
+                self.nav.modem_entries = fresh;
+                apply_menu(&self.screen, &NETWORK, &self.net_now);
+            }
+        }
+    }
+
+    /// Radio state moved: the rows that read it, and a captive portal's sign-in.
+    pub(crate) fn net_tick(&mut self) {
+        if self.net.take_dirty() {
+            #[cfg(feature = "wayland")]
+            let was = self.net_now.portal;
+            self.net_now = self.net.get();
+            // Behind a captive portal: the Browser opens on the page that brings the
+            // portal's sign-in up. Once each time a network turns out to be one, not on
+            // every reading after, so closing it is not undone by the next recheck.
+            // Nothing when it is not installed: there is no network to install it
+            // over.
+            #[cfg(feature = "wayland")]
+            if self.net_now.portal && !was {
+                self.app_list.apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
+                self.app_list.dirty = true;
+                let browser = self
+                    .app_list
+                    .apps
+                    .iter()
+                    .position(|a| a.bundle.file_name().is_some_and(|f| f == BROWSER_BUNDLE));
+                match browser {
+                    Some(at) if can_host_apps() => {
+                        let page = flipper_ui::net::portal_page();
+                        eprintln!("net            behind a captive portal, opening {page}");
+                        self.hosting.launch_args =
+                            Some((self.app_list.apps[at].name.clone(), vec![page]));
+                        let _ = self.open_app(at, "for a captive portal");
+                    }
+                    _ => {
+                        eprintln!("net            behind a captive portal, and no Browser to open")
+                    }
+                }
+            }
+            apply_menu(&self.screen, self.nav.stack.last().unwrap().0, &self.net_now);
+            // The settings modal puts Disconnect at the top only for the live
+            // connection, and which one that is may be what just changed.
+            if let wifi::Modal::Details(d) = &mut self.wifi_page.modal {
+                d.active = self.net_now.wifi_connected && self.net_now.ssid == d.name;
+            }
+            self.wifi_page.dirty = true;
+        }
     }
 }
