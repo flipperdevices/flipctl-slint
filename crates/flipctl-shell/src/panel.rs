@@ -297,8 +297,6 @@ pub fn panel(
     use flipper_ui::{FlipperKey, Frame, InputSource, PANEL_H, PANEL_W};
     use slint::ComponentHandle;
 
-    #[cfg(feature = "remote")]
-    use crate::apps::offer_labels;
     use crate::apps::{AppList, Deps, DepsView, Manager, Shop};
     use crate::dialog::{KbFor, Keyboard, Modal, UsbAsk};
     #[cfg(feature = "wayland")]
@@ -797,20 +795,7 @@ pub fn panel(
         // keys the compositor reserves for us, so keep trying rather than running on
         // half deaf.
         #[cfg(feature = "remote")]
-        if shell.web.view.is_none()
-            && shell.web.remote.is_some()
-            && shell.web.rebind.elapsed() >= Duration::from_secs(5)
-        {
-            shell.web.rebind = Instant::now();
-            let addr = shell.web.remote.clone().unwrap_or_default();
-            let dir = shell.web.assets_dir.clone();
-            if let Ok(view) =
-                flipper_ui::remote::RemoteView::bind_with_peer(&addr, dir, shell.web.peer.clone())
-            {
-                eprintln!("remote view    http://{}/ (bound on retry)", view.addr());
-                shell.web.view = Some(view);
-            }
-        }
+        shell.rebind_tick();
 
         // Housekeeping that belongs to the machine rather than to the screen, and so
         // runs whoever owns the panel. It sits above the front-app section because that
@@ -838,53 +823,7 @@ pub fn panel(
         // refuses to delete one of those, and it says when it has changed the
         // folder, so the list here is looked at again rather than going stale.
         #[cfg(feature = "remote")]
-        if let Some(view) = shell.web.view.as_ref() {
-            #[cfg(feature = "wayland")]
-            view.set_running(shell.hosting.wl_apps.iter().map(|a| a.name.clone()).collect());
-            #[cfg(not(feature = "wayland"))]
-            view.set_running(Vec::new());
-            if view.take_apps_changed() {
-                shell.app_list.apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
-                shell.app_list.dirty = true;
-                if let Shop::Open(offers) = &shell.mgr.shop {
-                    shell.mgr.offers = offer_labels(offers, &flipper_ui::app::roots());
-                }
-                shell.mgr.dirty = true;
-                eprintln!(
-                    "apps           {} found after a change from the page",
-                    shell.app_list.apps.len()
-                );
-            }
-        }
-
-        // Debug Mode, from the System Update page.
-        #[cfg(feature = "remote")]
-        if let Some(on) = shell.web.view.as_ref().and_then(|view| view.take_debug()) {
-            if on != flipper_ui::settings::debug_mode() {
-                shell.set_debug(on);
-                shell.window.request_redraw();
-            }
-        }
-
-        // An app the page asked to start. Taken out of the borrow first, because
-        // starting one touches half the loop's state, and then run through exactly
-        // the path a key press takes: the runtime check and the question about
-        // missing packages are the same whoever pressed it.
-        #[cfg(feature = "remote")]
-        {
-            let from_page = shell.web.view.as_ref().and_then(|view| view.take_launch());
-            if let Some(key) = from_page {
-                match shell.app_list.apps.iter().position(|a| a.key == key) {
-                    Some(at) => {
-                        eprintln!("apps           starting {key} from the page");
-                        let _ = shell.begin_app(at as i32);
-                    }
-                    None => {
-                        eprintln!("apps           the page asked for {key}, which is not here")
-                    }
-                }
-            }
-        }
+        shell.page_tick();
 
         // The catalogue, whenever the thread that asked for it has an answer. Here
         // rather than in the key handler because it arrives on its own schedule and
