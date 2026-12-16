@@ -1386,4 +1386,94 @@ impl crate::panel::Shell {
             }
         }
     }
+
+    /// The Apps list, drawn again once it is the screen and something changed.
+    pub(crate) fn app_list_tick(&mut self) {
+        if self.app_list.dirty && self.screen.get_screen() == Screen::Apps {
+            self.app_list.dirty = false;
+            let rows = app_rows(&self.app_list.apps, &self.app_list.path);
+            self.app_list.selected = self.app_list.selected.min((rows.len() as i32 - 1).max(0));
+            self.app_list.scroll = self.app_list.scroll.min(self.app_list.selected);
+            apply_app_list(
+                &self.screen,
+                &app_labels(&self.app_list.apps, &rows, &self.app_list.path),
+                self.app_list.selected,
+                &EMPTY_BUTTONS,
+                self.app_list.scroll,
+                &self.app_list.path,
+            );
+        }
+    }
+
+    /// The manager's list, drawn again once it is the screen and something changed.
+    pub(crate) fn manager_tick(&mut self) {
+        if self.mgr.dirty && self.screen.get_screen() == Screen::Manager {
+            self.mgr.dirty = false;
+            apply_manager(
+                &self.screen,
+                &self.app_list.apps,
+                &self.mgr.offers,
+                self.mgr.pickable,
+                self.mgr.install,
+                self.mgr.selected,
+                self.mgr.scroll,
+            );
+        }
+    }
+
+    /// The install log, while there is one to show and nothing covers it.
+    pub(crate) fn log_tick(&mut self) {
+        if self.deck.switcher.is_none()
+            && !self.deps_view.detached
+            && matches!(self.deps_view.stage, Some(Deps::Installing(..)) | Some(Deps::Done(..)))
+        {
+            let visible = flipper_ui::theme::count::LOG_VISIBLE_LINES;
+            let total = self.deps_view.log.len() as i32;
+            let bottom = (total - visible).max(0);
+            // Following stops when the user scrolls back and resumes when they
+            // return to the bottom, so a long apt run can be read as it goes.
+            if self.deps_view.offset >= bottom {
+                self.deps_view.follow = true;
+            }
+            // Follow in both stages, not just while installing: the last lines
+            // arrive in the same iteration as the result, so a check for
+            // Installing here leaves them off the bottom of the screen for good.
+            if self.deps_view.follow {
+                self.deps_view.offset = bottom;
+            }
+            self.deps_view.offset = self.deps_view.offset.clamp(0, bottom);
+            let window: Vec<slint::SharedString> = self
+                .deps_view
+                .log
+                .iter()
+                .skip(self.deps_view.offset as usize)
+                .take(visible as usize)
+                .map(|l| slint::SharedString::from(l.as_str()))
+                .collect();
+            let done = matches!(self.deps_view.stage, Some(Deps::Done(_, Ok(()))));
+            self.screen.set_app_title(
+                match &self.deps_view.stage {
+                    Some(Deps::Done(_, Ok(()))) => "Ready",
+                    Some(Deps::Done(_, Err(_))) => "Failed",
+                    _ => "Working",
+                }
+                .into(),
+            );
+            self.screen.set_app_lines(slint::ModelRc::new(slint::VecModel::from(window)));
+            self.screen.set_app_log_total(total);
+            self.screen.set_app_log_offset(self.deps_view.offset);
+            // A failed install offers the same key it was started with, and the same
+            // word: Install again, not something called Retry.
+            let again = matches!(&self.deps_view.stage, Some(Deps::Done(_, Err(_))))
+                && self.deps_view.missing.is_some();
+            self.screen.set_app_buttons(menu::labels(&if done {
+                ["", "", "", "", "Run"]
+            } else if again {
+                ["", "", "", "", "Install"]
+            } else {
+                ["", "", "", "", ""]
+            }));
+            self.screen.set_screen(Screen::AppLog);
+        }
+    }
 }

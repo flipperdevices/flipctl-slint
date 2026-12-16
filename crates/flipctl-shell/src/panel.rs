@@ -274,13 +274,10 @@ pub fn panel(
 
     #[cfg(feature = "remote")]
     use crate::apps::offer_labels;
-    use crate::apps::{
-        app_labels, app_rows, apply_app_list, apply_manager, AppList, Deps, DepsView, Manager,
-        Shop, MANAGER_TITLE,
-    };
+    use crate::apps::{AppList, Deps, DepsView, Manager, Shop, MANAGER_TITLE};
     use crate::dialog::{
-        apply_choice, apply_text_input, kb_warning, Dialog, DialogAct, KbFor, Keyboard, Modal,
-        UsbAsk, DIALOG_MAX_LINES, DIALOG_TEXT_W, KB_WARNING_W,
+        apply_choice, Dialog, DialogAct, KbFor, Keyboard, Modal, UsbAsk, DIALOG_MAX_LINES,
+        DIALOG_TEXT_W, KB_WARNING_W,
     };
     #[cfg(feature = "wayland")]
     use crate::hosted::{paint_status, portrait_status, Away, Hosting, BROWSER_BUNDLE};
@@ -1200,35 +1197,11 @@ pub fn panel(
         // the first time it is shown at all. Flag-driven rather than every pass,
         // because handing Slint a fresh model is a change even when the rows are
         // identical, and doing that on a still screen repaints the panel forever.
-        if shell.app_list.dirty && shell.screen.get_screen() == Screen::Apps {
-            shell.app_list.dirty = false;
-            let rows = app_rows(&shell.app_list.apps, &shell.app_list.path);
-            shell.app_list.selected = shell.app_list.selected.min((rows.len() as i32 - 1).max(0));
-            shell.app_list.scroll = shell.app_list.scroll.min(shell.app_list.selected);
-            apply_app_list(
-                &shell.screen,
-                &app_labels(&shell.app_list.apps, &rows, &shell.app_list.path),
-                shell.app_list.selected,
-                &EMPTY_BUTTONS,
-                shell.app_list.scroll,
-                &shell.app_list.path,
-            );
-        }
+        shell.app_list_tick();
 
         // The manager's list, drawn again when it comes back from behind an app it
         // started: the body it draws into is the Apps screen's too.
-        if shell.mgr.dirty && shell.screen.get_screen() == Screen::Manager {
-            shell.mgr.dirty = false;
-            apply_manager(
-                &shell.screen,
-                &shell.app_list.apps,
-                &shell.mgr.offers,
-                shell.mgr.pickable,
-                shell.mgr.install,
-                shell.mgr.selected,
-                shell.mgr.scroll,
-            );
-        }
+        shell.manager_tick();
 
         // The host compositor runs with no input devices at all: flipctl holds the
         // buttons, so every press is forwarded, physical and simulated alike, but for
@@ -2006,21 +1979,7 @@ pub fn panel(
         // The text-input screen. Its cells are rebuilt only when something moved:
         // the number row's wave, a press flash and the caret's blink are the only
         // things that change on their own, and each says so.
-        if shell.screen.get_screen() == Screen::TextInput {
-            if let Some(input) = shell.keyboard.input.as_mut() {
-                let cursor_on = input.cursor_visible();
-                if input.animating() || cursor_on != shell.keyboard.cursor_shown {
-                    shell.keyboard.dirty = true;
-                }
-                if shell.keyboard.dirty {
-                    shell.keyboard.dirty = false;
-                    shell.keyboard.cursor_shown = cursor_on;
-                    let warning =
-                        kb_warning(&shell.keyboard.purpose, &shell.boot_screen, &input.text);
-                    apply_text_input(&shell.screen, input, &warning, cursor_on);
-                }
-            }
-        }
+        shell.text_input_tick();
 
         // The boot menu, while it is the screen showing: everything that lands on
         // its own -- the profile read, the popup's two reads, an action finishing,
@@ -2059,58 +2018,7 @@ pub fn panel(
 
         // The install log is its own screen: it can outlast several frames and has
         // more lines than a dialog can hold.
-        if shell.deck.switcher.is_none()
-            && !shell.deps_view.detached
-            && matches!(shell.deps_view.stage, Some(Deps::Installing(..)) | Some(Deps::Done(..)))
-        {
-            let visible = flipper_ui::theme::count::LOG_VISIBLE_LINES;
-            let total = shell.deps_view.log.len() as i32;
-            let bottom = (total - visible).max(0);
-            // Following stops when the user scrolls back and resumes when they
-            // return to the bottom, so a long apt run can be read as it goes.
-            if shell.deps_view.offset >= bottom {
-                shell.deps_view.follow = true;
-            }
-            // Follow in both stages, not just while installing: the last lines
-            // arrive in the same iteration as the result, so a check for
-            // Installing here leaves them off the bottom of the screen for good.
-            if shell.deps_view.follow {
-                shell.deps_view.offset = bottom;
-            }
-            shell.deps_view.offset = shell.deps_view.offset.clamp(0, bottom);
-            let window: Vec<slint::SharedString> = shell
-                .deps_view
-                .log
-                .iter()
-                .skip(shell.deps_view.offset as usize)
-                .take(visible as usize)
-                .map(|l| slint::SharedString::from(l.as_str()))
-                .collect();
-            let done = matches!(shell.deps_view.stage, Some(Deps::Done(_, Ok(()))));
-            shell.screen.set_app_title(
-                match &shell.deps_view.stage {
-                    Some(Deps::Done(_, Ok(()))) => "Ready",
-                    Some(Deps::Done(_, Err(_))) => "Failed",
-                    _ => "Working",
-                }
-                .into(),
-            );
-            shell.screen.set_app_lines(slint::ModelRc::new(slint::VecModel::from(window)));
-            shell.screen.set_app_log_total(total);
-            shell.screen.set_app_log_offset(shell.deps_view.offset);
-            // A failed install offers the same key it was started with, and the same
-            // word: Install again, not something called Retry.
-            let again = matches!(&shell.deps_view.stage, Some(Deps::Done(_, Err(_))))
-                && shell.deps_view.missing.is_some();
-            shell.screen.set_app_buttons(menu::labels(&if done {
-                ["", "", "", "", "Run"]
-            } else if again {
-                ["", "", "", "", "Install"]
-            } else {
-                ["", "", "", "", ""]
-            }));
-            shell.screen.set_screen(Screen::AppLog);
-        }
+        shell.log_tick();
 
         // An open detail screen repaints when its poller has something new, and
         // on the frame after a key moved its scroll.

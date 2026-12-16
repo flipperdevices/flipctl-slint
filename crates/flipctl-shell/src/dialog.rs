@@ -420,6 +420,25 @@ impl crate::panel::Shell {
         }
     }
 
+    /// The text-input screen, redrawn when its cells moved.
+    pub(crate) fn text_input_tick(&mut self) {
+        if self.screen.get_screen() == Screen::TextInput {
+            if let Some(input) = self.keyboard.input.as_mut() {
+                let cursor_on = input.cursor_visible();
+                if input.animating() || cursor_on != self.keyboard.cursor_shown {
+                    self.keyboard.dirty = true;
+                }
+                if self.keyboard.dirty {
+                    self.keyboard.dirty = false;
+                    self.keyboard.cursor_shown = cursor_on;
+                    let warning =
+                        kb_warning(&self.keyboard.purpose, &self.boot_screen, &input.text);
+                    apply_text_input(&self.screen, input, &warning, cursor_on);
+                }
+            }
+        }
+    }
+
     pub(crate) fn text_input_key(&mut self, event: flipper_ui::KeyEvent) -> Key {
         if let Some(input) = self.keyboard.input.as_mut() {
             // The two labelled keys invert their own button. The action is
