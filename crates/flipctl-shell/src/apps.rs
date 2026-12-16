@@ -1261,4 +1261,129 @@ impl crate::panel::Shell {
         }
         Turn::Carry
     }
+
+    /// The catalogue, once the thread that asked for it has an answer.
+    pub(crate) fn shop_tick(&mut self) {
+        if let Shop::Opening(rx) = &self.mgr.shop {
+            use std::sync::mpsc::TryRecvError;
+            match rx.try_recv() {
+                Ok(Ok(offers)) => {
+                    eprintln!("apps           catalogue: {} on offer", offers.len());
+                    self.mgr.offers = offer_labels(&offers, &flipper_ui::app::roots());
+                    self.mgr.pickable = true;
+                    self.mgr.shop = Shop::Open(offers);
+                    self.mgr.dirty = true;
+                }
+                Ok(Err(e)) => {
+                    eprintln!("apps           catalogue: {e:?}");
+                    self.mgr.offers = offer_notice(&e.short());
+                    self.mgr.pickable = false;
+                    self.mgr.shop = Shop::Shut;
+                    self.mgr.dirty = true;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.mgr.offers = offer_notice("the app catalogue did not answer");
+                    self.mgr.pickable = false;
+                    self.mgr.shop = Shop::Shut;
+                    self.mgr.dirty = true;
+                }
+            }
+        }
+    }
+
+    /// An install under way, shown in the dialog it was confirmed in.
+    pub(crate) fn install_tick(&mut self) {
+        if let Some(inst) = &mut self.mgr.installing {
+            use flipper_ui::app::human_size;
+            use std::sync::mpsc::TryRecvError;
+            let mut ended = None;
+            loop {
+                match inst.rx.try_recv() {
+                    Ok(Step::Begin(name, at, of)) => {
+                        inst.name = name;
+                        inst.at = at;
+                        inst.of = of;
+                        inst.so_far = 0;
+                    }
+                    Ok(Step::Fetching(so_far, total)) => {
+                        inst.so_far = so_far;
+                        inst.total = total;
+                    }
+                    Ok(Step::Failed(e)) => {
+                        ended = Some(Err(e));
+                        break;
+                    }
+                    Ok(Step::Done) => {
+                        ended = Some(Ok(()));
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        ended = Some(Err("the install stopped".into()));
+                        break;
+                    }
+                }
+            }
+            match ended {
+                None => {
+                    let which = if inst.of > 1 {
+                        format!("{} ({} of {})", inst.name, inst.at + 1, inst.of)
+                    } else {
+                        inst.name.clone()
+                    };
+                    self.modal.dialog = Some(Dialog {
+                        lines: vec![
+                            which,
+                            format!(
+                                "{} of {}",
+                                human_size(inst.so_far),
+                                human_size(inst.total.max(inst.so_far))
+                            ),
+                        ],
+                        left: "",
+                        right: "",
+                        act: DialogAct::None,
+                    });
+                }
+                Some(outcome) => {
+                    let name = inst.name.clone();
+                    self.mgr.installing = None;
+                    // Whatever happened, something may now be on disk that was not
+                    // before: a queue can fail on its second file with its first one
+                    // installed, so the lists are rebuilt either way.
+                    self.app_list.apps =
+                        flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
+                    self.app_list.dirty = true;
+                    if let Shop::Open(offers) = &self.mgr.shop {
+                        self.mgr.offers = offer_labels(offers, &flipper_ui::app::roots());
+                    }
+                    self.mgr.dirty = true;
+                    self.modal.dialog = match outcome {
+                        Ok(()) => {
+                            eprintln!("apps           {name} installed");
+                            // Said rather than implied. The row behind this changes
+                            // to "installed" either way, but a download that ends in
+                            // the dialog simply vanishing reads as one that gave up.
+                            // It closes by itself once read, since nothing is asked.
+                            let lines = vec![name, "installed".into()];
+                            self.modal.notice = Some((
+                                lines.clone(),
+                                Instant::now() + Duration::from_millis(timing::NOTICE_MS as u64),
+                            ));
+                            Some(Dialog { lines, left: "Back", right: "", act: DialogAct::None })
+                        }
+                        Err(e) => {
+                            eprintln!("apps           {name} not installed: {e}");
+                            let words: Vec<String> =
+                                e.split(' ').map(str::to_string).collect::<Vec<_>>();
+                            let mut lines = vec![name];
+                            lines.extend(dialog_wrap(&words));
+                            Some(Dialog { lines, left: "Back", right: "", act: DialogAct::None })
+                        }
+                    };
+                }
+            }
+        }
+    }
 }

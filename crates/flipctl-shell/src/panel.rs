@@ -272,13 +272,15 @@ pub fn panel(
     use flipper_ui::{FlipperKey, Frame, InputSource, PANEL_H, PANEL_W};
     use slint::ComponentHandle;
 
+    #[cfg(feature = "remote")]
+    use crate::apps::offer_labels;
     use crate::apps::{
-        app_labels, app_rows, apply_app_list, apply_manager, offer_labels, offer_notice, AppList,
-        Deps, DepsView, Manager, Shop, Step, MANAGER_TITLE,
+        app_labels, app_rows, apply_app_list, apply_manager, AppList, Deps, DepsView, Manager,
+        Shop, MANAGER_TITLE,
     };
     use crate::dialog::{
-        apply_choice, apply_text_input, dialog_wrap, kb_warning, Dialog, DialogAct, KbFor,
-        Keyboard, Modal, UsbAsk, DIALOG_MAX_LINES, DIALOG_TEXT_W, KB_WARNING_W,
+        apply_choice, apply_text_input, kb_warning, Dialog, DialogAct, KbFor, Keyboard, Modal,
+        UsbAsk, DIALOG_MAX_LINES, DIALOG_TEXT_W, KB_WARNING_W,
     };
     #[cfg(feature = "wayland")]
     use crate::hosted::{paint_status, portrait_status, Away, Hosting, BROWSER_BUNDLE};
@@ -1188,126 +1190,11 @@ pub fn panel(
         // The catalogue, whenever the thread that asked for it has an answer. Here
         // rather than in the key handler because it arrives on its own schedule and
         // the tab is showing a notice until it does.
-        if let Shop::Opening(rx) = &shell.mgr.shop {
-            use std::sync::mpsc::TryRecvError;
-            match rx.try_recv() {
-                Ok(Ok(offers)) => {
-                    eprintln!("apps           catalogue: {} on offer", offers.len());
-                    shell.mgr.offers = offer_labels(&offers, &flipper_ui::app::roots());
-                    shell.mgr.pickable = true;
-                    shell.mgr.shop = Shop::Open(offers);
-                    shell.mgr.dirty = true;
-                }
-                Ok(Err(e)) => {
-                    eprintln!("apps           catalogue: {e:?}");
-                    shell.mgr.offers = offer_notice(&e.short());
-                    shell.mgr.pickable = false;
-                    shell.mgr.shop = Shop::Shut;
-                    shell.mgr.dirty = true;
-                }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
-                    shell.mgr.offers = offer_notice("the app catalogue did not answer");
-                    shell.mgr.pickable = false;
-                    shell.mgr.shop = Shop::Shut;
-                    shell.mgr.dirty = true;
-                }
-            }
-        }
+        shell.shop_tick();
 
         // An install under way. The dialog it was confirmed in is also where it
         // reports, so the question turns into progress in place.
-        if let Some(inst) = &mut shell.mgr.installing {
-            use flipper_ui::app::human_size;
-            use std::sync::mpsc::TryRecvError;
-            let mut ended = None;
-            loop {
-                match inst.rx.try_recv() {
-                    Ok(Step::Begin(name, at, of)) => {
-                        inst.name = name;
-                        inst.at = at;
-                        inst.of = of;
-                        inst.so_far = 0;
-                    }
-                    Ok(Step::Fetching(so_far, total)) => {
-                        inst.so_far = so_far;
-                        inst.total = total;
-                    }
-                    Ok(Step::Failed(e)) => {
-                        ended = Some(Err(e));
-                        break;
-                    }
-                    Ok(Step::Done) => {
-                        ended = Some(Ok(()));
-                        break;
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        ended = Some(Err("the install stopped".into()));
-                        break;
-                    }
-                }
-            }
-            match ended {
-                None => {
-                    let which = if inst.of > 1 {
-                        format!("{} ({} of {})", inst.name, inst.at + 1, inst.of)
-                    } else {
-                        inst.name.clone()
-                    };
-                    shell.modal.dialog = Some(Dialog {
-                        lines: vec![
-                            which,
-                            format!(
-                                "{} of {}",
-                                human_size(inst.so_far),
-                                human_size(inst.total.max(inst.so_far))
-                            ),
-                        ],
-                        left: "",
-                        right: "",
-                        act: DialogAct::None,
-                    });
-                }
-                Some(outcome) => {
-                    let name = inst.name.clone();
-                    shell.mgr.installing = None;
-                    // Whatever happened, something may now be on disk that was not
-                    // before: a queue can fail on its second file with its first one
-                    // installed, so the lists are rebuilt either way.
-                    shell.app_list.apps =
-                        flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
-                    shell.app_list.dirty = true;
-                    if let Shop::Open(offers) = &shell.mgr.shop {
-                        shell.mgr.offers = offer_labels(offers, &flipper_ui::app::roots());
-                    }
-                    shell.mgr.dirty = true;
-                    shell.modal.dialog = match outcome {
-                        Ok(()) => {
-                            eprintln!("apps           {name} installed");
-                            // Said rather than implied. The row behind this changes
-                            // to "installed" either way, but a download that ends in
-                            // the dialog simply vanishing reads as one that gave up.
-                            // It closes by itself once read, since nothing is asked.
-                            let lines = vec![name, "installed".into()];
-                            shell.modal.notice = Some((
-                                lines.clone(),
-                                Instant::now() + Duration::from_millis(timing::NOTICE_MS as u64),
-                            ));
-                            Some(Dialog { lines, left: "Back", right: "", act: DialogAct::None })
-                        }
-                        Err(e) => {
-                            eprintln!("apps           {name} not installed: {e}");
-                            let words: Vec<String> =
-                                e.split(' ').map(str::to_string).collect::<Vec<_>>();
-                            let mut lines = vec![name];
-                            lines.extend(dialog_wrap(&words));
-                            Some(Dialog { lines, left: "Back", right: "", act: DialogAct::None })
-                        }
-                    };
-                }
-            }
-        }
+        shell.install_tick();
 
         // The Apps list, drawn again once it is the screen: after a rediscovery, or
         // the first time it is shown at all. Flag-driven rather than every pass,
