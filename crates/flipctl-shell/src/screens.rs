@@ -3,10 +3,18 @@
 #[cfg(feature = "device")]
 use crate::apps::Deps;
 #[cfg(feature = "device")]
+use crate::dialog::KbFor;
+#[cfg(feature = "device")]
+use crate::panel::Key;
+#[cfg(feature = "device")]
 use crate::switcher::stash_front;
 use crate::{demo, wifi};
 #[cfg(feature = "device")]
 use flipper_ui::ui::Screen;
+#[cfg(feature = "device")]
+use flipper_ui::FlipperKey;
+#[cfg(feature = "device")]
+use std::time::Instant;
 
 /// Hand the boot menu's view to Slint.
 ///
@@ -359,5 +367,74 @@ impl crate::panel::Shell {
         self.screen.set_breadcrumb("".into());
         self.screen.set_screen(Screen::Idle);
         self.window.request_redraw();
+    }
+
+    pub(crate) fn boot_key(&mut self, event: flipper_ui::KeyEvent) -> Key {
+        let Some(menu) = self.boot_screen.menu.as_mut() else { return Key::Taken };
+        let outcome = menu.key(event);
+        // Push what the key changed. Only tick() did this before, which is
+        // every landing but no key at all: the cursor moved, the popup
+        // opened, and the panel went on showing the frame before it, which
+        // reads exactly like a screen ignoring its buttons.
+        if !matches!(outcome, flipper_ui::boot_menu::Outcome::Leave) {
+            apply_boot(&self.screen, menu);
+        }
+        match outcome {
+            flipper_ui::boot_menu::Outcome::Stay => {}
+            // Back out to the menu this was opened from. The selection there
+            // is left as it was: this screen never moved it, so restoring the
+            // stack's copy would put the cursor wherever the last drill-in
+            // happened to store.
+            flipper_ui::boot_menu::Outcome::Leave => {
+                self.close_boot();
+                let menu = self.nav.stack.last().unwrap().0;
+                demo::apply_menu(&self.screen, menu, &self.net_now);
+                self.screen.set_screen(Screen::Menu);
+            }
+            // A rename needs a name, and the keyboard is this program's.
+            flipper_ui::boot_menu::Outcome::Rename { name, label } => {
+                self.keyboard.input =
+                    Some(flipper_ui::keyboard::TextInput::new("Profile name", &label));
+                self.keyboard.purpose = KbFor::Profile(name);
+                self.keyboard.dirty = true;
+                self.screen.set_screen(Screen::TextInput);
+            }
+        }
+        Key::Taken
+    }
+
+    /// The home screen's keys, which fall through when they mean nothing here.
+    pub(crate) fn idle_key(&mut self, event: flipper_ui::KeyEvent, started: Instant) -> Key {
+        // Back closes the dolphin's bubble on Basic.
+        if matches!(event.key, FlipperKey::Back | FlipperKey::Escape)
+            && self.screen.get_idle_mascot()
+        {
+            let now = started.elapsed();
+            if self.home.talk.close(now.as_millis() as u64, now.as_nanos() as u64 / 1000) {
+                self.screen.set_idle_talk(false);
+                self.screen.set_idle_mouth(false);
+                self.window.request_redraw();
+                return Key::Taken;
+            }
+        }
+
+        // The idle screen's interface cards, which can outnumber the room for
+        // them: a machine with several ports, a gadget and a VPN has more than
+        // fits, so the keys move the window. How many fit comes from the screen,
+        // which is where the geometry lives. Only the classic screen has them.
+        if self.screen.get_idle_classic() && matches!(event.key, FlipperKey::Up | FlipperKey::Down)
+        {
+            let lines = flipper_ui::idle::idle_lines(&self.home.idle.links);
+            let last = flipper_ui::idle::idle_scroll_max(&lines, self.screen.get_links_h() as i32);
+            self.home.link_scroll = match event.key {
+                FlipperKey::Down => (self.home.link_scroll + 1).min(last),
+                _ => self.home.link_scroll.saturating_sub(1),
+            };
+            self.screen
+                .set_link_offset(lines.get(self.home.link_scroll).map_or(0.0, |l| l.y as f32));
+            self.window.request_redraw();
+            return Key::Taken;
+        }
+        Key::Passed
     }
 }

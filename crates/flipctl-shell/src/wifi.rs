@@ -5,6 +5,12 @@
 //! has: the pollers a page owns while it is open, which modal is over it, the
 //! nmcli write that is out, and the four `From` impls that hand the rows over.
 
+#[cfg(feature = "device")]
+use crate::dialog::{Dialog, DialogAct};
+#[cfg(feature = "device")]
+use crate::panel::Key;
+#[cfg(feature = "device")]
+use flipper_ui::theme::timing;
 pub use flipper_ui::wifi::{
     detail_layout, detail_rows, ensure_visible, fit_password, keep_row_visible, next_selectable,
     one_line, page_rows, passphrase_warning, reason, saved_content_h, saved_layout, saved_match,
@@ -12,6 +18,10 @@ pub use flipper_ui::wifi::{
     DetailView, Layout, SAVED_TAB, VISIBLE_TAB,
 };
 use flipper_ui::wifi::{DetailRow, Details, NetRow, Row, Saved};
+#[cfg(feature = "device")]
+use flipper_ui::FlipperKey;
+#[cfg(feature = "device")]
+use std::time::{Duration, Instant};
 
 /// The page's pollers, running only while the page is open.
 ///
@@ -220,4 +230,207 @@ pub(crate) struct Page {
     /// A pill at the foot of the open modal, and when it goes.
     pub(crate) toast: Option<(String, std::time::Instant)>,
     pub(crate) spin: i32,
+}
+
+#[cfg(feature = "device")]
+impl crate::panel::Shell {
+    /// The Wi-Fi page owns its keys, and a modal over it owns them first:
+    /// the prototype's handleInput hands everything to the modal and returns
+    /// before the page sees any of it.
+    ///
+    /// Opening a modal is immediate rather than flashed. These rows have no
+    /// pressed state to show -- the page draws no fill under them -- so there
+    /// would be nothing for a deferral to make visible. A modal's own rows do
+    /// invert, and those go through the flash.
+    pub(crate) fn wifi_key(&mut self, event: flipper_ui::KeyEvent) -> Key {
+        let page = page_rows(&self.net_now);
+        let dir = match event.key {
+            FlipperKey::Down => 1,
+            FlipperKey::Up => -1,
+            _ => 0,
+        };
+        let leaving = matches!(event.key, FlipperKey::Escape | FlipperKey::Back);
+        // Assigned after the match rather than inside it: the arms hold a
+        // borrow of the modal they would be replacing.
+        let mut next: Option<Modal> = None;
+        match &mut self.wifi_page.modal {
+            Modal::None => {
+                let act = page.get(self.wifi_page.selected as usize).map(|r| r.act);
+                let radio = act == Some(Act::Radio);
+                match event.key {
+                    FlipperKey::Down | FlipperKey::Up => {
+                        let reachable: Vec<bool> =
+                            page.iter().map(|r| r.act != Act::Divider).collect();
+                        let at = next_selectable(&reachable, self.wifi_page.selected, dir);
+                        if at >= 0 {
+                            self.wifi_page.selected = at;
+                        }
+                        self.wifi_page.dirty = true;
+                    }
+                    // Left, right and ok all flip the radio: wifi.js wires
+                    // onToggle to all three. Only the chevron flashes -
+                    // nothing is opening, so the selector must not fill.
+                    FlipperKey::Left | FlipperKey::Right if radio => {
+                        self.net.set_wifi_enabled(!self.net_now.wifi_enabled);
+                        self.nav.arrow = Some((
+                            if event.key == FlipperKey::Left { 1 } else { 2 },
+                            Instant::now() + Duration::from_millis(timing::CHEVRON_FLASH_MS as u64),
+                        ));
+                        self.wifi_page.dirty = true;
+                    }
+                    FlipperKey::Ok | FlipperKey::Run if radio => {
+                        self.net.set_wifi_enabled(!self.net_now.wifi_enabled);
+                        self.wifi_page.dirty = true;
+                    }
+                    FlipperKey::Ok | FlipperKey::Run => {
+                        next = match act {
+                            Some(Act::Connected) => Some(Modal::Details(Detail::open(
+                                &self.net_now.ssid,
+                                &self.net_now.ssid,
+                                true,
+                            ))),
+                            Some(Act::Visible) => Some(Modal::Visible(List::default())),
+                            Some(Act::Saved) => Some(Modal::Saved(List::default())),
+                            // wifi.js has no flow behind the hidden-network
+                            // row either. Say so, as the menu does for its
+                            // unported rows: a row that swallows the key
+                            // looks like a bug.
+                            Some(Act::Hidden) => {
+                                let row = &page[self.wifi_page.selected as usize];
+                                self.modal.dialog = Some(Dialog {
+                                    lines: vec![row.text.clone().into(), "Not implemented".into()],
+                                    left: "",
+                                    right: "",
+                                    // The Wi-Fi row's icon.
+                                    act: DialogAct::Notice(12),
+                                });
+                                None
+                            }
+                            _ => None,
+                        };
+                        self.wifi_page.dirty = true;
+                    }
+                    _ if leaving => {
+                        // Leaving gives up what the page was waiting on as
+                        // well as what it was polling. The command itself
+                        // carries on -- nmcli is not ours to stop -- but a
+                        // result nobody is looking at must not sit here
+                        // blocking the next one.
+                        self.wifi_page.live = None;
+                        self.wifi_page.op = None;
+                        self.wifi_page.toast = None;
+                        self.menu_again();
+                    }
+                    _ => {}
+                }
+            }
+            Modal::Visible(list) => {
+                let scan = self.wifi_page.live.as_ref().map(|l| l.scan.get()).unwrap_or_default();
+                let count = scan.networks.len() as i32;
+                let layout = visible_layout(scan.ready, count);
+                match event.key {
+                    FlipperKey::Down | FlipperKey::Up if count > 0 => {
+                        list.selected = (list.selected + dir).rem_euclid(count);
+                        list.scroll =
+                            keep_row_visible(list.selected, list.scroll, layout.visible, count);
+                        self.wifi_page.dirty = true;
+                    }
+                    // One join at a time: a spinner is already up because
+                    // nmcli is busy with the last one.
+                    FlipperKey::Ok | FlipperKey::Run
+                        if count > 0 && self.wifi_page.op.is_none() =>
+                    {
+                        self.press.row(FlipperKey::Ok, Instant::now() + self.flash);
+                        self.wifi_page.dirty = true;
+                    }
+                    _ if leaving => {
+                        next = Some(Modal::None);
+                        self.wifi_page.toast = None;
+                        self.wifi_page.dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+            Modal::Saved(list) => {
+                let saved = self.wifi_page.live.as_ref().and_then(|l| l.saved.get());
+                let names = saved_names(saved.as_deref().unwrap_or(&[]));
+                let count = names.len() as i32;
+                let layout = saved_layout(&names);
+                match event.key {
+                    FlipperKey::Down | FlipperKey::Up if count > 0 => {
+                        list.selected = (list.selected + dir).rem_euclid(count);
+                        list.scroll = ensure_visible(
+                            list.selected * flipper_ui::theme::metric::WIFI_ROW_PITCH,
+                            flipper_ui::theme::metric::WIFI_ROW_H,
+                            layout.inner_h,
+                            saved_content_h(count),
+                            list.scroll,
+                        );
+                        self.wifi_page.dirty = true;
+                    }
+                    FlipperKey::Ok | FlipperKey::Run if count > 0 => {
+                        self.press.row(FlipperKey::Ok, Instant::now() + self.flash);
+                        self.wifi_page.dirty = true;
+                    }
+                    _ if leaving => {
+                        next = Some(Modal::None);
+                        self.wifi_page.dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+            Modal::Details(d) => {
+                let view = d.view();
+                let layout = detail_layout(view.content_h);
+                let act =
+                    view.rows.get(d.selected as usize).map(|r| r.act).unwrap_or(DetailAct::None);
+                match event.key {
+                    FlipperKey::Down | FlipperKey::Up => {
+                        let reachable = selectable(&view.rows);
+                        let at = next_selectable(&reachable, d.selected, dir);
+                        if at >= 0 {
+                            d.selected = at;
+                            let row = &view.rows[at as usize];
+                            d.scroll = ensure_visible(
+                                row.y as i32,
+                                row.h as i32,
+                                layout.inner_h,
+                                view.content_h,
+                                d.scroll,
+                            );
+                        }
+                        self.wifi_page.dirty = true;
+                    }
+                    FlipperKey::Left | FlipperKey::Right if act == DetailAct::AutoJoin => {
+                        d.set_autoconnect();
+                        self.wifi_page.dirty = true;
+                    }
+                    FlipperKey::Ok | FlipperKey::Run => match act {
+                        // Held, not pressed: the reveal lasts as long as the
+                        // key is down, and since there is nothing for a
+                        // press to do the row does not flash either.
+                        DetailAct::Password => {
+                            d.reveal = true;
+                            self.wifi_page.dirty = true;
+                        }
+                        DetailAct::None => {}
+                        _ if self.wifi_page.op.is_none() => {
+                            self.press.row(FlipperKey::Ok, Instant::now() + self.flash);
+                            self.wifi_page.dirty = true;
+                        }
+                        _ => {}
+                    },
+                    _ if leaving => {
+                        next = Some(Modal::None);
+                        self.wifi_page.dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(modal) = next {
+            self.wifi_page.modal = modal;
+        }
+        Key::Taken
+    }
 }

@@ -78,6 +78,14 @@ pub(crate) enum Opened {
     Refused,
 }
 
+/// What a screen did with a key: kept it, or left it for the next one down.
+#[cfg(all(feature = "device", feature = "slint"))]
+#[derive(PartialEq, Eq)]
+pub(crate) enum Key {
+    Taken,
+    Passed,
+}
+
 /// Everything the loop knows about what is on the panel and what it is doing.
 #[cfg(all(feature = "device", feature = "slint"))]
 pub(crate) struct Shell {
@@ -2417,263 +2425,13 @@ pub fn panel(
                 continue;
             }
 
-            // The Wi-Fi page owns its keys, and a modal over it owns them first:
-            // the prototype's handleInput hands everything to the modal and returns
-            // before the page sees any of it.
-            //
-            // Opening a modal is immediate rather than flashed. These rows have no
-            // pressed state to show -- the page draws no fill under them -- so there
-            // would be nothing for a deferral to make visible. A modal's own rows do
-            // invert, and those go through the flash.
-            if shell.screen.get_screen() == Screen::Wifi {
-                let page = wifi::page_rows(&shell.net_now);
-                let dir = match event.key {
-                    FlipperKey::Down => 1,
-                    FlipperKey::Up => -1,
-                    _ => 0,
-                };
-                let leaving = matches!(event.key, FlipperKey::Escape | FlipperKey::Back);
-                // Assigned after the match rather than inside it: the arms hold a
-                // borrow of the modal they would be replacing.
-                let mut next: Option<wifi::Modal> = None;
-                match &mut shell.wifi_page.modal {
-                    wifi::Modal::None => {
-                        let act = page.get(shell.wifi_page.selected as usize).map(|r| r.act);
-                        let radio = act == Some(wifi::Act::Radio);
-                        match event.key {
-                            FlipperKey::Down | FlipperKey::Up => {
-                                let reachable: Vec<bool> =
-                                    page.iter().map(|r| r.act != wifi::Act::Divider).collect();
-                                let at = wifi::next_selectable(
-                                    &reachable,
-                                    shell.wifi_page.selected,
-                                    dir,
-                                );
-                                if at >= 0 {
-                                    shell.wifi_page.selected = at;
-                                }
-                                shell.wifi_page.dirty = true;
-                            }
-                            // Left, right and ok all flip the radio: wifi.js wires
-                            // onToggle to all three. Only the chevron flashes -
-                            // nothing is opening, so the selector must not fill.
-                            FlipperKey::Left | FlipperKey::Right if radio => {
-                                shell.net.set_wifi_enabled(!shell.net_now.wifi_enabled);
-                                shell.nav.arrow = Some((
-                                    if event.key == FlipperKey::Left { 1 } else { 2 },
-                                    Instant::now()
-                                        + Duration::from_millis(timing::CHEVRON_FLASH_MS as u64),
-                                ));
-                                shell.wifi_page.dirty = true;
-                            }
-                            FlipperKey::Ok | FlipperKey::Run if radio => {
-                                shell.net.set_wifi_enabled(!shell.net_now.wifi_enabled);
-                                shell.wifi_page.dirty = true;
-                            }
-                            FlipperKey::Ok | FlipperKey::Run => {
-                                next = match act {
-                                    Some(wifi::Act::Connected) => {
-                                        Some(wifi::Modal::Details(wifi::Detail::open(
-                                            &shell.net_now.ssid,
-                                            &shell.net_now.ssid,
-                                            true,
-                                        )))
-                                    }
-                                    Some(wifi::Act::Visible) => {
-                                        Some(wifi::Modal::Visible(wifi::List::default()))
-                                    }
-                                    Some(wifi::Act::Saved) => {
-                                        Some(wifi::Modal::Saved(wifi::List::default()))
-                                    }
-                                    // wifi.js has no flow behind the hidden-network
-                                    // row either. Say so, as the menu does for its
-                                    // unported rows: a row that swallows the key
-                                    // looks like a bug.
-                                    Some(wifi::Act::Hidden) => {
-                                        let row = &page[shell.wifi_page.selected as usize];
-                                        shell.modal.dialog = Some(Dialog {
-                                            lines: vec![
-                                                row.text.clone().into(),
-                                                "Not implemented".into(),
-                                            ],
-                                            left: "",
-                                            right: "",
-                                            // The Wi-Fi row's icon.
-                                            act: DialogAct::Notice(12),
-                                        });
-                                        None
-                                    }
-                                    _ => None,
-                                };
-                                shell.wifi_page.dirty = true;
-                            }
-                            _ if leaving => {
-                                // Leaving gives up what the page was waiting on as
-                                // well as what it was polling. The command itself
-                                // carries on -- nmcli is not ours to stop -- but a
-                                // result nobody is looking at must not sit here
-                                // blocking the next one.
-                                shell.wifi_page.live = None;
-                                shell.wifi_page.op = None;
-                                shell.wifi_page.toast = None;
-                                shell.menu_again();
-                            }
-                            _ => {}
-                        }
-                    }
-                    wifi::Modal::Visible(list) => {
-                        let scan =
-                            shell.wifi_page.live.as_ref().map(|l| l.scan.get()).unwrap_or_default();
-                        let count = scan.networks.len() as i32;
-                        let layout = wifi::visible_layout(scan.ready, count);
-                        match event.key {
-                            FlipperKey::Down | FlipperKey::Up if count > 0 => {
-                                list.selected = (list.selected + dir).rem_euclid(count);
-                                list.scroll = wifi::keep_row_visible(
-                                    list.selected,
-                                    list.scroll,
-                                    layout.visible,
-                                    count,
-                                );
-                                shell.wifi_page.dirty = true;
-                            }
-                            // One join at a time: a spinner is already up because
-                            // nmcli is busy with the last one.
-                            FlipperKey::Ok | FlipperKey::Run
-                                if count > 0 && shell.wifi_page.op.is_none() =>
-                            {
-                                shell.press.row(FlipperKey::Ok, Instant::now() + shell.flash);
-                                shell.wifi_page.dirty = true;
-                            }
-                            _ if leaving => {
-                                next = Some(wifi::Modal::None);
-                                shell.wifi_page.toast = None;
-                                shell.wifi_page.dirty = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                    wifi::Modal::Saved(list) => {
-                        let saved = shell.wifi_page.live.as_ref().and_then(|l| l.saved.get());
-                        let names = wifi::saved_names(saved.as_deref().unwrap_or(&[]));
-                        let count = names.len() as i32;
-                        let layout = wifi::saved_layout(&names);
-                        match event.key {
-                            FlipperKey::Down | FlipperKey::Up if count > 0 => {
-                                list.selected = (list.selected + dir).rem_euclid(count);
-                                list.scroll = wifi::ensure_visible(
-                                    list.selected * flipper_ui::theme::metric::WIFI_ROW_PITCH,
-                                    flipper_ui::theme::metric::WIFI_ROW_H,
-                                    layout.inner_h,
-                                    wifi::saved_content_h(count),
-                                    list.scroll,
-                                );
-                                shell.wifi_page.dirty = true;
-                            }
-                            FlipperKey::Ok | FlipperKey::Run if count > 0 => {
-                                shell.press.row(FlipperKey::Ok, Instant::now() + shell.flash);
-                                shell.wifi_page.dirty = true;
-                            }
-                            _ if leaving => {
-                                next = Some(wifi::Modal::None);
-                                shell.wifi_page.dirty = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                    wifi::Modal::Details(d) => {
-                        let view = d.view();
-                        let layout = wifi::detail_layout(view.content_h);
-                        let act = view
-                            .rows
-                            .get(d.selected as usize)
-                            .map(|r| r.act)
-                            .unwrap_or(wifi::DetailAct::None);
-                        match event.key {
-                            FlipperKey::Down | FlipperKey::Up => {
-                                let reachable = wifi::selectable(&view.rows);
-                                let at = wifi::next_selectable(&reachable, d.selected, dir);
-                                if at >= 0 {
-                                    d.selected = at;
-                                    let row = &view.rows[at as usize];
-                                    d.scroll = wifi::ensure_visible(
-                                        row.y as i32,
-                                        row.h as i32,
-                                        layout.inner_h,
-                                        view.content_h,
-                                        d.scroll,
-                                    );
-                                }
-                                shell.wifi_page.dirty = true;
-                            }
-                            FlipperKey::Left | FlipperKey::Right
-                                if act == wifi::DetailAct::AutoJoin =>
-                            {
-                                d.set_autoconnect();
-                                shell.wifi_page.dirty = true;
-                            }
-                            FlipperKey::Ok | FlipperKey::Run => match act {
-                                // Held, not pressed: the reveal lasts as long as the
-                                // key is down, and since there is nothing for a
-                                // press to do the row does not flash either.
-                                wifi::DetailAct::Password => {
-                                    d.reveal = true;
-                                    shell.wifi_page.dirty = true;
-                                }
-                                wifi::DetailAct::None => {}
-                                _ if shell.wifi_page.op.is_none() => {
-                                    shell.press.row(FlipperKey::Ok, Instant::now() + shell.flash);
-                                    shell.wifi_page.dirty = true;
-                                }
-                                _ => {}
-                            },
-                            _ if leaving => {
-                                next = Some(wifi::Modal::None);
-                                shell.wifi_page.dirty = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if let Some(modal) = next {
-                    shell.wifi_page.modal = modal;
-                }
+            if shell.screen.get_screen() == Screen::Wifi && shell.wifi_key(event) == Key::Taken {
                 continue;
             }
 
-            // Back closes the dolphin's bubble on Basic.
             if shell.screen.get_screen() == Screen::Idle
-                && matches!(event.key, FlipperKey::Back | FlipperKey::Escape)
-                && shell.screen.get_idle_mascot()
+                && shell.idle_key(event, started) == Key::Taken
             {
-                let now = started.elapsed();
-                if shell.home.talk.close(now.as_millis() as u64, now.as_nanos() as u64 / 1000) {
-                    shell.screen.set_idle_talk(false);
-                    shell.screen.set_idle_mouth(false);
-                    shell.window.request_redraw();
-                    continue;
-                }
-            }
-
-            // The idle screen's interface cards, which can outnumber the room for
-            // them: a machine with several ports, a gadget and a VPN has more than
-            // fits, so the keys move the window. How many fit comes from the screen,
-            // which is where the geometry lives. Only the classic screen has them.
-            if shell.screen.get_screen() == Screen::Idle
-                && shell.screen.get_idle_classic()
-                && matches!(event.key, FlipperKey::Up | FlipperKey::Down)
-            {
-                let lines = flipper_ui::idle::idle_lines(&shell.home.idle.links);
-                let last =
-                    flipper_ui::idle::idle_scroll_max(&lines, shell.screen.get_links_h() as i32);
-                shell.home.link_scroll = match event.key {
-                    FlipperKey::Down => (shell.home.link_scroll + 1).min(last),
-                    _ => shell.home.link_scroll.saturating_sub(1),
-                };
-                shell
-                    .screen
-                    .set_link_offset(lines.get(shell.home.link_scroll).map_or(0.0, |l| l.y as f32));
-                shell.window.request_redraw();
                 continue;
             }
 
@@ -2806,282 +2564,30 @@ pub fn panel(
                 continue;
             }
 
-            // The app manager: two tabs on the soft keys, a list to walk, and the
-            // D-pad's Back to leave.
-            if shell.screen.get_screen() == Screen::Manager {
-                // A notice is a row but not a choice, so the Install tab counts only
-                // what is actually on offer.
-                let count = if shell.mgr.install {
-                    if shell.mgr.pickable {
-                        shell.mgr.offers.len() as i32
-                    } else {
-                        0
-                    }
-                } else {
-                    shell.app_list.apps.len() as i32
-                };
-                match event.key {
-                    FlipperKey::Down if count > 0 => {
-                        shell.mgr.selected = (shell.mgr.selected + 1).rem_euclid(count);
-                    }
-                    FlipperKey::Up if count > 0 => {
-                        shell.mgr.selected = (shell.mgr.selected - 1).rem_euclid(count);
-                    }
-                    // A tab acts at once and flashes its own key: nothing is being
-                    // opened, so there is no flash to wait out. Only from View:
-                    // the Install tab has no button on this slot.
-                    FlipperKey::Edit if !shell.mgr.install => {
-                        shell.mgr.install = true;
-                        shell.mgr.selected = 0;
-                        shell.mgr.scroll = 0;
-                        // Opening the tab is what asks the server, and opening it
-                        // again asks again: the catalogue is a file on a server and a
-                        // copy of it held from an earlier visit can name a download
-                        // that has since moved. A thread already running is left alone
-                        // rather than joined by a second one.
-                        if !matches!(shell.mgr.shop, Shop::Opening(_)) {
-                            let (tx, rx) = std::sync::mpsc::channel();
-                            std::thread::spawn(move || {
-                                let _ = tx.send(flipper_ui::catalogue::fetch_index());
-                            });
-                            shell.mgr.shop = Shop::Opening(rx);
-                            shell.mgr.offers = offer_notice("Looking for apps");
-                            shell.mgr.pickable = false;
-                        }
-                        shell.press.only(3, Instant::now() + shell.flash);
-                    }
-                    // The last slot acts on the selected row, and the bar names what
-                    // that is: Install asks about fetching it, View opens what is
-                    // known about it. Either way it is what Ok does, reached by the
-                    // key the button sits over.
-                    FlipperKey::Run if count > 0 => {
-                        shell.press.soft(FlipperKey::Run, 4, Instant::now() + shell.flash);
-                    }
-                    FlipperKey::Ok if count > 0 => {
-                        shell.press.row(FlipperKey::Ok, Instant::now() + shell.flash);
-                    }
-                    // Back out of Install to the list it was reached from, and out
-                    // of View to the menu. Without the first step the Install tab
-                    // would be somewhere you can only leave by leaving the manager.
-                    FlipperKey::Back if shell.mgr.install => {
-                        shell.mgr.install = false;
-                        shell.mgr.selected = 0;
-                        shell.mgr.scroll = 0;
-                        shell.press.only(0, Instant::now() + shell.flash);
-                    }
-                    FlipperKey::Back => {
-                        shell.menu_again();
-                        eprintln!("screen         menu");
-                    }
-                    _ => {}
-                }
-                if shell.screen.get_screen() == Screen::Manager {
-                    // Recounted: a tab key has just changed which list this is.
-                    let count = match (shell.mgr.install, shell.mgr.pickable) {
-                        (true, true) => shell.mgr.offers.len() as i32,
-                        (true, false) => 0,
-                        (false, _) => shell.app_list.apps.len() as i32,
-                    };
-                    let visible = flipper_ui::theme::count::LIST_VISIBLE_ROWS;
-                    shell.mgr.selected = shell.mgr.selected.min((count - 1).max(0));
-                    shell.mgr.scroll = shell.mgr.scroll.clamp(
-                        (shell.mgr.selected - visible + 1).max(0),
-                        shell.mgr.selected.min((count - visible).max(0)),
-                    );
-                    apply_manager(
-                        &shell.screen,
-                        &shell.app_list.apps,
-                        &shell.mgr.offers,
-                        shell.mgr.pickable,
-                        shell.mgr.install,
-                        shell.mgr.selected,
-                        shell.mgr.scroll,
-                    );
-                }
+            if shell.screen.get_screen() == Screen::Manager
+                && shell.manager_key(event) == Key::Taken
+            {
                 continue;
             }
 
-            // The manager's info page: Back leaves it, and the run key asks to remove
-            // the app, where the image did not put it there.
-            if shell.screen.get_screen() == Screen::ManagerInfo {
-                let removable = shell
-                    .mgr
-                    .info
-                    .and_then(|i| shell.app_list.apps.get(i))
-                    .is_some_and(|a| !a.shipped());
-                match event.key {
-                    FlipperKey::Back | FlipperKey::Escape => {
-                        shell.press.soft(FlipperKey::Escape, 0, Instant::now() + shell.flash);
-                    }
-                    // Starting the app is the info page's business now: the list
-                    // screen's slots are spoken for by the two tabs.
-                    FlipperKey::Edit => {
-                        shell.press.soft(FlipperKey::Edit, 3, Instant::now() + shell.flash);
-                    }
-                    FlipperKey::Run if removable => {
-                        shell.press.soft(FlipperKey::Run, 4, Instant::now() + shell.flash);
-                    }
-                    _ => {}
-                }
+            if shell.screen.get_screen() == Screen::ManagerInfo
+                && shell.manager_info_key(event) == Key::Taken
+            {
                 continue;
             }
 
-            // The app list, which is a browse: folders are entered and apps are
-            // started.
-            if shell.screen.get_screen() == Screen::Apps {
-                let rows = app_rows(&shell.app_list.apps, &shell.app_list.path);
-                let count = rows.len() as i32;
-                match event.key {
-                    FlipperKey::Down if count > 0 => {
-                        shell.app_list.selected = (shell.app_list.selected + 1).rem_euclid(count);
-                    }
-                    FlipperKey::Up if count > 0 => {
-                        shell.app_list.selected = (shell.app_list.selected - 1).rem_euclid(count);
-                    }
-                    // Flash the row first and act when the flash ends, which is
-                    // what a menu row does. Without it the only feedback was the
-                    // screen changing, so an app that opens a dialog instead
-                    // looked like it had ignored the key.
-                    FlipperKey::Ok | FlipperKey::Run if count > 0 => {
-                        shell.press.row(FlipperKey::Ok, Instant::now() + shell.flash);
-                    }
-                    // Out of a folder first, and out of the list only from the top:
-                    // Back is one step up whatever it is standing in.
-                    FlipperKey::Back | FlipperKey::Escape => {
-                        if shell.app_list.path.pop().is_some() {
-                            shell.app_list.selected = 0;
-                            shell.app_list.scroll = 0;
-                        } else {
-                            shell.screen.set_screen(Screen::Menu);
-                        }
-                    }
-                    _ => {}
-                }
-                let rows = app_rows(&shell.app_list.apps, &shell.app_list.path);
-                let visible = flipper_ui::theme::count::LIST_VISIBLE_ROWS;
-                shell.app_list.selected =
-                    shell.app_list.selected.min((rows.len() as i32 - 1).max(0));
-                shell.app_list.scroll = shell.app_list.scroll.clamp(
-                    (shell.app_list.selected - visible + 1).max(0),
-                    shell.app_list.selected.min((rows.len() as i32 - visible).max(0)),
-                );
-                apply_app_list(
-                    &shell.screen,
-                    &app_labels(&shell.app_list.apps, &rows, &shell.app_list.path),
-                    shell.app_list.selected,
-                    &EMPTY_BUTTONS,
-                    shell.app_list.scroll,
-                    &shell.app_list.path,
-                );
+            if shell.screen.get_screen() == Screen::Apps && shell.app_list_key(event) == Key::Taken
+            {
                 continue;
             }
 
-            if shell.screen.get_screen() == Screen::TextInput {
-                if let Some(input) = shell.keyboard.input.as_mut() {
-                    // The two labelled keys invert their own button. The action is
-                    // not deferred: this screen answers every key itself, so there
-                    // is nothing for the flash to hand back.
-                    match event.key {
-                        FlipperKey::Escape => shell.press.only(0, Instant::now() + shell.flash),
-                        FlipperKey::Run => shell.press.only(4, Instant::now() + shell.flash),
-                        _ => {}
-                    }
-                    let warning =
-                        kb_warning(&shell.keyboard.purpose, &shell.boot_screen, &input.text);
-                    // A passphrase of a length WPA takes is sent even under the
-                    // AP's last refusal, which typing clears: only the AP can say
-                    // it is wrong.
-                    let saveable = match &shell.keyboard.purpose {
-                        KbFor::Passphrase { .. } => {
-                            wifi::passphrase_warning(&input.text).is_empty()
-                        }
-                        KbFor::Profile(_) => warning.is_empty(),
-                        // Answered in a block of its own, before this one.
-                        #[cfg(feature = "wayland")]
-                        KbFor::App { .. } => true,
-                    };
-                    let typed = match input.key(event.key, saveable) {
-                        Some(flipper_ui::keyboard::Exit::Save(text)) => Some(Some(text)),
-                        Some(flipper_ui::keyboard::Exit::Cancel) => Some(None),
-                        None => None,
-                    };
-                    if let KbFor::Passphrase { error, .. } = &mut shell.keyboard.purpose {
-                        if !error.is_empty() {
-                            error.clear();
-                            shell.keyboard.dirty = true;
-                        }
-                    }
-                    match (typed, &shell.keyboard.purpose) {
-                        (None, _) => shell.keyboard.dirty = true,
-                        // A profile's rename, committed or abandoned: the menu is
-                        // told either way, since it is showing the name being
-                        // edited while this is up.
-                        (Some(text), KbFor::Profile(name)) => {
-                            if let Some(menu) = shell.boot_screen.menu.as_mut() {
-                                menu.renamed(name, text.as_deref());
-                                apply_boot(&shell.screen, menu);
-                            }
-                            shell.keyboard.input = None;
-                            shell.press.cancel();
-                            shell.screen.set_screen(Screen::Boot);
-                        }
-                        // A passphrase. Joining takes as long as it takes, so the
-                        // page comes back with the spinner over its list rather
-                        // than the keyboard sitting there under a wash.
-                        (Some(text), KbFor::Passphrase { ssid, .. }) => {
-                            if let Some(password) = text {
-                                let ssid = ssid.clone();
-                                let joining = ssid.clone();
-                                shell.wifi_page.op = Some((
-                                    wifi::Op::JoinKeyed(ssid),
-                                    wifi::spawn_op(move || {
-                                        flipper_ui::wifi::connect(&joining, &password)
-                                    }),
-                                ));
-                            }
-                            shell.keyboard.input = None;
-                            shell.press.cancel();
-                            shell.wifi_page.dirty = true;
-                            shell.screen.set_screen(Screen::Wifi);
-                        }
-                        #[cfg(feature = "wayland")]
-                        (Some(_), KbFor::App { .. }) => {}
-                    }
-                }
+            if shell.screen.get_screen() == Screen::TextInput
+                && shell.text_input_key(event) == Key::Taken
+            {
                 continue;
             }
 
-            if shell.screen.get_screen() == Screen::Boot {
-                let Some(menu) = shell.boot_screen.menu.as_mut() else { continue };
-                let outcome = menu.key(event);
-                // Push what the key changed. Only tick() did this before, which is
-                // every landing but no key at all: the cursor moved, the popup
-                // opened, and the panel went on showing the frame before it, which
-                // reads exactly like a screen ignoring its buttons.
-                if !matches!(outcome, flipper_ui::boot_menu::Outcome::Leave) {
-                    apply_boot(&shell.screen, menu);
-                }
-                match outcome {
-                    flipper_ui::boot_menu::Outcome::Stay => {}
-                    // Back out to the menu this was opened from. The selection there
-                    // is left as it was: this screen never moved it, so restoring the
-                    // stack's copy would put the cursor wherever the last drill-in
-                    // happened to store.
-                    flipper_ui::boot_menu::Outcome::Leave => {
-                        shell.close_boot();
-                        let menu = shell.nav.stack.last().unwrap().0;
-                        demo::apply_menu(&shell.screen, menu, &shell.net_now);
-                        shell.screen.set_screen(Screen::Menu);
-                    }
-                    // A rename needs a name, and the keyboard is this program's.
-                    flipper_ui::boot_menu::Outcome::Rename { name, label } => {
-                        shell.keyboard.input =
-                            Some(flipper_ui::keyboard::TextInput::new("Profile name", &label));
-                        shell.keyboard.purpose = KbFor::Profile(name);
-                        shell.keyboard.dirty = true;
-                        shell.screen.set_screen(Screen::TextInput);
-                    }
-                }
+            if shell.screen.get_screen() == Screen::Boot && shell.boot_key(event) == Key::Taken {
                 continue;
             }
 

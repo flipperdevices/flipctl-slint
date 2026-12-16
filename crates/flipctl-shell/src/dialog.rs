@@ -1,12 +1,22 @@
 //! Modals and the on-screen keyboard, and wrapping text to fit them.
 
 use crate::demo;
+#[cfg(feature = "device")]
+use crate::panel::Key;
+#[cfg(feature = "device")]
+use crate::screens::apply_boot;
 #[cfg(all(feature = "device", feature = "wayland"))]
 use crate::switcher::grey_image;
-#[cfg(all(feature = "device", feature = "wayland"))]
+#[cfg(feature = "device")]
+use crate::wifi;
+#[cfg(feature = "device")]
 use flipper_ui::ui::Screen;
+#[cfg(feature = "device")]
+use flipper_ui::FlipperKey;
 #[cfg(all(feature = "device", feature = "wayland"))]
 use flipper_ui::{PANEL_H, PANEL_W};
+#[cfg(feature = "device")]
+use std::time::Instant;
 
 /// Break one line of output into lines that fit the log body.
 ///
@@ -330,6 +340,76 @@ impl crate::panel::Shell {
             self.hosting.wl_fresh = true;
             self.window.request_redraw();
         }
+    }
+
+    pub(crate) fn text_input_key(&mut self, event: flipper_ui::KeyEvent) -> Key {
+        if let Some(input) = self.keyboard.input.as_mut() {
+            // The two labelled keys invert their own button. The action is
+            // not deferred: this screen answers every key itself, so there
+            // is nothing for the flash to hand back.
+            match event.key {
+                FlipperKey::Escape => self.press.only(0, Instant::now() + self.flash),
+                FlipperKey::Run => self.press.only(4, Instant::now() + self.flash),
+                _ => {}
+            }
+            let warning = kb_warning(&self.keyboard.purpose, &self.boot_screen, &input.text);
+            // A passphrase of a length WPA takes is sent even under the
+            // AP's last refusal, which typing clears: only the AP can say
+            // it is wrong.
+            let saveable = match &self.keyboard.purpose {
+                KbFor::Passphrase { .. } => wifi::passphrase_warning(&input.text).is_empty(),
+                KbFor::Profile(_) => warning.is_empty(),
+                // Answered in a block of its own, before this one.
+                #[cfg(feature = "wayland")]
+                KbFor::App { .. } => true,
+            };
+            let typed = match input.key(event.key, saveable) {
+                Some(flipper_ui::keyboard::Exit::Save(text)) => Some(Some(text)),
+                Some(flipper_ui::keyboard::Exit::Cancel) => Some(None),
+                None => None,
+            };
+            if let KbFor::Passphrase { error, .. } = &mut self.keyboard.purpose {
+                if !error.is_empty() {
+                    error.clear();
+                    self.keyboard.dirty = true;
+                }
+            }
+            match (typed, &self.keyboard.purpose) {
+                (None, _) => self.keyboard.dirty = true,
+                // A profile's rename, committed or abandoned: the menu is
+                // told either way, since it is showing the name being
+                // edited while this is up.
+                (Some(text), KbFor::Profile(name)) => {
+                    if let Some(menu) = self.boot_screen.menu.as_mut() {
+                        menu.renamed(name, text.as_deref());
+                        apply_boot(&self.screen, menu);
+                    }
+                    self.keyboard.input = None;
+                    self.press.cancel();
+                    self.screen.set_screen(Screen::Boot);
+                }
+                // A passphrase. Joining takes as long as it takes, so the
+                // page comes back with the spinner over its list rather
+                // than the keyboard sitting there under a wash.
+                (Some(text), KbFor::Passphrase { ssid, .. }) => {
+                    if let Some(password) = text {
+                        let ssid = ssid.clone();
+                        let joining = ssid.clone();
+                        self.wifi_page.op = Some((
+                            wifi::Op::JoinKeyed(ssid),
+                            wifi::spawn_op(move || flipper_ui::wifi::connect(&joining, &password)),
+                        ));
+                    }
+                    self.keyboard.input = None;
+                    self.press.cancel();
+                    self.wifi_page.dirty = true;
+                    self.screen.set_screen(Screen::Wifi);
+                }
+                #[cfg(feature = "wayland")]
+                (Some(_), KbFor::App { .. }) => {}
+            }
+        }
+        Key::Taken
     }
 }
 

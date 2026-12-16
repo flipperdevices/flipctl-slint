@@ -4,12 +4,14 @@ use crate::demo;
 #[cfg(feature = "device")]
 use crate::dialog::{dialog_wrap, Dialog, DialogAct};
 #[cfg(feature = "device")]
-use crate::panel::EMPTY_BUTTONS;
+use crate::panel::{Key, EMPTY_BUTTONS};
 #[cfg(feature = "device")]
 use crate::switcher::{front_card, open_screen, stash_front};
 #[cfg(feature = "device")]
 use flipper_ui::ui::Screen;
-#[cfg(all(feature = "device", feature = "wayland"))]
+#[cfg(feature = "device")]
+use flipper_ui::FlipperKey;
+#[cfg(feature = "device")]
 use std::time::Instant;
 
 /// One row of the app list.
@@ -678,5 +680,171 @@ impl crate::panel::Shell {
         } else {
             crate::panel::Opened::Refused
         }
+    }
+
+    /// The app manager: two tabs on the soft keys, a list to walk, and the
+    /// D-pad's Back to leave.
+    pub(crate) fn manager_key(&mut self, event: flipper_ui::KeyEvent) -> Key {
+        // A notice is a row but not a choice, so the Install tab counts only
+        // what is actually on offer.
+        let count = if self.mgr.install {
+            if self.mgr.pickable {
+                self.mgr.offers.len() as i32
+            } else {
+                0
+            }
+        } else {
+            self.app_list.apps.len() as i32
+        };
+        match event.key {
+            FlipperKey::Down if count > 0 => {
+                self.mgr.selected = (self.mgr.selected + 1).rem_euclid(count);
+            }
+            FlipperKey::Up if count > 0 => {
+                self.mgr.selected = (self.mgr.selected - 1).rem_euclid(count);
+            }
+            // A tab acts at once and flashes its own key: nothing is being
+            // opened, so there is no flash to wait out. Only from View:
+            // the Install tab has no button on this slot.
+            FlipperKey::Edit if !self.mgr.install => {
+                self.mgr.install = true;
+                self.mgr.selected = 0;
+                self.mgr.scroll = 0;
+                // Opening the tab is what asks the server, and opening it
+                // again asks again: the catalogue is a file on a server and a
+                // copy of it held from an earlier visit can name a download
+                // that has since moved. A thread already running is left alone
+                // rather than joined by a second one.
+                if !matches!(self.mgr.shop, Shop::Opening(_)) {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(flipper_ui::catalogue::fetch_index());
+                    });
+                    self.mgr.shop = Shop::Opening(rx);
+                    self.mgr.offers = offer_notice("Looking for apps");
+                    self.mgr.pickable = false;
+                }
+                self.press.only(3, Instant::now() + self.flash);
+            }
+            // The last slot acts on the selected row, and the bar names what
+            // that is: Install asks about fetching it, View opens what is
+            // known about it. Either way it is what Ok does, reached by the
+            // key the button sits over.
+            FlipperKey::Run if count > 0 => {
+                self.press.soft(FlipperKey::Run, 4, Instant::now() + self.flash);
+            }
+            FlipperKey::Ok if count > 0 => {
+                self.press.row(FlipperKey::Ok, Instant::now() + self.flash);
+            }
+            // Back out of Install to the list it was reached from, and out
+            // of View to the menu. Without the first step the Install tab
+            // would be somewhere you can only leave by leaving the manager.
+            FlipperKey::Back if self.mgr.install => {
+                self.mgr.install = false;
+                self.mgr.selected = 0;
+                self.mgr.scroll = 0;
+                self.press.only(0, Instant::now() + self.flash);
+            }
+            FlipperKey::Back => {
+                self.menu_again();
+                eprintln!("screen         menu");
+            }
+            _ => {}
+        }
+        if self.screen.get_screen() == Screen::Manager {
+            // Recounted: a tab key has just changed which list this is.
+            let count = match (self.mgr.install, self.mgr.pickable) {
+                (true, true) => self.mgr.offers.len() as i32,
+                (true, false) => 0,
+                (false, _) => self.app_list.apps.len() as i32,
+            };
+            let visible = flipper_ui::theme::count::LIST_VISIBLE_ROWS;
+            self.mgr.selected = self.mgr.selected.min((count - 1).max(0));
+            self.mgr.scroll = self.mgr.scroll.clamp(
+                (self.mgr.selected - visible + 1).max(0),
+                self.mgr.selected.min((count - visible).max(0)),
+            );
+            apply_manager(
+                &self.screen,
+                &self.app_list.apps,
+                &self.mgr.offers,
+                self.mgr.pickable,
+                self.mgr.install,
+                self.mgr.selected,
+                self.mgr.scroll,
+            );
+        }
+        Key::Taken
+    }
+
+    /// The manager's info page: Back leaves it, and the run key asks to remove
+    /// the app, where the image did not put it there.
+    pub(crate) fn manager_info_key(&mut self, event: flipper_ui::KeyEvent) -> Key {
+        let removable =
+            self.mgr.info.and_then(|i| self.app_list.apps.get(i)).is_some_and(|a| !a.shipped());
+        match event.key {
+            FlipperKey::Back | FlipperKey::Escape => {
+                self.press.soft(FlipperKey::Escape, 0, Instant::now() + self.flash);
+            }
+            // Starting the app is the info page's business now: the list
+            // screen's slots are spoken for by the two tabs.
+            FlipperKey::Edit => {
+                self.press.soft(FlipperKey::Edit, 3, Instant::now() + self.flash);
+            }
+            FlipperKey::Run if removable => {
+                self.press.soft(FlipperKey::Run, 4, Instant::now() + self.flash);
+            }
+            _ => {}
+        }
+        Key::Taken
+    }
+
+    /// The app list, which is a browse: folders are entered and apps are
+    /// started.
+    pub(crate) fn app_list_key(&mut self, event: flipper_ui::KeyEvent) -> Key {
+        let rows = app_rows(&self.app_list.apps, &self.app_list.path);
+        let count = rows.len() as i32;
+        match event.key {
+            FlipperKey::Down if count > 0 => {
+                self.app_list.selected = (self.app_list.selected + 1).rem_euclid(count);
+            }
+            FlipperKey::Up if count > 0 => {
+                self.app_list.selected = (self.app_list.selected - 1).rem_euclid(count);
+            }
+            // Flash the row first and act when the flash ends, which is
+            // what a menu row does. Without it the only feedback was the
+            // screen changing, so an app that opens a dialog instead
+            // looked like it had ignored the key.
+            FlipperKey::Ok | FlipperKey::Run if count > 0 => {
+                self.press.row(FlipperKey::Ok, Instant::now() + self.flash);
+            }
+            // Out of a folder first, and out of the list only from the top:
+            // Back is one step up whatever it is standing in.
+            FlipperKey::Back | FlipperKey::Escape => {
+                if self.app_list.path.pop().is_some() {
+                    self.app_list.selected = 0;
+                    self.app_list.scroll = 0;
+                } else {
+                    self.screen.set_screen(Screen::Menu);
+                }
+            }
+            _ => {}
+        }
+        let rows = app_rows(&self.app_list.apps, &self.app_list.path);
+        let visible = flipper_ui::theme::count::LIST_VISIBLE_ROWS;
+        self.app_list.selected = self.app_list.selected.min((rows.len() as i32 - 1).max(0));
+        self.app_list.scroll = self.app_list.scroll.clamp(
+            (self.app_list.selected - visible + 1).max(0),
+            self.app_list.selected.min((rows.len() as i32 - visible).max(0)),
+        );
+        apply_app_list(
+            &self.screen,
+            &app_labels(&self.app_list.apps, &rows, &self.app_list.path),
+            self.app_list.selected,
+            &EMPTY_BUTTONS,
+            self.app_list.scroll,
+            &self.app_list.path,
+        );
+        Key::Taken
     }
 }
