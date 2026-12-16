@@ -14,7 +14,7 @@
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::io;
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
@@ -147,6 +147,12 @@ impl WlSink {
     /// True once the compositor or the user has asked us to go away.
     pub fn closed(&self) -> bool {
         self.state.closed
+    }
+
+    /// The connection's descriptor, readable when the compositor has said something:
+    /// a key, among the rest, so a loop can sleep on it rather than on a timer.
+    pub fn fd(&self) -> RawFd {
+        self.conn.backend().poll_fd().as_raw_fd()
     }
 }
 

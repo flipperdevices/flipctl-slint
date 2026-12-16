@@ -35,6 +35,16 @@ impl PanelOut {
         }
     }
 
+    /// What keys arrive on, for the loop's wait to wake on, when they come with
+    /// the frames. The KMS path reads evdev itself.
+    fn key_fd(&self) -> Option<std::os::fd::RawFd> {
+        match self {
+            Self::Kms(_) => None,
+            #[cfg(feature = "wayland")]
+            Self::Wl(s) => Some(s.fd()),
+        }
+    }
+
     /// Keys, for the sink that also carries them. The KMS path reads evdev itself.
     fn poll_key(&mut self) -> Option<flipper_ui::KeyEvent> {
         match self {
@@ -162,19 +172,19 @@ pub(crate) struct Shell {
 /// its rows never inverted, and what looked like a flash was the menu's own,
 /// still running as the screen changed.
 #[cfg(all(feature = "device", feature = "slint"))]
-/// What paces one turn of the loop.
+/// What paces one turn of the loop: a sleep that a key ends early.
 ///
 /// Headless has no SPI transfer to wait on, so without this it spins a core
 /// rendering frames nobody asked for. The panel has no vblank either and its
-/// transfer already costs about 15ms, so a short sleep is enough to keep the loop
-/// off the input fds. A blocking poll(2) over EvdevSource::fds() is the next step,
-/// once there is a timer source to fold into it.
+/// transfer already costs about 15ms, so 8ms is enough to keep the loop off the
+/// CPU. `keys` are the descriptors a press arrives on, so a press is handled at
+/// once rather than when the sleep runs out.
 ///
 /// Called wherever a turn ends, not only at the tail: a turn that leaves early
 /// still has to be paced, and the one that did not was the front-app path.
-pub(crate) fn pace(bench: bool) {
+pub(crate) fn pace(bench: bool, keys: &[std::os::fd::RawFd]) {
     if !bench {
-        std::thread::sleep(std::time::Duration::from_millis(8));
+        flipper_ui::wake::wait(keys, Some(std::time::Duration::from_millis(8)));
     }
 }
 
@@ -740,6 +750,15 @@ pub fn panel(
                 pending_input.push(event);
             }
         }
+        // What a press arrives on, whichever this build reads: the buttons and the pad
+        // on their own, or the compositor's connection. The turn's wait ends on any.
+        let mut keys: Vec<std::os::fd::RawFd> = input
+            .iter()
+            .flat_map(EvdevSource::fds)
+            .map(|fd| std::os::fd::AsRawFd::as_raw_fd(&fd))
+            .collect();
+        keys.extend(shell.pad.as_ref().map(|p| std::os::fd::AsRawFd::as_raw_fd(&p.fd())));
+        keys.extend(shell.sink.as_ref().and_then(PanelOut::key_fd));
 
         // An app that has just started has no window yet, so the compositor cannot be
         // told which one is the app's until it draws. Asked every turn until it takes,
@@ -851,8 +870,14 @@ pub fn panel(
         // itself when it has no step left to go back.
         // Not while the USB-C question is up: it has the panel and the keys.
         #[cfg(feature = "wayland")]
-        if shell.front_app_tick(&mut pending_input, &mut pending_remote, keylog, asked_leave, bench)
-            == Turn::Next
+        if shell.front_app_tick(
+            &mut pending_input,
+            &mut pending_remote,
+            keylog,
+            asked_leave,
+            bench,
+            &keys,
+        ) == Turn::Next
         {
             continue;
         }
@@ -1402,7 +1427,7 @@ pub fn panel(
             }
         }
 
-        pace(bench);
+        pace(bench, &keys);
     }
 }
 

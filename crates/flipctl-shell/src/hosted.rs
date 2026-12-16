@@ -567,6 +567,7 @@ impl crate::panel::Shell {
         keylog: bool,
         asked_leave: Option<bool>,
         bench: bool,
+        keys: &[std::os::fd::RawFd],
     ) -> Turn {
         if let Some(front) = self.hosting.wl_front.clone().filter(|_| {
             self.usb.question.is_none() && !matches!(self.keyboard.purpose, KbFor::App { .. })
@@ -888,9 +889,9 @@ impl crate::panel::Shell {
                     .find(|a| Some(a.name.as_str()) == self.hosting.wl_front.as_deref())
                 {
                     let cap = if app.session.still() > 30 { 33 } else { 8 };
-                    app.session.wait_ready(Duration::from_millis(cap));
+                    app.session.wait_ready(Duration::from_millis(cap), keys);
                 } else {
-                    pace(bench);
+                    pace(bench, keys);
                 }
                 return Turn::Next;
             }
