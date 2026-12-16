@@ -4,7 +4,15 @@
 //! a screen starts polling and leaving it stops. The row builders mirror what the
 //! scenes draw, in the same order, restyled onto label/value rows.
 
+#[cfg(feature = "device")]
+use crate::panel::Key;
+#[cfg(feature = "device")]
+use flipper_ui::theme::timing;
+#[cfg(feature = "device")]
+use flipper_ui::FlipperKey;
 use std::time::Duration;
+#[cfg(feature = "device")]
+use std::time::Instant;
 
 use flipper_ui::boot;
 use flipper_ui::component;
@@ -2235,4 +2243,199 @@ pub(crate) struct Page {
     pub(crate) dirty: bool,
     pub(crate) applying: Applying,
     pub(crate) apply_rx: Option<std::sync::mpsc::Receiver<flipper_ui::update::Progress>>,
+}
+
+#[cfg(feature = "device")]
+impl crate::panel::Shell {
+    /// A detail screen owns its keys: up and down scroll, esc returns to
+    /// the menu that opened it, and Update's run key starts the update.
+    pub(crate) fn ethernet_key(&mut self, event: flipper_ui::KeyEvent) -> Key {
+        let Some(Live::Ethernet(w)) = self.detail_page.live.as_ref() else {
+            return Key::Passed;
+        };
+        let ifaces = w.get();
+        let count = ifaces.len() as i32;
+        // The dump owns every key while it is open, and scrolls a row at a
+        // time rather than a pixel: landing between rows would clip the
+        // text at both ends of the viewport.
+        if self.detail_page.eth_open {
+            let step = flipper_ui::theme::metric::ETH_MODAL_LINE_H as f32;
+            let max = (self.detail_page.eth_content_h
+                - (flipper_ui::theme::metric::ETH_MODAL_H
+                    - 2 * flipper_ui::theme::metric::ETH_MODAL_PAD_Y) as f32)
+                .max(0.0);
+            match event.key {
+                FlipperKey::Down => {
+                    self.detail_page.eth_scroll = (self.detail_page.eth_scroll + step).min(max);
+                    self.detail_page.dirty = true;
+                }
+                FlipperKey::Up => {
+                    self.detail_page.eth_scroll = (self.detail_page.eth_scroll - step).max(0.0);
+                    self.detail_page.dirty = true;
+                }
+                FlipperKey::Escape | FlipperKey::Back => {
+                    self.detail_page.eth_open = false;
+                    self.detail_page.eth_scroll = 0.0;
+                    self.detail_page.dirty = true;
+                }
+                _ => {}
+            }
+            return Key::Taken;
+        }
+        match event.key {
+            FlipperKey::Down if count > 0 => {
+                self.detail_page.eth_selected =
+                    (self.detail_page.eth_selected + 1).rem_euclid(count);
+                self.detail_page.dirty = true;
+            }
+            FlipperKey::Up if count > 0 => {
+                self.detail_page.eth_selected =
+                    (self.detail_page.eth_selected - 1).rem_euclid(count);
+                self.detail_page.dirty = true;
+            }
+            // Only a connected card opens: a disconnected one has nothing
+            // to show, which is also why its chevron is suppressed.
+            FlipperKey::Ok | FlipperKey::Run => {
+                if ifaces.get(self.detail_page.eth_selected as usize).is_some_and(|i| i.connected) {
+                    self.detail_page.eth_open = true;
+                    self.detail_page.eth_scroll = 0.0;
+                    self.detail_page.dirty = true;
+                }
+            }
+            FlipperKey::Escape | FlipperKey::Back => {
+                self.press.soft(FlipperKey::Escape, 0, Instant::now() + self.flash);
+            }
+            _ => {}
+        }
+        Key::Taken
+    }
+
+    /// A detail screen's keys: the modem's main page, Update's unlock taps, and the
+    /// rows of any page.
+    pub(crate) fn detail_key(&mut self, event: flipper_ui::KeyEvent) -> Key {
+        // The 5G Modem app's main page: a cursor over its four items, Ok to open
+        // or throw the one it is on, and its own soft keys. Its pages are rows on
+        // the detail screen and take the keys below like any other.
+        if let Some(Live::Modem(m)) =
+            self.detail_page.live.as_mut().filter(|l| l.modem_main().is_some())
+        {
+            let count = m.items().len();
+            let buttons = m.buttons();
+            match event.key {
+                FlipperKey::Down if count > 0 => {
+                    m.selected = (m.selected + 1) % count;
+                    self.detail_page.dirty = true;
+                }
+                FlipperKey::Up if count > 0 => {
+                    m.selected = (m.selected + count - 1) % count;
+                    self.detail_page.dirty = true;
+                }
+                FlipperKey::Ok if count > 0 => {
+                    self.press.row(FlipperKey::Ok, Instant::now() + self.flash)
+                }
+                FlipperKey::Escape | FlipperKey::Back => {
+                    self.press.soft(FlipperKey::Escape, 0, Instant::now() + self.flash)
+                }
+                FlipperKey::View if !buttons[1].is_empty() => {
+                    self.press.soft(FlipperKey::View, 1, Instant::now() + self.flash)
+                }
+                FlipperKey::Edit if !buttons[3].is_empty() => {
+                    self.press.soft(FlipperKey::Edit, 3, Instant::now() + self.flash)
+                }
+                _ => {}
+            }
+            return Key::Taken;
+        }
+
+        // Five PTT taps on Reinstall add the build server's dev builds.
+        if let Some(Live::Update(u)) =
+            self.detail_page.live.as_mut().filter(|_| !self.detail_page.qr)
+        {
+            if event.key != FlipperKey::Ptt {
+                u.reset_taps();
+            } else if event.down
+                && self.detail_page.applying == Applying::No
+                && u.ptt(Instant::now())
+            {
+                eprintln!("action         reinstall unlocked for build server builds");
+                self.detail_page.dirty = true;
+            }
+        }
+        if let Some(open) = self.detail_page.live.as_ref() {
+            // The code covers the page, so only the key that closes it does
+            // anything while it is up.
+            if self.detail_page.qr {
+                if matches!(event.key, FlipperKey::Escape | FlipperKey::Back) {
+                    self.press.soft(FlipperKey::Escape, 0, Instant::now() + self.flash);
+                }
+                return Key::Taken;
+            }
+            let total = open.rows(&self.detail_page.applying).len() as i32;
+            let max = (total - flipper_ui::theme::count::DETAIL_VISIBLE_ROWS).max(0);
+            if let Live::Profile(p) = open {
+                if event.key != FlipperKey::Ptt {
+                    p.reset_taps();
+                } else if event.down && p.ptt(Instant::now()) {
+                    eprintln!("action         profile update unlocked for --force");
+                    self.detail_page.dirty = true;
+                }
+            }
+            match event.key {
+                FlipperKey::Down => {
+                    self.detail_page.offset = (self.detail_page.offset + 1).min(max);
+                    self.detail_page.dirty = true;
+                }
+                FlipperKey::Up => {
+                    self.detail_page.offset = (self.detail_page.offset - 1).max(0);
+                    self.detail_page.dirty = true;
+                }
+                // A page's action row, while it is on screen: the SIM switch.
+                FlipperKey::Ok
+                    if open.selected_row() >= 0
+                        && self.detail_page.offset <= open.selected_row() =>
+                {
+                    self.press.row(FlipperKey::Ok, Instant::now() + self.flash);
+                }
+                FlipperKey::Run | FlipperKey::Ok
+                    if !open.buttons(&self.detail_page.applying, self.detail_page.offset)[4]
+                        .is_empty() =>
+                {
+                    self.press.soft(FlipperKey::Run, 4, Instant::now() + self.flash);
+                }
+                FlipperKey::Escape | FlipperKey::Back => {
+                    self.press.soft(FlipperKey::Escape, 0, Instant::now() + self.flash);
+                }
+                // An adjustable row, acted on here rather than after a flash:
+                // nothing is being opened, so the chevron blinks and the value
+                // moves at once, as the Wi-Fi page's toggle does. A detail
+                // screen has no cursor, so these reach the one row that takes
+                // them wherever they are pressed.
+                FlipperKey::View
+                    if !open.buttons(&self.detail_page.applying, self.detail_page.offset)[1]
+                        .is_empty() =>
+                {
+                    self.press.soft(FlipperKey::View, 1, Instant::now() + self.flash);
+                }
+                FlipperKey::Edit
+                    if !open.buttons(&self.detail_page.applying, self.detail_page.offset)[3]
+                        .is_empty() =>
+                {
+                    self.press.soft(FlipperKey::Edit, 3, Instant::now() + self.flash);
+                }
+                FlipperKey::Left | FlipperKey::Right => {
+                    let forward = event.key == FlipperKey::Right;
+                    if self.detail_page.live.as_mut().is_some_and(|l| l.step_version(forward)) {
+                        self.nav.arrow = Some((
+                            if forward { 2 } else { 1 },
+                            Instant::now() + Duration::from_millis(timing::CHEVRON_FLASH_MS as u64),
+                        ));
+                        self.detail_page.dirty = true;
+                    }
+                }
+                _ => {}
+            }
+            return Key::Taken;
+        }
+        Key::Passed
+    }
 }
