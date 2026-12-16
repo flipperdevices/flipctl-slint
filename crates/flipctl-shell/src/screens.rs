@@ -443,6 +443,29 @@ impl crate::panel::Shell {
         }
     }
 
+    /// The status bar, when its reading changed.
+    pub(crate) fn status_tick(&mut self, status: &mut flipper_ui::StatusSource) {
+        if let Some(now) = status.poll() {
+            #[cfg(feature = "wayland")]
+            {
+                // The bar an app wears over its own frame is drawn from the scene's own
+                // numbers, so it is worth lifting again once they have changed.
+                self.hosting.strip_for = None;
+            }
+            apply_status(&self.screen, now);
+            // The Ethernet row follows the bar: no watcher says when a cable goes in.
+            if std::ptr::eq(self.nav.stack.last().unwrap().0, &menu::NETWORK)
+                && self.screen.get_screen() == Screen::Menu
+            {
+                menu::apply_menu(&self.screen, &menu::NETWORK, &self.net_now);
+            }
+            eprintln!(
+                "status         battery {}% charging={} eth={:?} wifi={} modem={}",
+                now.battery, now.charging, now.ethernet, now.wifi_connected, now.modem_available
+            );
+        }
+    }
+
     /// The home screen, from wherever we are: what Back would drop on the way out of
     /// each screen, dropped at once, and the menu back to its top. Esc does this from
     /// our own screens, and an app does it with `POST /home` for an Esc it leaves.

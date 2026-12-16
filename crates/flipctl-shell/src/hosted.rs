@@ -525,4 +525,25 @@ impl crate::panel::Shell {
             }
         }
     }
+
+    /// A compositor that died, with every app it was hosting.
+    pub(crate) fn host_tick(&mut self) {
+        if self.hosting.host.as_mut().is_some_and(|h| !h.alive()) {
+            let lost: Vec<String> = self.hosting.wl_apps.iter().map(|a| a.name.clone()).collect();
+            eprintln!(
+                "host           the compositor died, taking {} with it",
+                if lost.is_empty() { "no apps".into() } else { lost.join(", ") }
+            );
+            for name in &lost {
+                self.deck.recents.close(name);
+            }
+            self.hosting.wl_apps.clear();
+            self.hosting.host = None;
+            if self.hosting.wl_front.is_some() {
+                self.hosting.wl_front = None;
+                self.screen.set_screen(self.deck.launched_from);
+                self.window.request_redraw();
+            }
+        }
+    }
 }

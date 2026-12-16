@@ -282,7 +282,7 @@ pub fn panel(
     use crate::dialog::{KbFor, Keyboard, Modal, UsbAsk};
     #[cfg(feature = "wayland")]
     use crate::hosted::{paint_status, portrait_status, Away, Hosting};
-    use crate::screens::{apply_idle, apply_status, BootScreen, Home};
+    use crate::screens::{apply_idle, BootScreen, Home};
     use crate::switcher::Deck;
     use crate::{detail, menu, wifi};
 
@@ -780,44 +780,11 @@ pub fn panel(
         // an app that borrows the status bar wears what this reads: polled below it,
         // the borrowed bar was lifted once at launch and then said the same thing for
         // as long as the app was in front.
-        if let Some(now) = status.poll() {
-            #[cfg(feature = "wayland")]
-            {
-                // The bar an app wears over its own frame is drawn from the scene's own
-                // numbers, so it is worth lifting again once they have changed.
-                shell.hosting.strip_for = None;
-            }
-            apply_status(&shell.screen, now);
-            // The Ethernet row follows the bar: no watcher says when a cable goes in.
-            if std::ptr::eq(shell.nav.stack.last().unwrap().0, &menu::NETWORK)
-                && shell.screen.get_screen() == Screen::Menu
-            {
-                menu::apply_menu(&shell.screen, &menu::NETWORK, &shell.net_now);
-            }
-            eprintln!(
-                "status         battery {}% charging={} eth={:?} wifi={} modem={}",
-                now.battery, now.charging, now.ethernet, now.wifi_connected, now.modem_available
-            );
-        }
+        shell.status_tick(&mut status);
+
         // The Desktop card follows the HDMI cable. Started while the card is up, kept
         // under the deck, dropped anywhere else.
-        match shell.screen.get_screen() {
-            Screen::Menu if shell.screen.get_menu_head_card() => {
-                let w = shell.home.hdmi_live.get_or_insert_with(|| {
-                    flipper_ui::watch::Watch::spawn(
-                        "watch-hdmi",
-                        Duration::from_secs(1),
-                        String::new(),
-                        menu::hdmi_info,
-                    )
-                });
-                if w.take_dirty() {
-                    shell.screen.set_menu_head_info(w.get().as_str().into());
-                }
-            }
-            Screen::Switcher => {}
-            _ => shell.home.hdmi_live = None,
-        }
+        shell.hdmi_tick();
 
         // The browser view's retry is machine work too: a port busy at startup frees
         // up on its own, and waiting for the panel to come back before noticing meant
@@ -850,23 +817,7 @@ pub fn panel(
         // app's problem but all of them at once. Said plainly rather than left as a
         // panel of dead cards, and the next launch starts a new one.
         #[cfg(feature = "wayland")]
-        if shell.hosting.host.as_mut().is_some_and(|h| !h.alive()) {
-            let lost: Vec<String> = shell.hosting.wl_apps.iter().map(|a| a.name.clone()).collect();
-            eprintln!(
-                "host           the compositor died, taking {} with it",
-                if lost.is_empty() { "no apps".into() } else { lost.join(", ") }
-            );
-            for name in &lost {
-                shell.deck.recents.close(name);
-            }
-            shell.hosting.wl_apps.clear();
-            shell.hosting.host = None;
-            if shell.hosting.wl_front.is_some() {
-                shell.hosting.wl_front = None;
-                shell.screen.set_screen(shell.deck.launched_from);
-                shell.window.request_redraw();
-            }
-        }
+        shell.host_tick();
 
         // The USB-C port, whoever owns the panel: a phone plugged in is news over
         // an app as much as over the menu.

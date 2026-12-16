@@ -1114,4 +1114,25 @@ impl crate::panel::Shell {
             self.nav.labels_shown = want_labels;
         }
     }
+
+    /// The Desktop card's HDMI line, while the card is up.
+    pub(crate) fn hdmi_tick(&mut self) {
+        match self.screen.get_screen() {
+            Screen::Menu if self.screen.get_menu_head_card() => {
+                let w = self.home.hdmi_live.get_or_insert_with(|| {
+                    flipper_ui::watch::Watch::spawn(
+                        "watch-hdmi",
+                        Duration::from_secs(1),
+                        String::new(),
+                        hdmi_info,
+                    )
+                });
+                if w.take_dirty() {
+                    self.screen.set_menu_head_info(w.get().as_str().into());
+                }
+            }
+            Screen::Switcher => {}
+            _ => self.home.hdmi_live = None,
+        }
+    }
 }
