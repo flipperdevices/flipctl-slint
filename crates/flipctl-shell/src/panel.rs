@@ -138,6 +138,10 @@ pub(crate) struct Shell {
     pub(crate) pad: Option<flipper_ui::evdev::TouchpadSource>,
     /// The vibration motor.
     pub(crate) buzz: Option<flipper_ui::haptic::Haptic>,
+    /// Where our frames go: the panel, or a surface on the compositor.
+    pub(crate) sink: Option<PanelOut>,
+    #[cfg(feature = "remote")]
+    pub(crate) web: crate::web::Web,
 }
 
 /// A press that is shown before it is acted on.
@@ -300,7 +304,7 @@ pub fn panel(
         .name("reap-old".into())
         .spawn(flipper_ui::boot::reap_old_backups);
 
-    let mut sink = if headless {
+    let sink = if headless {
         None
     } else if wayland {
         #[cfg(feature = "wayland")]
@@ -377,7 +381,7 @@ pub fn panel(
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| "crates/flipper-ui/assets/remote".into());
     #[cfg(feature = "remote")]
-    let mut web = match remote.clone() {
+    let web = match remote.clone() {
         Some(addr) => {
             let dir = assets_dir.clone();
             // A port that is already taken must not cost the panel. It happened
@@ -558,6 +562,16 @@ pub fn panel(
         drop_pending: false,
         pad,
         buzz,
+        sink,
+        #[cfg(feature = "remote")]
+        web: crate::web::Web {
+            view: web,
+            remote,
+            assets_dir,
+            peer,
+            rebind: Instant::now(),
+            app_frame_seen: Vec::new(),
+        },
     };
     shell.screen.show().expect("show");
     // The bench makes frames by walking the menu selection, so it has to be on the
@@ -586,18 +600,6 @@ pub fn panel(
         shell.app_list.apps.len(),
         shell.app_list.apps.iter().map(|a| &a.name).collect::<Vec<_>>()
     );
-
-    // The last frame a hosted app put on the glass, kept only while one owns the
-    // panel.
-    //
-    // A browser that connects is primed with the frame flipctl last drew for
-    // itself, which is right on any of our own screens and wrong under an app: our
-    // buffer still holds whatever was up before the app took over, so a viewer
-    // arriving after an app had gone quiet was shown the starting spinner and
-    // nothing after it. The app's own frames are not in that buffer, so they are
-    // kept here.
-    #[cfg(feature = "remote")]
-    let mut app_frame_seen: Vec<flipper_ui::pixel::Gray8> = Vec::new();
 
     // Animated icons advance while a row is selected. Driven here rather than by
     // Slint's animation-tick so the loop knows a repaint is due.
@@ -642,9 +644,6 @@ pub fn panel(
             std::thread::sleep(Duration::from_millis(8));
         }
     }
-
-    #[cfg(feature = "remote")]
-    let mut rebind = Instant::now();
 
     // Whether an app had the panel on the previous turn, so the turn it stops having
     // it can be committed in full.
@@ -692,7 +691,7 @@ pub fn panel(
         }
 
         #[cfg(feature = "remote")]
-        if let Some(view) = web.as_mut() {
+        if let Some(view) = shell.web.view.as_mut() {
             // A browser opening mid-idle needs the screen as it stands; nothing
             // has changed, so nothing would otherwise be sent.
             if view.take_new_viewer() {
@@ -700,12 +699,15 @@ pub fn panel(
                 // is the app's last frame; our own buffer holds the screen it
                 // covered, and sending that is how a viewer ended up watching a
                 // spinner over an app that had already started.
-                let showing: &[flipper_ui::pixel::Gray8] =
-                    if app_frame_seen.is_empty() { &shell.frame } else { &app_frame_seen };
+                let showing: &[flipper_ui::pixel::Gray8] = if shell.web.app_frame_seen.is_empty() {
+                    &shell.frame
+                } else {
+                    &shell.web.app_frame_seen
+                };
                 if !showing.is_empty() {
                     eprintln!(
                         "remote viewer  connected, sending the current {} frame",
-                        if app_frame_seen.is_empty() { "panel" } else { "app" }
+                        if shell.web.app_frame_seen.is_empty() { "panel" } else { "app" }
                     );
                     view.commit(
                         Frame::new(showing, PANEL_W, PANEL_H),
@@ -720,7 +722,7 @@ pub fn panel(
                 pending_remote.push(event);
             }
         }
-        if let Some(sink) = sink.as_mut() {
+        if let Some(sink) = shell.sink.as_mut() {
             while let Some(event) = sink.poll_key() {
                 pending_input.push(event);
             }
@@ -794,15 +796,18 @@ pub fn panel(
         // keys the compositor reserves for us, so keep trying rather than running on
         // half deaf.
         #[cfg(feature = "remote")]
-        if web.is_none() && remote.is_some() && rebind.elapsed() >= Duration::from_secs(5) {
-            rebind = Instant::now();
-            let addr = remote.clone().unwrap_or_default();
-            let dir = assets_dir.clone();
+        if shell.web.view.is_none()
+            && shell.web.remote.is_some()
+            && shell.web.rebind.elapsed() >= Duration::from_secs(5)
+        {
+            shell.web.rebind = Instant::now();
+            let addr = shell.web.remote.clone().unwrap_or_default();
+            let dir = shell.web.assets_dir.clone();
             if let Ok(view) =
-                flipper_ui::remote::RemoteView::bind_with_peer(&addr, dir, peer.clone())
+                flipper_ui::remote::RemoteView::bind_with_peer(&addr, dir, shell.web.peer.clone())
             {
                 eprintln!("remote view    http://{}/ (bound on retry)", view.addr());
-                web = Some(view);
+                shell.web.view = Some(view);
             }
         }
 
@@ -832,7 +837,7 @@ pub fn panel(
         // refuses to delete one of those, and it says when it has changed the
         // folder, so the list here is looked at again rather than going stale.
         #[cfg(feature = "remote")]
-        if let Some(view) = web.as_ref() {
+        if let Some(view) = shell.web.view.as_ref() {
             #[cfg(feature = "wayland")]
             view.set_running(shell.hosting.wl_apps.iter().map(|a| a.name.clone()).collect());
             #[cfg(not(feature = "wayland"))]
@@ -853,7 +858,7 @@ pub fn panel(
 
         // Debug Mode, from the System Update page.
         #[cfg(feature = "remote")]
-        if let Some(on) = web.as_ref().and_then(|view| view.take_debug()) {
+        if let Some(on) = shell.web.view.as_ref().and_then(|view| view.take_debug()) {
             if on != flipper_ui::settings::debug_mode() {
                 shell.set_debug(on);
                 shell.window.request_redraw();
@@ -866,7 +871,7 @@ pub fn panel(
         // missing packages are the same whoever pressed it.
         #[cfg(feature = "remote")]
         {
-            let from_page = web.as_ref().and_then(|view| view.take_launch());
+            let from_page = shell.web.view.as_ref().and_then(|view| view.take_launch());
             if let Some(key) = from_page {
                 match shell.app_list.apps.iter().position(|a| a.key == key) {
                     Some(at) => {
@@ -994,7 +999,7 @@ pub fn panel(
                     };
                     let put = Instant::now();
                     let all = flipper_ui::pixel::Rect::new(0, 0, PANEL_W, PANEL_H);
-                    if let Some(sink) = sink.as_mut() {
+                    if let Some(sink) = shell.sink.as_mut() {
                         if let Err(e) =
                             sink.commit(flipper_ui::Frame::new(ready, PANEL_W, PANEL_H), all)
                         {
@@ -1007,7 +1012,7 @@ pub fn panel(
                     // The browser view shows the panel, so it gets the same frame, and
                     // only while somebody is looking.
                     #[cfg(feature = "remote")]
-                    if let Some(view) = web.as_mut() {
+                    if let Some(view) = shell.web.view.as_mut() {
                         if view.viewers() > 0 {
                             let _ =
                                 view.commit(flipper_ui::Frame::new(ready, PANEL_W, PANEL_H), all);
@@ -1016,9 +1021,9 @@ pub fn panel(
                     // Kept for a viewer who has not connected yet. Only while the
                     // browser view is up at all, since it is a panel-sized copy.
                     #[cfg(feature = "remote")]
-                    if web.is_some() {
-                        app_frame_seen.clear();
-                        app_frame_seen.extend_from_slice(ready);
+                    if shell.web.view.is_some() {
+                        shell.web.app_frame_seen.clear();
+                        shell.web.app_frame_seen.extend_from_slice(ready);
                     }
                     shell.hosting.app_frames += 1;
                     shell.hosting.app_capture += captured;
@@ -1698,7 +1703,7 @@ pub fn panel(
         // at and a viewer arriving now wants our own buffer.
         #[cfg(feature = "remote")]
         if !app_owns_panel {
-            app_frame_seen.clear();
+            shell.web.app_frame_seen.clear();
         }
         if taking_back {
             shell.window.request_redraw();
@@ -1724,7 +1729,7 @@ pub fn panel(
         if let Some(damage) = damage {
             let commit_start = Instant::now();
             let composed = Frame::new(&shell.frame, PANEL_W, PANEL_H);
-            if let Some(sink) = sink.as_mut() {
+            if let Some(sink) = shell.sink.as_mut() {
                 if !app_owns_panel {
                     sink.commit(composed, damage)?;
                 }
@@ -1734,7 +1739,7 @@ pub fn panel(
                 tap.frame(shell.hosting.wl_front.as_deref(), &shell.frame, PANEL_W, PANEL_H);
             }
             #[cfg(feature = "remote")]
-            if let Some(view) = web.as_mut() {
+            if let Some(view) = shell.web.view.as_mut() {
                 if !app_owns_panel {
                     view.commit(composed, damage)?;
                 }
@@ -1767,7 +1772,7 @@ pub fn panel(
                 );
             }
             if frames == 2 {
-                match sink.as_ref() {
+                match shell.sink.as_ref() {
                     Some(sink) => {
                         eprintln!("flush path    {}", sink.flush_path());
                         eprintln!("fb format     {}", sink.format());
