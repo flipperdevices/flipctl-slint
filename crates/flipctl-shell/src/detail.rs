@@ -5,9 +5,15 @@
 //! scenes draw, in the same order, restyled onto label/value rows.
 
 #[cfg(feature = "device")]
+use crate::demo;
+#[cfg(feature = "device")]
+use crate::dialog::{Dialog, DialogAct};
+#[cfg(feature = "device")]
 use crate::panel::Key;
 #[cfg(feature = "device")]
 use flipper_ui::theme::timing;
+#[cfg(feature = "device")]
+use flipper_ui::ui::Screen;
 #[cfg(feature = "device")]
 use flipper_ui::FlipperKey;
 use std::time::Duration;
@@ -2437,5 +2443,250 @@ impl crate::panel::Shell {
             return Key::Taken;
         }
         Key::Passed
+    }
+
+    /// A press on the modem page, once it has flashed.
+    pub(crate) fn modem_act(&mut self, key: flipper_ui::FlipperKey) {
+        use flipper_ui::modem::{Page, What};
+        let (what, config, open) = match self.detail_page.live.as_ref() {
+            Some(Live::Modem(m)) => {
+                let items = m.items();
+                (items.get(m.selected).copied(), !items.is_empty(), true)
+            }
+            _ => (None, false, false),
+        };
+        let next = match (key, what) {
+            (FlipperKey::Escape, _) => None,
+            (FlipperKey::Ok | FlipperKey::View, Some(What::Sim)) => Some(Page::Sim),
+            (FlipperKey::View, Some(What::Radio)) => Some(Page::Device),
+            (FlipperKey::Ok, Some(What::Signal)) => Some(Page::Signal),
+            (FlipperKey::Ok, Some(What::Network)) => Some(Page::Network),
+            // Only with a modem on screen, as buttons() shows it.
+            (FlipperKey::Edit, _) if config => Some(Page::Config),
+            // The radio switch: the M.2 slot's rfkill line, where there is
+            // one. The screen follows from sysfs on the redraw.
+            (FlipperKey::Ok, Some(What::Radio)) => {
+                if let Some(Live::Modem(m)) = self.detail_page.live.as_ref() {
+                    if m.has_switch() {
+                        let block = !flipper_ui::modem_manager::m2_blocked();
+                        match flipper_ui::modem_manager::set_m2_blocked(block) {
+                            Ok(()) => {
+                                eprintln!(
+                                    "modem          radio {}",
+                                    if block { "off" } else { "on" }
+                                );
+                                // Back on, it searches for a network afresh.
+                                if let Some(dev) = (!block).then(|| m.physdev()).flatten() {
+                                    m.switched();
+                                    flipper_ui::modem_manager::reset_after(
+                                        &dev,
+                                        flipper_ui::modem_manager::RADIO_SETTLE,
+                                    );
+                                }
+                            }
+                            Err(e) => eprintln!("modem          radio switch: {e}"),
+                        }
+                        self.detail_page.dirty = true;
+                    }
+                }
+                Some(Page::Main)
+            }
+            _ => Some(Page::Main),
+        };
+        match next {
+            None => {
+                self.detail_page.live = None;
+                self.menu_again();
+            }
+            Some(Page::Main) => {}
+            Some(page) if open => {
+                if let Some(Live::Modem(m)) = self.detail_page.live.as_mut() {
+                    m.page = page;
+                }
+                self.detail_page.offset = 0;
+                let trail = demo::crumb(&self.nav.stack, &format!("5G Modem > {}", page.title()));
+                self.screen.set_breadcrumb(trail.as_str().into());
+                self.screen.set_screen(Screen::Detail);
+                self.detail_page.dirty = true;
+                eprintln!("modem          page {}", page.title());
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// A press on a detail or Ethernet page, once it has flashed.
+    pub(crate) fn detail_act(&mut self, key: flipper_ui::FlipperKey) {
+        match key {
+            // Not while a profile update runs: it cannot be stopped, and
+            // the screen is the only place its progress is shown.
+            FlipperKey::Escape if matches!(&self.detail_page.live, Some(Live::Profile(p)) if p.busy()) =>
+                {}
+            // Back to the menu that opened this screen. Dropping the
+            // watch stops its poller.
+            FlipperKey::Escape if self.detail_page.qr => {
+                self.detail_page.qr = false;
+                self.detail_page.dirty = true;
+            }
+            // The switch, the 5G Modem app's SIM page's first line: asks
+            // first, since the modem restarts and is gone for about a minute.
+            FlipperKey::Ok
+                if matches!(&self.detail_page.live, Some(Live::Modem(m))
+                    if m.page == flipper_ui::modem::Page::Sim && !m.switching()) =>
+            {
+                if let Some(card) = match &self.detail_page.live {
+                    Some(Live::Modem(m)) => m.card(),
+                    _ => None,
+                } {
+                    self.modal.dialog = Some(Dialog {
+                        lines: vec![
+                            format!("Switch to {}?", card.other().name()),
+                            "The modem restarts".into(),
+                        ],
+                        left: "Cancel",
+                        right: "Switch",
+                        act: DialogAct::SimSwitch,
+                    });
+                }
+            }
+            // A page of the 5G Modem app goes back to its main page.
+            FlipperKey::Escape
+                if matches!(&self.detail_page.live, Some(Live::Modem(m))
+                    if m.page != flipper_ui::modem::Page::Main) =>
+            {
+                if let Some(Live::Modem(m)) = self.detail_page.live.as_mut() {
+                    m.page = flipper_ui::modem::Page::Main;
+                }
+                let trail = demo::crumb(&self.nav.stack, demo::Detail::Modem.title());
+                self.screen.set_breadcrumb(trail.as_str().into());
+                self.screen.set_screen(Screen::Modem);
+                self.detail_page.dirty = true;
+            }
+            FlipperKey::Escape if self.detail_page.parked.is_some() => {
+                if let Some((system, offset)) = self.detail_page.parked.take() {
+                    self.detail_page.live = Some(system);
+                    self.detail_page.offset = offset;
+                }
+                let trail = demo::crumb(&self.nav.stack, demo::Detail::System.title());
+                self.screen.set_breadcrumb(trail.as_str().into());
+                self.detail_page.dirty = true;
+            }
+            FlipperKey::Escape => {
+                self.detail_page.live = None;
+                self.detail_page.eth_open = false;
+                self.detail_page.eth_scroll = 0.0;
+                self.menu_again();
+            }
+            FlipperKey::Edit
+                if matches!(self.detail_page.live, Some(Live::System(_) | Live::Revisions(_))) =>
+            {
+                self.detail_page.qr = true;
+                self.detail_page.dirty = true;
+            }
+            // Software Revisions, over System info, when there is a record
+            // to show: the key is blank otherwise.
+            FlipperKey::View
+                if !self.detail_page.qr
+                    && self.detail_page.live.as_ref().is_some_and(|l| {
+                        l.buttons(&self.detail_page.applying, self.detail_page.offset)[1]
+                            == "Revisions"
+                    }) =>
+            {
+                // The record System info already read, rather than
+                // asking for it again on this thread.
+                let install = match &self.detail_page.live {
+                    Some(Live::System(w)) => w.get().install,
+                    _ => Default::default(),
+                };
+                if let Some(system) = self.detail_page.live.take() {
+                    self.detail_page.parked = Some((system, self.detail_page.offset));
+                }
+                self.detail_page.live = Some(Live::Revisions(install));
+                self.detail_page.offset = 0;
+                let trail = demo::crumb(
+                    &self.nav.stack,
+                    &format!(
+                        "{} > {}",
+                        demo::Detail::System.title(),
+                        demo::Detail::Revisions.title()
+                    ),
+                );
+                self.screen.set_breadcrumb(trail.as_str().into());
+                self.detail_page.dirty = true;
+            }
+            FlipperKey::Run
+                if matches!(self.detail_page.live, Some(Live::System(_) | Live::Revisions(_))) =>
+            {
+                if let Some((at, _)) = self
+                    .detail_page
+                    .live
+                    .as_ref()
+                    .and_then(|l| l.next_stop(self.detail_page.offset))
+                {
+                    self.detail_page.offset = at;
+                    self.detail_page.dirty = true;
+                }
+            }
+            // Update, or once one has finished, Reboot into it.
+            FlipperKey::Run if matches!(self.detail_page.live, Some(Live::Profile(_))) => {
+                if let Some(Live::Profile(p)) = self.detail_page.live.as_ref() {
+                    if matches!(p.finished(), Some(flipper_ui::profile_update::Step::Done(_))) {
+                        eprintln!("action         reboot after profile update");
+                        flipper_ui::system::reboot();
+                    } else if p.forced() {
+                        if let Some(n) = p.chosen_number() {
+                            self.modal.dialog =
+                                Some(Dialog {
+                                    lines: std::iter::once(format!("Force update to build {n}?"))
+                                        .chain(p.modified().then(|| {
+                                            "Package and system changes are dropped".into()
+                                        }))
+                                        .collect(),
+                                    left: "Back",
+                                    right: "Update",
+                                    act: DialogAct::ForceUpdate,
+                                });
+                        }
+                    } else if p.start_update() {
+                        eprintln!("action         profile update starting");
+                        self.detail_page.dirty = true;
+                    }
+                }
+            }
+            // Rollback deletes the newer build, so it asks first.
+            FlipperKey::Edit
+                if self.detail_page.live.as_ref().is_some_and(|l| {
+                    l.buttons(&self.detail_page.applying, self.detail_page.offset)[3] == "Rollback"
+                }) =>
+            {
+                if let Some(kept) = match &self.detail_page.live {
+                    Some(Live::Profile(p)) => p.kept(),
+                    _ => None,
+                } {
+                    self.modal.dialog = Some(Dialog {
+                        lines: vec![
+                            format!("Go back to build {kept}?"),
+                            "The current profile version will be deleted".into(),
+                        ],
+                        left: "Back",
+                        right: "Rollback",
+                        act: DialogAct::Rollback,
+                    });
+                }
+            }
+            FlipperKey::Run => {
+                if let Some(rx) = self.detail_page.live.as_ref().and_then(|l| l.start_update()) {
+                    self.detail_page.applying = Applying::Fetching(0, 0);
+                    self.detail_page.apply_rx = Some(rx);
+                    eprintln!("action         update starting");
+                }
+            }
+            // The channel, on the soft key its label sits over.
+            FlipperKey::View => {
+                if self.detail_page.live.as_mut().is_some_and(|l| l.step_channel()) {
+                    self.detail_page.dirty = true;
+                }
+            }
+            _ => {}
+        }
     }
 }
