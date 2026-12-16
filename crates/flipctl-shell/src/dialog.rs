@@ -1,6 +1,10 @@
 //! Modals and the on-screen keyboard, and wrapping text to fit them.
 
+#[cfg(feature = "device")]
+use crate::apps::{apply_manager, offer_labels, Deps, Installing, Shop, Step};
 use crate::demo;
+#[cfg(feature = "device")]
+use crate::detail;
 #[cfg(feature = "device")]
 use crate::panel::Key;
 #[cfg(feature = "device")]
@@ -10,11 +14,15 @@ use crate::switcher::grey_image;
 #[cfg(feature = "device")]
 use crate::wifi;
 #[cfg(feature = "device")]
+use flipper_ui::theme::timing;
+#[cfg(feature = "device")]
 use flipper_ui::ui::Screen;
 #[cfg(feature = "device")]
 use flipper_ui::FlipperKey;
 #[cfg(all(feature = "device", feature = "wayland"))]
 use flipper_ui::{PANEL_H, PANEL_W};
+#[cfg(feature = "device")]
+use std::time::Duration;
 #[cfg(feature = "device")]
 use std::time::Instant;
 
@@ -511,6 +519,255 @@ impl crate::panel::Shell {
             _ => {}
         }
         Key::Taken
+    }
+
+    /// The answer to the USB-C power question, once its button has flashed.
+    pub(crate) fn usb_act(
+        &mut self,
+        slot: Option<usize>,
+        choice: flipper_ui::popup::Choice,
+        port: flipper_ui::usb_pd::Port,
+        charging: &flipper_ui::charging::Charging,
+    ) {
+        self.usb.dirty = true;
+        // The app underneath, if any, takes the panel back with its
+        // current frame rather than waiting for its next one.
+        #[cfg(feature = "wayland")]
+        {
+            self.hosting.wl_fresh = true;
+        }
+        if slot == Some(4) {
+            if let Some(pick) = flipper_ui::usb_power::pick(&port, choice.selected) {
+                eprintln!("usb power      {pick:?}");
+                let (tx, rx) = std::sync::mpsc::channel();
+                let charging = charging.handle();
+                std::thread::spawn(move || {
+                    // Past two PD requests, each of which may take 10s.
+                    let applied = if charging.pause(Duration::from_secs(25)) {
+                        flipper_ui::usb_pd::apply(&port, &pick)
+                    } else {
+                        Err("the charging policy did not hand the port back".into())
+                    };
+                    charging.resume();
+                    let _ = tx.send(applied);
+                });
+                self.usb.applying = Some(rx);
+            }
+        }
+    }
+
+    /// A dialog's button, once it has flashed.
+    pub(crate) fn dialog_act(&mut self, slot: Option<usize>, d: Dialog) {
+        if d.act == DialogAct::InstallDeps {
+            match (slot, self.deps_view.stage.take()) {
+                // Install: run it, streaming output to the log.
+                (Some(4), Some(Deps::Asking(idx, m))) => self.start_install(idx, m),
+                // Cancel, or a dialog with nothing behind it. The app
+                // never started, so its card goes: a card that leads
+                // back to a question nobody is asking any more is a
+                // dead end.
+                (_, stage) => {
+                    if let Some(idx) = stage.as_ref().map(|s| match s {
+                        Deps::Checking(i, _)
+                        | Deps::Asking(i, _)
+                        | Deps::Installing(i, ..)
+                        | Deps::Done(i, _) => *i,
+                    }) {
+                        if let Some(entry) = self.app_list.apps.get(idx as usize) {
+                            self.deck.recents.close(&entry.name);
+                        }
+                    }
+                    self.screen.set_screen(self.deck.launched_from);
+                }
+            }
+        } else if d.act == DialogAct::ForceUpdate {
+            if let Some(detail::Live::Profile(p)) =
+                self.detail_page.live.as_ref().filter(|_| slot == Some(4))
+            {
+                if p.start_update() {
+                    eprintln!("action         forced profile update starting");
+                    self.detail_page.dirty = true;
+                }
+            }
+        } else if d.act == DialogAct::SimSwitch {
+            // The selector first, then the restart that makes the modem
+            // read the card: it does not notice the swap by itself. The
+            // main page then says "Restarting modem" until it is back.
+            if let Some(detail::Live::Modem(m)) =
+                self.detail_page.live.as_mut().filter(|_| slot == Some(4))
+            {
+                if let Some(card) = m.card() {
+                    let switched = flipper_ui::simsel::set(card.other());
+                    m.forget_card();
+                    match switched {
+                        Ok(()) => {
+                            eprintln!("modem          sim {}", card.other().name());
+                            m.switched();
+                            if let Some(dev) = m.physdev() {
+                                flipper_ui::modem_manager::reset(&dev);
+                            }
+                            m.page = flipper_ui::modem::Page::Main;
+                            let trail = demo::crumb(&self.nav.stack, demo::Detail::Modem.title());
+                            self.screen.set_breadcrumb(trail.as_str().into());
+                            self.screen.set_screen(Screen::Modem);
+                        }
+                        Err(e) => eprintln!("modem          sim switch: {e}"),
+                    }
+                    self.detail_page.dirty = true;
+                }
+            }
+        } else if d.act == DialogAct::Rollback {
+            if let Some(detail::Live::Profile(p)) =
+                self.detail_page.live.as_ref().filter(|_| slot == Some(4))
+            {
+                if p.start_rollback() {
+                    eprintln!("action         profile rollback starting");
+                    self.detail_page.dirty = true;
+                }
+            }
+        } else if slot == Some(4) && d.act == DialogAct::ClearAirplane {
+            self.net.set_airplane(false);
+            flipper_ui::modem_manager::reset_all_after(flipper_ui::modem_manager::RADIO_SETTLE);
+            // menu.js proceeds to the action the dialog interrupted.
+            self.open_detail(demo::Detail::Modem);
+            if let Some(detail::Live::Modem(m)) = self.detail_page.live.as_ref() {
+                m.switched();
+            }
+        } else if let DialogAct::Install(idx) = d.act {
+            // Confirmed, or backed out of. The queue is the runtime first
+            // and the app second, so a script is never on the device
+            // ahead of the thing that starts it.
+            if let Some(offer) = match &self.mgr.shop {
+                Shop::Open(o) => o.get(idx),
+                _ => None,
+            }
+            .filter(|_| slot == Some(4))
+            {
+                use flipper_ui::catalogue::{needs, Needs};
+                let offers = match &self.mgr.shop {
+                    Shop::Open(offers) => offers.as_slice(),
+                    _ => &[],
+                };
+                let mut queue = Vec::new();
+                if let Needs::Runtime(runtime) = needs(offer, &self.app_list.apps, offers) {
+                    queue.push(runtime.clone());
+                }
+                queue.push(offer.clone());
+                let total: u64 = queue.iter().map(|q| q.size).sum();
+                let of = queue.len();
+                let first = queue[0].name.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let root = flipper_ui::app::root();
+                std::thread::spawn(move || {
+                    for (i, item) in queue.iter().enumerate() {
+                        let _ = tx.send(Step::Begin(item.name.clone(), i, of));
+                        let mut failed = None;
+                        flipper_ui::catalogue::install(item, &root, |p| {
+                            match p {
+                                flipper_ui::fetch::Progress::Fetching(so_far, all) => {
+                                    let _ = tx.send(Step::Fetching(so_far, all));
+                                }
+                                flipper_ui::fetch::Progress::Failed(e) => failed = Some(e),
+                                flipper_ui::fetch::Progress::Ready(_) => {}
+                            };
+                        });
+                        if let Some(e) = failed {
+                            let _ = tx.send(Step::Failed(e));
+                            return;
+                        }
+                    }
+                    let _ = tx.send(Step::Done);
+                });
+                eprintln!("apps           installing {first}");
+                self.mgr.installing =
+                    Some(Installing { name: first.clone(), at: 0, of, so_far: 0, total, rx });
+                // The same dialog frame carries the progress, so the
+                // question becomes the answer in place rather than
+                // closing and reopening under the person's hands.
+                self.modal.dialog = Some(Dialog {
+                    lines: vec![first, "starting".into()],
+                    left: "",
+                    right: "",
+                    act: DialogAct::None,
+                });
+            }
+        } else if let DialogAct::Uninstall(idx) = d.act {
+            // Confirmed, or backed out of: Back leaves the info page up.
+            if let Some(app) = self.app_list.apps.get(idx).cloned().filter(|_| slot == Some(4)) {
+                // A running app holds its files open and its window on the
+                // panel; removing it under itself is not what anyone meant.
+                #[cfg(feature = "wayland")]
+                let running = self.hosting.wl_apps.iter().any(|a| a.name == app.name);
+                #[cfg(not(feature = "wayland"))]
+                let running = false;
+                if running {
+                    self.modal.dialog = Some(Dialog {
+                        lines: vec![app.name.clone(), "is running: close it first".into()],
+                        left: "Back",
+                        right: "",
+                        act: DialogAct::None,
+                    });
+                } else {
+                    match app.uninstall() {
+                        Ok(()) => {
+                            eprintln!("apps           {} uninstalled", app.name);
+                            self.deck.recents.close(&app.name);
+                            self.app_list.apps =
+                                flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
+                            self.app_list.dirty = true;
+                            // The Install tab marks what is already here,
+                            // so removing something makes its rows wrong:
+                            // the app would still read as installed, with
+                            // no way offered to get it back.
+                            if let Shop::Open(offers) = &self.mgr.shop {
+                                self.mgr.offers = offer_labels(offers, &flipper_ui::app::roots());
+                            }
+                            self.mgr.info = None;
+                            self.mgr.selected =
+                                self.mgr.selected.min((self.app_list.apps.len() as i32 - 1).max(0));
+                            self.mgr.scroll = 0;
+                            apply_manager(
+                                &self.screen,
+                                &self.app_list.apps,
+                                &self.mgr.offers,
+                                self.mgr.pickable,
+                                self.mgr.install,
+                                self.mgr.selected,
+                                self.mgr.scroll,
+                            );
+                            self.screen.set_screen(Screen::Manager);
+                            // The list it returns to is one row shorter,
+                            // which is evidence but not an answer: the
+                            // dialog says which app went, then goes.
+                            let lines = vec![app.name.clone(), "uninstalled".into()];
+                            self.modal.notice = Some((
+                                lines.clone(),
+                                Instant::now() + Duration::from_millis(timing::NOTICE_MS as u64),
+                            ));
+                            self.modal.dialog = Some(Dialog {
+                                lines,
+                                left: "Back",
+                                right: "",
+                                act: DialogAct::None,
+                            });
+                        }
+                        Err(e) => {
+                            eprintln!("apps           {} kept: {e}", app.name);
+                            let words: Vec<String> =
+                                e.to_string().split(' ').map(str::to_string).collect();
+                            let mut lines = vec![app.name.clone()];
+                            lines.extend(dialog_wrap(&words));
+                            self.modal.dialog = Some(Dialog {
+                                lines,
+                                left: "Back",
+                                right: "",
+                                act: DialogAct::None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
