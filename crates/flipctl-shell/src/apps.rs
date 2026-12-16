@@ -6,13 +6,17 @@ use crate::dialog::{dialog_wrap, Dialog, DialogAct};
 #[cfg(all(feature = "device", feature = "wayland"))]
 use crate::hosted::{start_hosted, take_args};
 #[cfg(feature = "device")]
-use crate::panel::{Key, EMPTY_BUTTONS};
+use crate::panel::{Key, Turn, EMPTY_BUTTONS};
 #[cfg(feature = "device")]
 use crate::switcher::{front_card, open_screen, stash_front};
+#[cfg(feature = "device")]
+use flipper_ui::theme::timing;
 #[cfg(feature = "device")]
 use flipper_ui::ui::Screen;
 #[cfg(feature = "device")]
 use flipper_ui::FlipperKey;
+#[cfg(feature = "device")]
+use std::time::Duration;
 #[cfg(feature = "device")]
 use std::time::Instant;
 
@@ -980,5 +984,157 @@ impl crate::panel::Shell {
             Deps::Asking(..) => {}
         }
         Key::Passed
+    }
+
+    /// Ok on the Apps list, once it has flashed: into a folder, or start the app.
+    pub(crate) fn apps_act(&mut self) -> Turn {
+        let rows = app_rows(&self.app_list.apps, &self.app_list.path);
+        // A folder is walked into rather than started.
+        if let Some(AppRow::Folder(name, _)) = rows.get(self.app_list.selected as usize) {
+            self.app_list.path.push(name.clone());
+            self.app_list.selected = 0;
+            self.app_list.scroll = 0;
+            let rows = app_rows(&self.app_list.apps, &self.app_list.path);
+            apply_app_list(
+                &self.screen,
+                &app_labels(&self.app_list.apps, &rows, &self.app_list.path),
+                self.app_list.selected,
+                &EMPTY_BUTTONS,
+                self.app_list.scroll,
+                &self.app_list.path,
+            );
+            return Turn::Next;
+        }
+        // Check what it needs before starting it. An app whose
+        // packages are missing would otherwise die on import with its
+        // traceback in the journal and nothing on screen.
+        let at = match rows.get(self.app_list.selected as usize) {
+            Some(AppRow::App(at)) => *at as i32,
+            _ => -1,
+        };
+        // Its install is already running and its log was put aside: this row
+        // is how the user asks for it back. Checking again would start a
+        // second check for work already in flight and throw away the log of
+        // the first, which is what left a hidden build with no way back to it.
+        if self.deps_view.stage.is_some()
+            && self.deps_view.detached
+            && self.app_list.apps.get(at as usize).map(|a| a.name.as_str()) == self.pending_app()
+        {
+            self.deps_view.detached = false;
+            eprintln!("app            back to the install log");
+            return Turn::Next;
+        }
+        let _ = self.begin_app(at);
+        Turn::Carry
+    }
+
+    /// Ok or Run on the Install tab, once it has flashed: what installing would take.
+    pub(crate) fn shop_act(&mut self) {
+        // The Install tab: what it costs and what it drags along, asked
+        // before a byte is fetched rather than reported afterwards.
+        use flipper_ui::app::human_size;
+        use flipper_ui::catalogue::{needs, Needs};
+        let offers = match &self.mgr.shop {
+            Shop::Open(offers) => offers.as_slice(),
+            _ => &[],
+        };
+        if let Some(offer) = offers.get(self.mgr.selected as usize) {
+            let roots = flipper_ui::app::roots();
+            self.modal.dialog = Some(if offer.present(&roots) {
+                // Nothing to ask, so it goes by itself like the others.
+                let lines = vec![offer.name.clone(), "is already installed".into()];
+                self.modal.notice = Some((
+                    lines.clone(),
+                    Instant::now() + Duration::from_millis(timing::NOTICE_MS as u64),
+                ));
+                Dialog { lines, left: "Back", right: "", act: DialogAct::None }
+            } else {
+                match needs(offer, &self.app_list.apps, offers) {
+                    Needs::Nothing => Dialog {
+                        lines: vec![offer.name.clone(), human_size(offer.size)],
+                        left: "Back",
+                        right: "Install",
+                        act: DialogAct::Install(self.mgr.selected as usize),
+                    },
+                    Needs::Runtime(runtime) => Dialog {
+                        lines: vec![
+                            offer.name.clone(),
+                            format!("needs {}", runtime.name),
+                            human_size(offer.size + runtime.size),
+                        ],
+                        left: "Back",
+                        right: "Install",
+                        act: DialogAct::Install(self.mgr.selected as usize),
+                    },
+                    Needs::Unavailable(runtime) => Dialog {
+                        lines: vec![
+                            offer.name.clone(),
+                            format!("needs the {runtime} runtime"),
+                            "which is not on offer".into(),
+                        ],
+                        left: "Back",
+                        right: "",
+                        act: DialogAct::None,
+                    },
+                }
+            });
+        }
+    }
+
+    /// Ok or Run on an installed app, once it has flashed: its info page.
+    pub(crate) fn manager_act(&mut self) {
+        if let Some(app) = self.app_list.apps.get(self.mgr.selected as usize) {
+            self.mgr.info = Some(self.mgr.selected as usize);
+            let rows = manager_info_rows(app);
+            self.screen.set_detail_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+            self.screen.set_detail_offset(0);
+            self.screen.set_detail_at_start(false);
+            self.screen.set_detail_at_end(false);
+            let remove = if app.shipped() { "" } else { "Uninstall" };
+            self.screen.set_detail_buttons(demo::labels(&["", "", "", "Run", remove]));
+            self.screen.set_breadcrumb(manager_info_trail(app).as_str().into());
+            self.screen.set_screen(Screen::ManagerInfo);
+            eprintln!("screen         app manager: {}", app.name);
+        }
+    }
+
+    /// A press on an app's info page, once it has flashed.
+    pub(crate) fn manager_info_act(&mut self, key: FlipperKey) {
+        match key {
+            FlipperKey::Edit => {
+                if let Some(at) = self.mgr.info {
+                    let _ = self.begin_app(at as i32);
+                }
+            }
+            FlipperKey::Escape => {
+                self.mgr.info = None;
+                apply_manager(
+                    &self.screen,
+                    &self.app_list.apps,
+                    &self.mgr.offers,
+                    self.mgr.pickable,
+                    self.mgr.install,
+                    self.mgr.selected,
+                    self.mgr.scroll,
+                );
+                self.screen.set_screen(Screen::Manager);
+            }
+            FlipperKey::Run => {
+                if let Some((at, app)) = self
+                    .mgr
+                    .info
+                    .and_then(|i| self.app_list.apps.get(i).map(|a| (i, a)))
+                    .filter(|(_, a)| !a.shipped())
+                {
+                    self.modal.dialog = Some(Dialog {
+                        lines: vec![app.name.clone(), "will be removed".into()],
+                        left: "Back",
+                        right: "Uninstall",
+                        act: DialogAct::Uninstall(at),
+                    });
+                }
+            }
+            _ => {}
+        }
     }
 }

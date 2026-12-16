@@ -86,6 +86,16 @@ pub(crate) enum Key {
     Passed,
 }
 
+/// What a press's action leaves of the turn it ran in.
+#[cfg(all(feature = "device", feature = "slint"))]
+#[derive(PartialEq, Eq)]
+pub(crate) enum Turn {
+    /// The rest of the turn, frame included.
+    Carry,
+    /// Straight to the next turn, drawing nothing.
+    Next,
+}
+
 /// Everything the loop knows about what is on the panel and what it is doing.
 #[cfg(all(feature = "device", feature = "slint"))]
 pub(crate) struct Shell {
@@ -263,9 +273,8 @@ pub fn panel(
     use slint::ComponentHandle;
 
     use crate::apps::{
-        app_labels, app_rows, apply_app_list, apply_manager, manager_info_rows, manager_info_trail,
-        offer_labels, offer_notice, AppList, AppRow, Deps, DepsView, Manager, Shop, Step,
-        MANAGER_TITLE,
+        app_labels, app_rows, apply_app_list, apply_manager, offer_labels, offer_notice, AppList,
+        Deps, DepsView, Manager, Shop, Step, MANAGER_TITLE,
     };
     use crate::dialog::{
         apply_choice, apply_text_input, dialog_wrap, kb_warning, wrap_log, Dialog, DialogAct,
@@ -2045,152 +2054,20 @@ pub fn panel(
                 } else if matches!(shell.screen.get_screen(), Screen::Detail | Screen::Ethernet) {
                     shell.detail_act(key);
                 } else if key == FlipperKey::Ok && shell.screen.get_screen() == Screen::Apps {
-                    let rows = app_rows(&shell.app_list.apps, &shell.app_list.path);
-                    // A folder is walked into rather than started.
-                    if let Some(AppRow::Folder(name, _)) =
-                        rows.get(shell.app_list.selected as usize)
-                    {
-                        shell.app_list.path.push(name.clone());
-                        shell.app_list.selected = 0;
-                        shell.app_list.scroll = 0;
-                        let rows = app_rows(&shell.app_list.apps, &shell.app_list.path);
-                        apply_app_list(
-                            &shell.screen,
-                            &app_labels(&shell.app_list.apps, &rows, &shell.app_list.path),
-                            shell.app_list.selected,
-                            &EMPTY_BUTTONS,
-                            shell.app_list.scroll,
-                            &shell.app_list.path,
-                        );
+                    if shell.apps_act() == Turn::Next {
                         continue;
                     }
-                    // Check what it needs before starting it. An app whose
-                    // packages are missing would otherwise die on import with its
-                    // traceback in the journal and nothing on screen.
-                    let at = match rows.get(shell.app_list.selected as usize) {
-                        Some(AppRow::App(at)) => *at as i32,
-                        _ => -1,
-                    };
-                    // Its install is already running and its log was put aside: this row
-                    // is how the user asks for it back. Checking again would start a
-                    // second check for work already in flight and throw away the log of
-                    // the first, which is what left a hidden build with no way back to it.
-                    if shell.deps_view.stage.is_some()
-                        && shell.deps_view.detached
-                        && shell.app_list.apps.get(at as usize).map(|a| a.name.as_str())
-                            == shell.pending_app()
-                    {
-                        shell.deps_view.detached = false;
-                        eprintln!("app            back to the install log");
-                        continue;
-                    }
-                    let _ = shell.begin_app(at);
                 } else if (key == FlipperKey::Ok || key == FlipperKey::Run)
                     && shell.screen.get_screen() == Screen::Manager
                     && shell.mgr.install
                 {
-                    // The Install tab: what it costs and what it drags along, asked
-                    // before a byte is fetched rather than reported afterwards.
-                    use flipper_ui::app::human_size;
-                    use flipper_ui::catalogue::{needs, Needs};
-                    let offers = match &shell.mgr.shop {
-                        Shop::Open(offers) => offers.as_slice(),
-                        _ => &[],
-                    };
-                    if let Some(offer) = offers.get(shell.mgr.selected as usize) {
-                        let roots = flipper_ui::app::roots();
-                        shell.modal.dialog = Some(if offer.present(&roots) {
-                            // Nothing to ask, so it goes by itself like the others.
-                            let lines = vec![offer.name.clone(), "is already installed".into()];
-                            shell.modal.notice = Some((
-                                lines.clone(),
-                                Instant::now() + Duration::from_millis(timing::NOTICE_MS as u64),
-                            ));
-                            Dialog { lines, left: "Back", right: "", act: DialogAct::None }
-                        } else {
-                            match needs(offer, &shell.app_list.apps, offers) {
-                                Needs::Nothing => Dialog {
-                                    lines: vec![offer.name.clone(), human_size(offer.size)],
-                                    left: "Back",
-                                    right: "Install",
-                                    act: DialogAct::Install(shell.mgr.selected as usize),
-                                },
-                                Needs::Runtime(runtime) => Dialog {
-                                    lines: vec![
-                                        offer.name.clone(),
-                                        format!("needs {}", runtime.name),
-                                        human_size(offer.size + runtime.size),
-                                    ],
-                                    left: "Back",
-                                    right: "Install",
-                                    act: DialogAct::Install(shell.mgr.selected as usize),
-                                },
-                                Needs::Unavailable(runtime) => Dialog {
-                                    lines: vec![
-                                        offer.name.clone(),
-                                        format!("needs the {runtime} runtime"),
-                                        "which is not on offer".into(),
-                                    ],
-                                    left: "Back",
-                                    right: "",
-                                    act: DialogAct::None,
-                                },
-                            }
-                        });
-                    }
+                    shell.shop_act();
                 } else if (key == FlipperKey::Ok || key == FlipperKey::Run)
                     && shell.screen.get_screen() == Screen::Manager
                 {
-                    if let Some(app) = shell.app_list.apps.get(shell.mgr.selected as usize) {
-                        shell.mgr.info = Some(shell.mgr.selected as usize);
-                        let rows = manager_info_rows(app);
-                        shell
-                            .screen
-                            .set_detail_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
-                        shell.screen.set_detail_offset(0);
-                        shell.screen.set_detail_at_start(false);
-                        shell.screen.set_detail_at_end(false);
-                        let remove = if app.shipped() { "" } else { "Uninstall" };
-                        shell.screen.set_detail_buttons(demo::labels(&["", "", "", "Run", remove]));
-                        shell.screen.set_breadcrumb(manager_info_trail(app).as_str().into());
-                        shell.screen.set_screen(Screen::ManagerInfo);
-                        eprintln!("screen         app manager: {}", app.name);
-                    }
-                } else if key == FlipperKey::Edit
-                    && shell.screen.get_screen() == Screen::ManagerInfo
-                {
-                    if let Some(at) = shell.mgr.info {
-                        let _ = shell.begin_app(at as i32);
-                    }
-                } else if key == FlipperKey::Escape
-                    && shell.screen.get_screen() == Screen::ManagerInfo
-                {
-                    shell.mgr.info = None;
-                    apply_manager(
-                        &shell.screen,
-                        &shell.app_list.apps,
-                        &shell.mgr.offers,
-                        shell.mgr.pickable,
-                        shell.mgr.install,
-                        shell.mgr.selected,
-                        shell.mgr.scroll,
-                    );
-                    shell.screen.set_screen(Screen::Manager);
-                } else if key == FlipperKey::Run && shell.screen.get_screen() == Screen::ManagerInfo
-                {
-                    if let Some((at, app)) = shell
-                        .mgr
-                        .info
-                        .and_then(|i| shell.app_list.apps.get(i).map(|a| (i, a)))
-                        .filter(|(_, a)| !a.shipped())
-                    {
-                        shell.modal.dialog = Some(Dialog {
-                            lines: vec![app.name.clone(), "will be removed".into()],
-                            left: "Back",
-                            right: "Uninstall",
-                            act: DialogAct::Uninstall(at),
-                        });
-                    }
+                    shell.manager_act();
+                } else if shell.screen.get_screen() == Screen::ManagerInfo {
+                    shell.manager_info_act(key);
                 } else if key == FlipperKey::Ok && shell.screen.get_screen() == Screen::Idle {
                     shell.screen.set_screen(Screen::Menu);
                     eprintln!("screen         menu");
