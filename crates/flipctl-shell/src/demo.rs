@@ -5,8 +5,14 @@ use crate::detail;
 use flipper_ui::leds::Group;
 use flipper_ui::net_leds::Param;
 #[cfg(feature = "device")]
+use flipper_ui::theme::timing;
+#[cfg(feature = "device")]
 use flipper_ui::ui::Screen;
 use flipper_ui::ui::{ListItem, Root};
+#[cfg(feature = "device")]
+use flipper_ui::FlipperKey;
+#[cfg(feature = "device")]
+use std::time::{Duration, Instant};
 
 pub fn labels(list: &[&str]) -> slint::ModelRc<slint::SharedString> {
     slint::ModelRc::new(slint::VecModel::from(
@@ -718,6 +724,119 @@ impl crate::panel::Shell {
                     );
                 }
             }
+        }
+    }
+
+    /// The menu's keys, and the soft keys of whatever screen is left: the last
+    /// stop for a key nothing above took.
+    pub(crate) fn menu_key(
+        &mut self,
+        event: flipper_ui::KeyEvent,
+        on_menu_now: bool,
+        slot: Option<usize>,
+        labelled_soft: bool,
+    ) {
+        let visible = rows(self.nav.stack.last().unwrap().0);
+        let rows = visible.len() as i32;
+        let Some(row) = visible.get(self.nav.selected as usize).copied() else {
+            return;
+        };
+        let is_toggle = matches!(row.act, Act::Airplane | Act::DebugMode);
+        let led = match row.act {
+            Act::Led(group) => Some(group),
+            _ => None,
+        };
+        let anim = match row.act {
+            Act::Anim(p) => Some(p),
+            _ => None,
+        };
+
+        match (on_menu_now, event.key) {
+            // Back leaves the menu rather than the program: the menu is not
+            // the root screen any more. Inside a submenu it pops one level,
+            // which is what SubMenuScene returns 'pop' for.
+            //
+            // No panel key quits. This runs as a service, so a button that
+            // kills the UI is a footgun: `esc` used to exit, which meant one
+            // press of the leftmost soft key took the whole screen down.
+            // systemctl stop, or --frames, ends it instead.
+            (true, FlipperKey::Back) | (true, FlipperKey::Escape) => {
+                if self.nav.stack.len() > 1 {
+                    self.nav.stack.pop();
+                    let (menu, sel, scr) = *self.nav.stack.last().unwrap();
+                    self.nav.selected = sel;
+                    self.nav.scroll = scr;
+                    apply_menu(&self.screen, menu, &self.net_now);
+                    eprintln!(
+                        "menu           back to {}",
+                        if menu.title.is_empty() { "main" } else { menu.title }
+                    );
+                } else {
+                    self.screen.set_screen(Screen::Idle);
+                    eprintln!("screen         idle");
+                }
+            }
+            (true, FlipperKey::Down) => {
+                self.nav.selected = (self.nav.selected + 1).rem_euclid(rows)
+            }
+            (true, FlipperKey::Up) => self.nav.selected = (self.nav.selected - 1).rem_euclid(rows),
+            // Left and right adjust a toggle row and are ignored elsewhere.
+            // The chevron flashes rather than the whole row: nothing is being
+            // opened, so the selector must not fill.
+            (true, FlipperKey::Left) | (true, FlipperKey::Right) if is_toggle => {
+                self.toggle(row);
+                self.nav.arrow = Some((
+                    if event.key == FlipperKey::Left { 1 } else { 2 },
+                    Instant::now() + Duration::from_millis(timing::CHEVRON_FLASH_MS as u64),
+                ));
+            }
+            // An LED group steps through leds::STEPS. The chevron flashes only when the
+            // value moved: at an end that chevron is not drawn.
+            (true, FlipperKey::Left) | (true, FlipperKey::Right) if led.is_some() => {
+                let group = led.unwrap();
+                let up = event.key == FlipperKey::Right;
+                if let Some(now) = flipper_ui::leds::read(group) {
+                    let next = flipper_ui::leds::step(now, up);
+                    if next != now {
+                        flipper_ui::leds::set(group, next);
+                        self.nav.arrow = Some((
+                            if up { 2 } else { 1 },
+                            Instant::now() + Duration::from_millis(timing::CHEVRON_FLASH_MS as u64),
+                        ));
+                        apply_menu(&self.screen, self.nav.stack.last().unwrap().0, &self.net_now);
+                    }
+                }
+            }
+            (true, FlipperKey::Ok) | (true, FlipperKey::Run) if led.is_some() => {}
+            (true, FlipperKey::Left) | (true, FlipperKey::Right) if anim.is_some() => {
+                let up = event.key == FlipperKey::Right;
+                if flipper_ui::net_leds::step(anim.unwrap(), up) {
+                    self.nav.arrow = Some((
+                        if up { 2 } else { 1 },
+                        Instant::now() + Duration::from_millis(timing::CHEVRON_FLASH_MS as u64),
+                    ));
+                    apply_menu(&self.screen, self.nav.stack.last().unwrap().0, &self.net_now);
+                }
+            }
+            (true, FlipperKey::Ok) if anim.is_some() => {}
+            (true, FlipperKey::Run) if anim.is_some() => {
+                self.press.soft(FlipperKey::Run, 4, Instant::now() + self.flash)
+            }
+            // A toggle flips on ok too, with no press flash and no scene
+            // change, matching the onToggle branch in submenu.js.
+            (true, FlipperKey::Ok) | (true, FlipperKey::Run) if is_toggle => self.toggle(row),
+            (true, FlipperKey::Ok) | (true, FlipperKey::Run) => {
+                // The 30ms flash comes first and the row acts when it ends,
+                // so the inverted row is always drawn at least once.
+                self.press.row(FlipperKey::Ok, Instant::now() + self.flash);
+            }
+            (_, FlipperKey::Ok) => self.press.row(FlipperKey::Ok, Instant::now() + self.flash),
+            // A labelled soft key inverts first and acts when the flash ends.
+            _ if labelled_soft => match slot {
+                Some(i) => self.press.soft(event.key, i, Instant::now() + self.flash),
+                None => self.press.row(event.key, Instant::now() + self.flash),
+            },
+            _ => {}
         }
     }
 }

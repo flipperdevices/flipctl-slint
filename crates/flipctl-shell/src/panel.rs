@@ -1996,148 +1996,19 @@ pub fn panel(
                 continue;
             }
 
-            if shell.screen.get_screen() == Screen::Manager
-                && shell.manager_key(event) == Key::Taken
-            {
-                continue;
-            }
-
-            if shell.screen.get_screen() == Screen::ManagerInfo
-                && shell.manager_info_key(event) == Key::Taken
-            {
-                continue;
-            }
-
-            if shell.screen.get_screen() == Screen::Apps && shell.app_list_key(event) == Key::Taken
-            {
-                continue;
-            }
-
-            if shell.screen.get_screen() == Screen::TextInput
-                && shell.text_input_key(event) == Key::Taken
-            {
-                continue;
-            }
-
-            if shell.screen.get_screen() == Screen::Boot && shell.boot_key(event) == Key::Taken {
-                continue;
-            }
-
-            let visible = demo::rows(shell.nav.stack.last().unwrap().0);
-            let rows = visible.len() as i32;
-            let Some(row) = visible.get(shell.nav.selected as usize).copied() else {
-                continue;
+            let took = match shell.screen.get_screen() {
+                Screen::Manager => shell.manager_key(event),
+                Screen::ManagerInfo => shell.manager_info_key(event),
+                Screen::Apps => shell.app_list_key(event),
+                Screen::TextInput => shell.text_input_key(event),
+                Screen::Boot => shell.boot_key(event),
+                _ => Key::Passed,
             };
-            let is_toggle = matches!(row.act, demo::Act::Airplane | demo::Act::DebugMode);
-            let led = match row.act {
-                demo::Act::Led(group) => Some(group),
-                _ => None,
-            };
-            let anim = match row.act {
-                demo::Act::Anim(p) => Some(p),
-                _ => None,
-            };
-
-            match (on_menu_now, event.key) {
-                // Back leaves the menu rather than the program: the menu is not
-                // the root screen any more. Inside a submenu it pops one level,
-                // which is what SubMenuScene returns 'pop' for.
-                //
-                // No panel key quits. This runs as a service, so a button that
-                // kills the UI is a footgun: `esc` used to exit, which meant one
-                // press of the leftmost soft key took the whole screen down.
-                // systemctl stop, or --frames, ends it instead.
-                (true, FlipperKey::Back) | (true, FlipperKey::Escape) => {
-                    if shell.nav.stack.len() > 1 {
-                        shell.nav.stack.pop();
-                        let (menu, sel, scr) = *shell.nav.stack.last().unwrap();
-                        shell.nav.selected = sel;
-                        shell.nav.scroll = scr;
-                        demo::apply_menu(&shell.screen, menu, &shell.net_now);
-                        eprintln!(
-                            "menu           back to {}",
-                            if menu.title.is_empty() { "main" } else { menu.title }
-                        );
-                    } else {
-                        shell.screen.set_screen(Screen::Idle);
-                        eprintln!("screen         idle");
-                    }
-                }
-                (true, FlipperKey::Down) => {
-                    shell.nav.selected = (shell.nav.selected + 1).rem_euclid(rows)
-                }
-                (true, FlipperKey::Up) => {
-                    shell.nav.selected = (shell.nav.selected - 1).rem_euclid(rows)
-                }
-                // Left and right adjust a toggle row and are ignored elsewhere.
-                // The chevron flashes rather than the whole row: nothing is being
-                // opened, so the selector must not fill.
-                (true, FlipperKey::Left) | (true, FlipperKey::Right) if is_toggle => {
-                    shell.toggle(row);
-                    shell.nav.arrow = Some((
-                        if event.key == FlipperKey::Left { 1 } else { 2 },
-                        Instant::now() + Duration::from_millis(timing::CHEVRON_FLASH_MS as u64),
-                    ));
-                }
-                // An LED group steps through leds::STEPS. The chevron flashes only when the
-                // value moved: at an end that chevron is not drawn.
-                (true, FlipperKey::Left) | (true, FlipperKey::Right) if led.is_some() => {
-                    let group = led.unwrap();
-                    let up = event.key == FlipperKey::Right;
-                    if let Some(now) = flipper_ui::leds::read(group) {
-                        let next = flipper_ui::leds::step(now, up);
-                        if next != now {
-                            flipper_ui::leds::set(group, next);
-                            shell.nav.arrow = Some((
-                                if up { 2 } else { 1 },
-                                Instant::now()
-                                    + Duration::from_millis(timing::CHEVRON_FLASH_MS as u64),
-                            ));
-                            demo::apply_menu(
-                                &shell.screen,
-                                shell.nav.stack.last().unwrap().0,
-                                &shell.net_now,
-                            );
-                        }
-                    }
-                }
-                (true, FlipperKey::Ok) | (true, FlipperKey::Run) if led.is_some() => {}
-                (true, FlipperKey::Left) | (true, FlipperKey::Right) if anim.is_some() => {
-                    let up = event.key == FlipperKey::Right;
-                    if flipper_ui::net_leds::step(anim.unwrap(), up) {
-                        shell.nav.arrow = Some((
-                            if up { 2 } else { 1 },
-                            Instant::now() + Duration::from_millis(timing::CHEVRON_FLASH_MS as u64),
-                        ));
-                        demo::apply_menu(
-                            &shell.screen,
-                            shell.nav.stack.last().unwrap().0,
-                            &shell.net_now,
-                        );
-                    }
-                }
-                (true, FlipperKey::Ok) if anim.is_some() => {}
-                (true, FlipperKey::Run) if anim.is_some() => {
-                    shell.press.soft(FlipperKey::Run, 4, Instant::now() + shell.flash)
-                }
-                // A toggle flips on ok too, with no press flash and no scene
-                // change, matching the onToggle branch in submenu.js.
-                (true, FlipperKey::Ok) | (true, FlipperKey::Run) if is_toggle => shell.toggle(row),
-                (true, FlipperKey::Ok) | (true, FlipperKey::Run) => {
-                    // The 30ms flash comes first and the row acts when it ends,
-                    // so the inverted row is always drawn at least once.
-                    shell.press.row(FlipperKey::Ok, Instant::now() + shell.flash);
-                }
-                (_, FlipperKey::Ok) => {
-                    shell.press.row(FlipperKey::Ok, Instant::now() + shell.flash)
-                }
-                // A labelled soft key inverts first and acts when the flash ends.
-                _ if labelled_soft => match slot {
-                    Some(i) => shell.press.soft(event.key, i, Instant::now() + shell.flash),
-                    None => shell.press.row(event.key, Instant::now() + shell.flash),
-                },
-                _ => {}
+            if took == Key::Taken {
+                continue;
             }
+
+            shell.menu_key(event, on_menu_now, slot, labelled_soft);
         }
 
         if let Some((pressed_key, pressed_slot)) = shell.press.expired(Instant::now()) {
