@@ -22,7 +22,7 @@ pub(crate) enum PanelOut {
 
 #[cfg(all(feature = "device", feature = "slint"))]
 impl PanelOut {
-    fn commit(
+    pub(crate) fn commit(
         &mut self,
         frame: flipper_ui::Frame<'_>,
         damage: flipper_ui::pixel::Rect,
@@ -162,6 +162,23 @@ pub(crate) struct Shell {
 /// its rows never inverted, and what looked like a flash was the menu's own,
 /// still running as the screen changed.
 #[cfg(all(feature = "device", feature = "slint"))]
+/// What paces one turn of the loop.
+///
+/// Headless has no SPI transfer to wait on, so without this it spins a core
+/// rendering frames nobody asked for. The panel has no vblank either and its
+/// transfer already costs about 15ms, so a short sleep is enough to keep the loop
+/// off the input fds. A blocking poll(2) over EvdevSource::fds() is the next step,
+/// once there is a timer source to fold into it.
+///
+/// Called wherever a turn ends, not only at the tail: a turn that leaves early
+/// still has to be paced, and the one that did not was the front-app path.
+pub(crate) fn pace(bench: bool) {
+    if !bench {
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+}
+
+#[cfg(all(feature = "device", feature = "slint"))]
 #[derive(Default)]
 pub(crate) struct Flash {
     until: Option<std::time::Instant>,
@@ -285,7 +302,7 @@ pub fn panel(
     use crate::apps::{AppList, Deps, DepsView, Manager, Shop};
     use crate::dialog::{KbFor, Keyboard, Modal, UsbAsk};
     #[cfg(feature = "wayland")]
-    use crate::hosted::{paint_status, portrait_status, Away, Hosting};
+    use crate::hosted::Hosting;
     use crate::screens::{apply_idle, BootScreen, Home};
     use crate::switcher::Deck;
     use crate::{detail, menu, wifi};
@@ -629,22 +646,6 @@ pub fn panel(
     // delivered. Everywhere else the two are the same thing and are read together.
     let mut pending_remote: Vec<flipper_ui::KeyEvent> = Vec::new();
     let keylog = std::env::var_os("FLIPCTL_KEYLOG").is_some();
-    /// What paces one turn of the loop.
-    ///
-    /// Headless has no SPI transfer to wait on, so without this it spins a core
-    /// rendering frames nobody asked for. The panel has no vblank either and its
-    /// transfer already costs about 15ms, so a short sleep is enough to keep the loop
-    /// off the input fds. A blocking poll(2) over EvdevSource::fds() is the next step,
-    /// once there is a timer source to fold into it.
-    ///
-    /// Called wherever a turn ends, not only at the tail: a turn that leaves early
-    /// still has to be paced, and the one that did not was the front-app path.
-    fn pace(bench: bool) {
-        if !bench {
-            std::thread::sleep(Duration::from_millis(8));
-        }
-    }
-
     // Whether an app had the panel on the previous turn, so the turn it stops having
     // it can be committed in full.
     let mut was_app_panel = false;
@@ -911,334 +912,10 @@ pub fn panel(
         // itself when it has no step left to go back.
         // Not while the USB-C question is up: it has the panel and the keys.
         #[cfg(feature = "wayland")]
-        if let Some(front) = shell.hosting.wl_front.clone().filter(|_| {
-            shell.usb.question.is_none() && !matches!(shell.keyboard.purpose, KbFor::App { .. })
-        }) {
-            let mut leave = asked_leave.map(|home| if home { Away::Home } else { Away::Back });
-            let takes_back = shell.hosting.wl_apps.iter().any(|a| a.name == front && a.takes_back);
-            for event in pending_input.drain(..).chain(pending_remote.drain(..)) {
-                if keylog {
-                    eprintln!("key            {:?} down={} to {front}", event.key, event.down);
-                }
-                match event.key {
-                    FlipperKey::AppSwitch => {
-                        if event.down {
-                            leave = Some(Away::Deck);
-                        }
-                    }
-                    FlipperKey::Back if !takes_back => {
-                        if event.down {
-                            leave.get_or_insert(Away::Back);
-                        }
-                    }
-                    key => {
-                        if let Some(app) =
-                            shell.hosting.wl_apps.iter_mut().find(|a| a.name == front)
-                        {
-                            // A portrait app's directions are its own: the compositor turns
-                            // its frame onto the glass, so the panel's up is the page's
-                            // right and the d-pad has to turn with it. `Ok` and the soft
-                            // row are named buttons and pass through untouched.
-                            let sent = app.rotate.turn_key(key);
-                            app.session.key(u32::from(sent.to_evdev()), event.down);
-                            // What the app was given is what has to come back up: a held
-                            // direction is tracked turned, or the release lands on a key
-                            // the app never saw held.
-                            shell.hosting.wl_held.retain(|k| *k != sent);
-                            if event.down {
-                                shell.hosting.wl_held.push(sent);
-                            }
-                            // The frame this press causes is the one being waited for,
-                            // so the app is quick again before it draws rather than a
-                            // tenth of a second afterwards.
-                            app.session.stir();
-                        }
-                    }
-                }
-            }
-
-            // Read, fit, commit. The app draws into its own compositor, we take the
-            // frame, scale it to the panel and put it there ourselves, which is what
-            // makes chrome over an app, a transition between two of them and a live
-            // card for one in the background all possible at all.
-            for app in shell.hosting.wl_apps.iter_mut() {
-                let on = app.name == front;
-                app.session.stream(on);
-            }
-
-            if let Some(app) = shell.hosting.wl_apps.iter_mut().find(|a| a.name == front) {
-                let read = Instant::now();
-                // Read on the app's own thread, so the next frame is being fetched
-                // while this one goes out over SPI. The first frame after coming to
-                // the front is taken as it is: an app that is not changing is still
-                // what should be on the panel.
-                let taken =
-                    if shell.hosting.wl_fresh { app.session.latest() } else { app.session.fresh() };
-                if let Some(bytes) = taken {
-                    let captured = read.elapsed();
-                    shell.hosting.wl_fresh = false;
-                    // Nothing to convert and nothing to scale: the reader hands over a
-                    // panel-sized greyscale frame, which is exactly what the sink takes.
-                    // An app that asked for the status bar gets a copy with our own top
-                    // rows painted in, which is the one case worth 36KB.
-                    let (wants_status, turn) = (app.status, app.rotate);
-                    let ready: &[flipper_ui::pixel::Gray8] = if wants_status {
-                        shell
-                            .hosting
-                            .app_view
-                            .copy_from_slice(flipper_ui::pixel::from_bytes(&bytes));
-                        paint_status(
-                            &mut shell.hosting.app_view,
-                            &shell.hosting.status_strip,
-                            shell.hosting.status_long,
-                            turn,
-                        );
-                        &shell.hosting.app_view
-                    } else {
-                        flipper_ui::pixel::from_bytes(&bytes)
-                    };
-                    let put = Instant::now();
-                    let all = flipper_ui::pixel::Rect::new(0, 0, PANEL_W, PANEL_H);
-                    if let Some(sink) = shell.sink.as_mut() {
-                        if let Err(e) =
-                            sink.commit(flipper_ui::Frame::new(ready, PANEL_W, PANEL_H), all)
-                        {
-                            eprintln!("app            frame not shown: {e}");
-                        }
-                    }
-                    if let Some(tap) = shell.hosting.rec_tap.as_mut() {
-                        tap.frame(Some(&front), ready, PANEL_W, PANEL_H);
-                    }
-                    // The browser view shows the panel, so it gets the same frame, and
-                    // only while somebody is looking.
-                    #[cfg(feature = "remote")]
-                    if let Some(view) = shell.web.view.as_mut() {
-                        if view.viewers() > 0 {
-                            let _ =
-                                view.commit(flipper_ui::Frame::new(ready, PANEL_W, PANEL_H), all);
-                        }
-                    }
-                    // Kept for a viewer who has not connected yet. Only while the
-                    // browser view is up at all, since it is a panel-sized copy.
-                    #[cfg(feature = "remote")]
-                    if shell.web.view.is_some() {
-                        shell.web.app_frame_seen.clear();
-                        shell.web.app_frame_seen.extend_from_slice(ready);
-                    }
-                    shell.hosting.app_frames += 1;
-                    shell.hosting.app_capture += captured;
-                    shell.hosting.app_commit += put.elapsed();
-                    shell.hosting.wl_drawn = true;
-                    // Its card is the frame itself, shared rather than copied.
-                    if shell.hosting.front_carded.elapsed() >= Duration::from_secs(1) {
-                        shell.hosting.front_carded = Instant::now();
-                        shell.deck.recents.snapshot(&front, bytes.clone());
-                        shell.deck.dirty = true;
-                    }
-                }
-            }
-
-            // The status bar the app is borrowing, refreshed once a second. Rendered
-            // from flipctl's own scene rather than assembled here, so it is the same
-            // bar, in the same font, saying the same things as everywhere else. The
-            // app draws nothing and has nothing to ask for: it loses its top 13 pixels
-            // and gains a clock, a battery and the radios.
-            // Lifted when the status has actually moved, not on a clock. The bar has
-            // no seconds hand: it shows the battery, the radios and the modem, and the
-            // poller says when any of those changed. A second's worth of rendering a
-            // frame of our own to copy thirteen rows out of it, every second an app is
-            // in front, bought nothing.
-            if let Some(turn) = shell
-                .hosting
-                .wl_apps
-                .iter()
-                .find(|a| a.name == front && a.status)
-                .map(|a| a.rotate)
-                .filter(|turn| shell.hosting.strip_for.as_ref() != Some(&(front.clone(), *turn)))
-            {
-                // Recorded only once there is a strip to show for it, so a render
-                // that failed is tried again on the next turn rather than leaving the
-                // app wearing whatever the last app's bar said.
-                let lifted = if turn == flipper_ui::Rotate::None {
-                    // Landscape: flipctl's own bar, taken from its own scene, so it is
-                    // the same bar in the same font rather than a copy of the idea.
-                    shell.window.request_redraw();
-                    render_into(&shell.window, &mut shell.frame).is_some() && {
-                        let rows =
-                            usize::from(PANEL_W) * flipper_ui::theme::metric::STATUS_BAR_H as usize;
-                        shell.hosting.status_long = PANEL_W;
-                        // Rebuilt rather than truncated: a turned app leaves a strip as
-                        // long as the panel's height, and truncate cannot grow it back
-                        // to the panel's width for a landscape one.
-                        shell.hosting.status_strip.clear();
-                        shell.hosting.status_strip.extend_from_slice(&shell.frame[..rows]);
-                        true
-                    }
-                } else {
-                    // Turned: the bar has to be drawn to the length it will occupy,
-                    // which is the panel's height, so the rendered one cannot be reused.
-                    // Nothing is replaced when the render fails, so the pair stays whole
-                    // and the next turn tries again.
-                    match portrait_status(&shell.window, &shell.screen, PANEL_H) {
-                        Some(strip) => {
-                            shell.hosting.status_long = PANEL_H;
-                            shell.hosting.status_strip = strip;
-                            true
-                        }
-                        None => false,
-                    }
-                };
-                if lifted {
-                    shell.hosting.strip_for = Some((front.clone(), turn));
-                }
-            }
-
-            // What hosting costs, once a second, because it is the number that decides
-            // whether compositing every app is the right trade. Counted always and
-            // said only when asked: the counters are cheap and the line is not.
-            if shell.hosting.app_frames > 0
-                && shell.hosting.app_counted.elapsed() >= Duration::from_secs(1)
-            {
-                let secs = shell.hosting.app_counted.elapsed().as_secs_f32();
-                if shell.hosting.perflog {
-                    eprintln!(
-                        "app            {front} {:.1} fps, capture {:.1} ms, fit and commit {:.1} ms",
-                        shell.hosting.app_frames as f32 / secs,
-                        shell.hosting.app_capture.as_secs_f32() * 1000.0 / shell.hosting.app_frames as f32,
-                        shell.hosting.app_commit.as_secs_f32() * 1000.0 / shell.hosting.app_frames as f32,
-                    );
-                }
-                shell.hosting.app_frames = 0;
-                shell.hosting.app_capture = Duration::ZERO;
-                shell.hosting.app_commit = Duration::ZERO;
-                shell.hosting.app_counted = Instant::now();
-            }
-
-            // An app that has gone, or one that has shown nothing at all since it
-            // started, must not keep the panel: flipctl would go on committing the
-            // last frame with no way back.
-            let alive = shell
-                .hosting
-                .wl_apps
-                .iter_mut()
-                .find(|a| a.name == front)
-                .is_some_and(|a| a.session.alive());
-            let silent = !shell.hosting.wl_drawn
-                && shell.hosting.wl_since.elapsed() > Duration::from_secs(10);
-            if !alive || silent {
-                if alive {
-                    eprintln!("app            {front} drew nothing in 10s, giving the panel back");
-                } else {
-                    eprintln!("app            {front} exited, giving the panel back");
-                    if let Some(at) = shell.hosting.wl_apps.iter().position(|a| a.name == front) {
-                        let gone = shell.hosting.wl_apps.remove(at);
-                        if let Some(host) = shell.hosting.host.as_mut() {
-                            host.release(gone.place.clone(), gone.size.0, gone.size.1);
-                        }
-                        shell.hosting.attention.remove(&gone.name);
-                        // And its card, which the reaper further up would have closed
-                        // had it still been in wl_apps: this branch takes it out first,
-                        // so an app that ended while it was in front used to leave a
-                        // card behind that led nowhere.
-                        shell.deck.recents.close(&gone.name);
-                    }
-                }
-                shell.hosting.wl_front = None;
-                shell.screen.set_screen(shell.deck.launched_from);
-                shell.window.request_redraw();
-            }
-
-            if let Some(away) = leave {
-                // Left running, not stopped: an app in the background is the point of
-                // a switcher, and its output keeps drawing for its card.
-                eprintln!("app            {front} to the background");
-                // Released before it goes: the Back it asked to leave on is usually
-                // still down, and a release that came to us instead would leave the
-                // key held in the app, which its client repeats.
-                if let Some(app) = shell.hosting.wl_apps.iter_mut().find(|a| a.name == front) {
-                    for key in shell.hosting.wl_held.drain(..) {
-                        app.session.key(u32::from(key.to_evdev()), false);
-                    }
-                }
-                shell.hosting.wl_front = None;
-                shell.window.request_redraw();
-                match away {
-                    // The deck opens over the screen the app was started from, not
-                    // over the app: Back from the deck is the way out, and it must
-                    // not land back inside what it was opened over.
-                    Away::Deck => {
-                        shell.deck.before_switcher = shell.deck.launched_from;
-                        shell.deck.swallow_release = Some(FlipperKey::AppSwitch);
-                        shell.deck.switcher =
-                            Some(flipper_ui::switcher::Switcher::open(&shell.deck.recents, true));
-                        shell.deck.dirty = true;
-                        shell.screen.set_screen(Screen::Switcher);
-                    }
-                    Away::Back => shell.screen.set_screen(shell.deck.launched_from),
-                    Away::Home => shell.go_home(),
-                }
-            }
-
-            // Anything that exited in the background, so its card stops claiming it
-            // is running and its output goes back to the host rather than being
-            // leaked, since sway can create an output and cannot destroy one.
-            let mut ended: Vec<(flipper_ui::sway::Placement, (u32, u32), String)> = Vec::new();
-            shell.hosting.wl_apps.retain_mut(|a| {
-                if a.session.alive() {
-                    true
-                } else {
-                    eprintln!("app            {} exited", a.name);
-                    ended.push((a.place.clone(), a.size, a.name.clone()));
-                    false
-                }
-            });
-            for (place, size, name) in ended {
-                if let Some(host) = shell.hosting.host.as_mut() {
-                    host.release(place, size.0, size.1);
-                }
-                shell.hosting.attention.remove(&name);
-            }
-
-            // With an app on the panel, none of flipctl's own screens are visible: not
-            // on the panel, which has the app's frame, and not in the browser view,
-            // which gets the same. So the rest of the loop, some two thousand lines of
-            // deck rebuilds, dialog models, screen pollers and timers, is work nobody
-            // can see, and it measured at about 9ms of every 29ms frame.
-            //
-            // Keys are collected further up, and everything else waits until the panel
-            // is ours again, where taking it back forces a full repaint anyway.
-            //
-            // Paced before leaving, because the sleep that paces a turn is at the far
-            // end of the loop and this skips it. On the panel the SPI transfer hides
-            // that; headless there is nothing to wait on, and the loop spun a whole
-            // core for as long as an app was in front.
-            //
-            // Waiting on the app's next frame rather than on the clock: a frame reaches
-            // the panel as soon as it exists instead of up to a pace late, and an app
-            // that has settled wakes the loop thirty times a second instead of a
-            // hundred and twenty. The wait is short while frames are flowing, because
-            // this is also the loop that serves the buttons, and a key cannot wait
-            // longer than the frame it is meant to cause.
-            // Nothing below this may be work the loop owes every turn: this `continue`
-            // skips the whole rest of the body, and what has to happen whoever owns the
-            // panel goes in the housekeeping section above instead.
-            if leave.is_none() && shell.hosting.wl_front.is_some() && shell.hosting.wl_drawn {
-                if bench {
-                    continue;
-                }
-                if let Some(app) = shell
-                    .hosting
-                    .wl_apps
-                    .iter()
-                    .find(|a| Some(a.name.as_str()) == shell.hosting.wl_front.as_deref())
-                {
-                    let cap = if app.session.still() > 30 { 33 } else { 8 };
-                    app.session.wait_ready(Duration::from_millis(cap));
-                } else {
-                    pace(bench);
-                }
-                continue;
-            }
+        if shell.front_app_tick(&mut pending_input, &mut pending_remote, keylog, asked_leave, bench)
+            == Turn::Next
+        {
+            continue;
         }
 
         // Nothing of ours can tell a simulated press from a real one, and nothing of
