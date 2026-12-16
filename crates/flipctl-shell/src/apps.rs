@@ -1,7 +1,7 @@
 //! The app list and the App Manager: their rows, labels and icons.
 
 #[cfg(feature = "device")]
-use crate::dialog::{dialog_wrap, Dialog, DialogAct};
+use crate::dialog::{dialog_wrap, wrap_log, Dialog, DialogAct};
 #[cfg(all(feature = "device", feature = "wayland"))]
 use crate::hosted::{start_hosted, take_args};
 use crate::menu;
@@ -1136,5 +1136,129 @@ impl crate::panel::Shell {
             }
             _ => {}
         }
+    }
+
+    /// The dependency check and the install it led to: start the app when nothing
+    /// is missing, ask when something is, and follow the install's log.
+    pub(crate) fn deps_tick(&mut self) -> Turn {
+        match self.deps_view.stage.take() {
+            Some(Deps::Checking(idx, rx)) => match rx.try_recv() {
+                Ok(m) if m.is_empty() => {
+                    // Nothing missing: start it, no questions.
+                    if let Some(entry) = self.app_list.apps.get(idx as usize) {
+                        {
+                            let _ = entry;
+                            // Back comes back to where begin_app! said it was started.
+                            if matches!(
+                                self.deck.launched_from,
+                                Screen::Manager | Screen::ManagerInfo
+                            ) {
+                                self.mgr.dirty = true;
+                            }
+                            #[cfg(feature = "wayland")]
+                            {
+                                let args = take_args(&mut self.hosting.launch_args, &entry.name);
+                                self.hosting.wl_front = start_hosted(
+                                    entry,
+                                    &self.app_list.apps,
+                                    &mut self.hosting.host,
+                                    &mut self.hosting.wl_apps,
+                                    &args,
+                                );
+                                self.hosting.wl_since = Instant::now();
+                                self.hosting.wl_drawn = false;
+                                self.hosting.wl_fresh = true;
+                                // As above: a press that predates the app is not a
+                                // request to leave it.
+                                self.drop_pending = true;
+                                if self.hosting.wl_front.is_some() {
+                                    self.deck
+                                        .recents
+                                        .open(&entry.name, flipper_ui::switcher::Kind::App);
+                                    return Turn::Next;
+                                }
+                            }
+                            return Turn::Next;
+                        }
+                    }
+                }
+                Ok(m) => {
+                    eprintln!(
+                        "app            {} needs {}",
+                        self.app_list.apps.get(idx as usize).map_or("?", |a| a.name.as_str()),
+                        m.summary()
+                    );
+                    // Name what is being agreed to: consenting to an install
+                    // without being told what is not consent.
+                    let count = m.apt.len();
+                    let mut lines = vec![format!(
+                        "Install {count} package{}?",
+                        if count == 1 { "" } else { "s" }
+                    )];
+                    lines.extend(dialog_wrap(&m.apt));
+                    self.modal.dialog = Some(Dialog {
+                        lines,
+                        left: "Cancel",
+                        right: "Install",
+                        act: DialogAct::InstallDeps,
+                    });
+                    self.deps_view.stage = Some(Deps::Asking(idx, m));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.deps_view.stage = Some(Deps::Checking(idx, rx));
+                }
+                Err(_) => {}
+            },
+            Some(Deps::Installing(idx, log_rx, done_rx)) => {
+                while let Ok(line) = log_rx.try_recv() {
+                    self.deps_view.log.extend(wrap_log(&line));
+                }
+                match done_rx.try_recv() {
+                    Ok(result) => {
+                        if let Err(e) = &result {
+                            eprintln!("app            install failed: {e}");
+                            // Only when it is not already there: stderr is
+                            // streamed into the log, so the reason for a failed
+                            // apt run has usually been shown once already and the
+                            // title says it failed.
+                            if !self.deps_view.log.iter().any(|l| e.contains(l.trim())) {
+                                self.deps_view.log.extend(wrap_log(e));
+                            }
+                        }
+                        if self.deps_view.detached {
+                            // Done, so the log is worth seeing again: this is where Ready or
+                            // Failed is said, and where the Run key sits. Not over a hosted
+                            // app, though -- taking the panel from something the user is
+                            // using, to announce a build, is worse than letting them come
+                            // back to it through the card.
+                            #[cfg(feature = "wayland")]
+                            let busy = self.hosting.wl_front.is_some();
+                            #[cfg(not(feature = "wayland"))]
+                            let busy = false;
+                            eprintln!(
+                                "app            {} finished while its log was hidden: {}{}",
+                                self.app_list
+                                    .apps
+                                    .get(idx as usize)
+                                    .map_or("?", |a| a.name.as_str()),
+                                if result.is_ok() { "ok" } else { "failed" },
+                                if busy { ", staying hidden" } else { ", showing it" }
+                            );
+                            self.deps_view.detached = busy;
+                        }
+                        self.deps_view.stage = Some(Deps::Done(idx, result));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        self.deps_view.stage = Some(Deps::Installing(idx, log_rx, done_rx));
+                    }
+                    Err(_) => {
+                        self.deps_view.stage =
+                            Some(Deps::Done(idx, Err("install thread died".into())))
+                    }
+                }
+            }
+            other => self.deps_view.stage = other,
+        }
+        Turn::Carry
     }
 }

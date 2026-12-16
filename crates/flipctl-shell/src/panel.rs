@@ -277,13 +277,11 @@ pub fn panel(
         Deps, DepsView, Manager, Shop, Step, MANAGER_TITLE,
     };
     use crate::dialog::{
-        apply_choice, apply_text_input, dialog_wrap, kb_warning, wrap_log, Dialog, DialogAct,
-        KbFor, Keyboard, Modal, UsbAsk, DIALOG_MAX_LINES, DIALOG_TEXT_W, KB_WARNING_W,
+        apply_choice, apply_text_input, dialog_wrap, kb_warning, Dialog, DialogAct, KbFor,
+        Keyboard, Modal, UsbAsk, DIALOG_MAX_LINES, DIALOG_TEXT_W, KB_WARNING_W,
     };
     #[cfg(feature = "wayland")]
-    use crate::hosted::{
-        paint_status, portrait_status, start_hosted, take_args, Away, Hosting, BROWSER_BUNDLE,
-    };
+    use crate::hosted::{paint_status, portrait_status, Away, Hosting, BROWSER_BUNDLE};
     use crate::screens::{apply_boot, apply_idle, apply_status, apply_wifi, BootScreen, Home};
     use crate::switcher::{card_of, front_card, launch_card, open_screen, stash_front, Deck};
     use crate::{detail, menu, wifi};
@@ -1130,125 +1128,8 @@ pub fn panel(
         // an app as much as over the menu.
         shell.usb_tick();
 
-        match shell.deps_view.stage.take() {
-            Some(Deps::Checking(idx, rx)) => match rx.try_recv() {
-                Ok(m) if m.is_empty() => {
-                    // Nothing missing: start it, no questions.
-                    if let Some(entry) = shell.app_list.apps.get(idx as usize) {
-                        {
-                            let _ = entry;
-                            // Back comes back to where begin_app! said it was started.
-                            if matches!(
-                                shell.deck.launched_from,
-                                Screen::Manager | Screen::ManagerInfo
-                            ) {
-                                shell.mgr.dirty = true;
-                            }
-                            #[cfg(feature = "wayland")]
-                            {
-                                let args = take_args(&mut shell.hosting.launch_args, &entry.name);
-                                shell.hosting.wl_front = start_hosted(
-                                    entry,
-                                    &shell.app_list.apps,
-                                    &mut shell.hosting.host,
-                                    &mut shell.hosting.wl_apps,
-                                    &args,
-                                );
-                                shell.hosting.wl_since = Instant::now();
-                                shell.hosting.wl_drawn = false;
-                                shell.hosting.wl_fresh = true;
-                                // As above: a press that predates the app is not a
-                                // request to leave it.
-                                shell.drop_pending = true;
-                                if shell.hosting.wl_front.is_some() {
-                                    shell
-                                        .deck
-                                        .recents
-                                        .open(&entry.name, flipper_ui::switcher::Kind::App);
-                                    continue;
-                                }
-                            }
-                            continue;
-                        }
-                    }
-                }
-                Ok(m) => {
-                    eprintln!(
-                        "app            {} needs {}",
-                        shell.app_list.apps.get(idx as usize).map_or("?", |a| a.name.as_str()),
-                        m.summary()
-                    );
-                    // Name what is being agreed to: consenting to an install
-                    // without being told what is not consent.
-                    let count = m.apt.len();
-                    let mut lines = vec![format!(
-                        "Install {count} package{}?",
-                        if count == 1 { "" } else { "s" }
-                    )];
-                    lines.extend(dialog_wrap(&m.apt));
-                    shell.modal.dialog = Some(Dialog {
-                        lines,
-                        left: "Cancel",
-                        right: "Install",
-                        act: DialogAct::InstallDeps,
-                    });
-                    shell.deps_view.stage = Some(Deps::Asking(idx, m));
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    shell.deps_view.stage = Some(Deps::Checking(idx, rx));
-                }
-                Err(_) => {}
-            },
-            Some(Deps::Installing(idx, log_rx, done_rx)) => {
-                while let Ok(line) = log_rx.try_recv() {
-                    shell.deps_view.log.extend(wrap_log(&line));
-                }
-                match done_rx.try_recv() {
-                    Ok(result) => {
-                        if let Err(e) = &result {
-                            eprintln!("app            install failed: {e}");
-                            // Only when it is not already there: stderr is
-                            // streamed into the log, so the reason for a failed
-                            // apt run has usually been shown once already and the
-                            // title says it failed.
-                            if !shell.deps_view.log.iter().any(|l| e.contains(l.trim())) {
-                                shell.deps_view.log.extend(wrap_log(e));
-                            }
-                        }
-                        if shell.deps_view.detached {
-                            // Done, so the log is worth seeing again: this is where Ready or
-                            // Failed is said, and where the Run key sits. Not over a hosted
-                            // app, though -- taking the panel from something the user is
-                            // using, to announce a build, is worse than letting them come
-                            // back to it through the card.
-                            #[cfg(feature = "wayland")]
-                            let busy = shell.hosting.wl_front.is_some();
-                            #[cfg(not(feature = "wayland"))]
-                            let busy = false;
-                            eprintln!(
-                                "app            {} finished while its log was hidden: {}{}",
-                                shell
-                                    .app_list
-                                    .apps
-                                    .get(idx as usize)
-                                    .map_or("?", |a| a.name.as_str()),
-                                if result.is_ok() { "ok" } else { "failed" },
-                                if busy { ", staying hidden" } else { ", showing it" }
-                            );
-                            shell.deps_view.detached = busy;
-                        }
-                        shell.deps_view.stage = Some(Deps::Done(idx, result));
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        shell.deps_view.stage = Some(Deps::Installing(idx, log_rx, done_rx));
-                    }
-                    Err(_) => {
-                        shell.deps_view.stage =
-                            Some(Deps::Done(idx, Err("install thread died".into())))
-                    }
-                }
-            }
-            other => shell.deps_view.stage = other,
+        if shell.deps_tick() == Turn::Next {
+            continue;
         }
 
         // The browser page can install and remove too, and it is a different thread
