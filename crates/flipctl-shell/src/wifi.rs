@@ -6,11 +6,13 @@
 //! nmcli write that is out, and the four `From` impls that hand the rows over.
 
 #[cfg(feature = "device")]
-use crate::dialog::{Dialog, DialogAct};
+use crate::dialog::{Dialog, DialogAct, KbFor};
 #[cfg(feature = "device")]
 use crate::panel::Key;
 #[cfg(feature = "device")]
 use flipper_ui::theme::timing;
+#[cfg(feature = "device")]
+use flipper_ui::ui::Screen;
 pub use flipper_ui::wifi::{
     detail_layout, detail_rows, ensure_visible, fit_password, keep_row_visible, next_selectable,
     one_line, page_rows, passphrase_warning, reason, saved_content_h, saved_layout, saved_match,
@@ -432,5 +434,110 @@ impl crate::panel::Shell {
             self.wifi_page.modal = modal;
         }
         Key::Taken
+    }
+
+    /// A modal's row has shown its press; now do what it says. Every one
+    /// of these hands the work to a thread: nmcli takes ten to
+    /// twenty-five seconds over a join on a slow AP.
+    pub(crate) fn wifi_act(&mut self) {
+        let toast_for = Duration::from_millis(timing::TOAST_MS as u64);
+        let mut next: Option<Modal> = None;
+        match &mut self.wifi_page.modal {
+            Modal::Visible(list) => {
+                let scan = self.wifi_page.live.as_ref().map(|l| l.scan.get()).unwrap_or_default();
+                let saved =
+                    self.wifi_page.live.as_ref().and_then(|l| l.saved.get()).unwrap_or_default();
+                if let Some(picked) = scan.networks.get(list.selected as usize) {
+                    let ssid = picked.ssid.clone();
+                    let known = saved_match(&saved, &ssid);
+                    if self.net_now.wifi_connected && self.net_now.ssid == ssid {
+                        // Nothing to do, said out loud: without this the
+                        // press looks like it was swallowed.
+                        self.wifi_page.toast =
+                            Some(("Already connected".into(), Instant::now() + toast_for));
+                    } else if let Some(profile) = known {
+                        // A profile for it already exists, so nmcli has
+                        // the passphrase and there is nothing to ask.
+                        let name = profile.clone();
+                        self.wifi_page.op = Some((
+                            Op::JoinSaved(ssid),
+                            spawn_op(move || flipper_ui::wifi::connect(&name, "")),
+                        ));
+                    } else if picked.security.is_empty() {
+                        // An open network has no passphrase to collect.
+                        let name = ssid.clone();
+                        self.wifi_page.op = Some((
+                            Op::JoinOpen,
+                            spawn_op(move || flipper_ui::wifi::connect(&name, "")),
+                        ));
+                    } else {
+                        self.keyboard.input = Some(flipper_ui::keyboard::TextInput::new(
+                            &format!("Password for {ssid}"),
+                            "",
+                        ));
+                        self.keyboard.purpose = KbFor::Passphrase { ssid, error: String::new() };
+                        self.keyboard.dirty = true;
+                        self.screen.set_screen(Screen::TextInput);
+                    }
+                }
+                self.wifi_page.dirty = true;
+            }
+            // A saved profile opens its settings, and the list it was
+            // picked from closes rather than staying behind it: back
+            // from the settings is back to the page, which is what
+            // wifi.js does here.
+            Modal::Saved(list) => {
+                let saved =
+                    self.wifi_page.live.as_ref().and_then(|l| l.saved.get()).unwrap_or_default();
+                if let Some(profile) = saved.get(list.selected as usize) {
+                    let title = if profile.ssid.is_empty() { &profile.name } else { &profile.ssid };
+                    let active = self.net_now.wifi_connected && self.net_now.ssid == profile.name;
+                    next = Some(Modal::Details(Detail::open(&profile.name, title, active)));
+                }
+                self.wifi_page.dirty = true;
+            }
+            Modal::Details(d) => {
+                let view = d.view();
+                let name = d.name.clone();
+                match view.rows.get(d.selected as usize).map(|r| r.act) {
+                    Some(DetailAct::Disconnect) => {
+                        self.wifi_page.op = Some((
+                            Op::Profile,
+                            spawn_op(move || flipper_ui::wifi::disconnect(&name)),
+                        ));
+                    }
+                    Some(DetailAct::Forget) => {
+                        self.wifi_page.op =
+                            Some((Op::Profile, spawn_op(move || flipper_ui::wifi::forget(&name))));
+                    }
+                    // A toggle flips on ok as well as on left and right,
+                    // matching the onToggle branch there.
+                    Some(DetailAct::AutoJoin) => d.set_autoconnect(),
+                    // The address editor behind a card is not written
+                    // yet, there or here.
+                    Some(DetailAct::Card) => {
+                        let ipv6 = view.rows[..d.selected as usize]
+                            .iter()
+                            .any(|r| r.act == DetailAct::Card);
+                        self.modal.dialog = Some(Dialog {
+                            lines: vec![
+                                if ipv6 { "IPv6" } else { "IPv4" }.into(),
+                                "Not implemented".into(),
+                            ],
+                            left: "",
+                            right: "",
+                            // The Wi-Fi row's icon.
+                            act: DialogAct::Notice(12),
+                        });
+                    }
+                    _ => {}
+                }
+                self.wifi_page.dirty = true;
+            }
+            Modal::None => {}
+        }
+        if let Some(modal) = next {
+            self.wifi_page.modal = modal;
+        }
     }
 }
