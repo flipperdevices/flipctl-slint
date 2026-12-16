@@ -105,7 +105,7 @@ pub(crate) struct Shell {
     pub(crate) app_list: crate::apps::AppList,
     pub(crate) deck: crate::switcher::Deck,
     pub(crate) mgr: crate::apps::Manager,
-    pub(crate) nav: crate::demo::Nav,
+    pub(crate) nav: crate::menu::Nav,
     pub(crate) modal: crate::dialog::Modal,
     pub(crate) detail_page: crate::detail::Page,
     pub(crate) deps_view: crate::apps::DepsView,
@@ -286,7 +286,7 @@ pub fn panel(
     };
     use crate::screens::{apply_boot, apply_idle, apply_status, apply_wifi, BootScreen, Home};
     use crate::switcher::{card_of, front_card, launch_card, open_screen, stash_front, Deck};
-    use crate::{demo, detail, wifi};
+    use crate::{detail, menu, wifi};
 
     // Headless: the browser view is the only output and the only input, so cog
     // (or anything else) can keep the panel. Without it the panel is required.
@@ -416,7 +416,7 @@ pub fn panel(
     let radios = flipper_ui::net::NetSource::spawn();
     let mut shell = Shell {
         window: FlipperSlintPlatform::install(),
-        screen: demo::build(),
+        screen: menu::build(),
         home: Home {
             idle: flipper_ui::status::Idle::read_all(),
             link_scroll: 0,
@@ -455,13 +455,13 @@ pub fn panel(
             pickable: false,
             installing: None,
         },
-        nav: demo::Nav {
-            stack: vec![(&demo::MAIN, 0, 0)],
+        nav: menu::Nav {
+            stack: vec![(&menu::MAIN, 0, 0)],
             selected: 0i32,
             scroll: 0i32,
-            modem_entries: demo::modem_entries(),
+            modem_entries: menu::modem_entries(),
             arrow: None,
-            labels_shown: demo::SOFT_LABELS,
+            labels_shown: menu::SOFT_LABELS,
         },
         modal: Modal { dialog: None, notice: None, shown: (false, None) },
         detail_page: detail::Page {
@@ -793,7 +793,7 @@ pub fn panel(
                     continue;
                 }
             };
-            if !demo::can_host_apps() {
+            if !menu::can_host_apps() {
                 req.err("cannot host apps");
                 continue;
             }
@@ -1056,10 +1056,10 @@ pub fn panel(
             }
             apply_status(&shell.screen, now);
             // The Ethernet row follows the bar: no watcher says when a cable goes in.
-            if std::ptr::eq(shell.nav.stack.last().unwrap().0, &demo::NETWORK)
+            if std::ptr::eq(shell.nav.stack.last().unwrap().0, &menu::NETWORK)
                 && shell.screen.get_screen() == Screen::Menu
             {
-                demo::apply_menu(&shell.screen, &demo::NETWORK, &shell.net_now);
+                menu::apply_menu(&shell.screen, &menu::NETWORK, &shell.net_now);
             }
             eprintln!(
                 "status         battery {}% charging={} eth={:?} wifi={} modem={}",
@@ -1075,7 +1075,7 @@ pub fn panel(
                         "watch-hdmi",
                         Duration::from_secs(1),
                         String::new(),
-                        demo::hdmi_info,
+                        menu::hdmi_info,
                     )
                 });
                 if w.take_dirty() {
@@ -1166,7 +1166,7 @@ pub fn panel(
                 }
                 // The Settings row shows the set on offer.
                 if shell.screen.get_screen() == Screen::Menu {
-                    demo::apply_menu(
+                    menu::apply_menu(
                         &shell.screen,
                         shell.nav.stack.last().unwrap().0,
                         &shell.net_now,
@@ -1922,8 +1922,8 @@ pub fn panel(
             // proves the labels line up with the hardware instead of us
             // assuming it.
             let slot = FlipperKey::SOFT_ROW.iter().position(|k| *k == event.key);
-            let menu_labels = demo::menu_labels(
-                demo::rows(shell.nav.stack.last().unwrap().0)
+            let menu_labels = menu::menu_labels(
+                menu::rows(shell.nav.stack.last().unwrap().0)
                     .get(shell.nav.selected as usize)
                     .copied(),
             );
@@ -1945,7 +1945,7 @@ pub fn panel(
 
             // A labelled soft key must do something, or the label is a lie.
             let on_menu_now = shell.screen.get_screen() == Screen::Menu;
-            let labels: &[&str; 5] = if on_menu_now { &menu_labels } else { &demo::IDLE_LABELS };
+            let labels: &[&str; 5] = if on_menu_now { &menu_labels } else { &menu::IDLE_LABELS };
             let labelled_soft = slot.is_some_and(|i| !labels[i].is_empty());
 
             // Tab belongs to the system, not to whatever is in front. It is
@@ -2398,7 +2398,7 @@ pub fn panel(
             // word: Install again, not something called Retry.
             let again = matches!(&shell.deps_view.stage, Some(Deps::Done(_, Err(_))))
                 && shell.deps_view.missing.is_some();
-            shell.screen.set_app_buttons(demo::labels(&if done {
+            shell.screen.set_app_buttons(menu::labels(&if done {
                 ["", "", "", "", "Run"]
             } else if again {
                 ["", "", "", "", "Install"]
@@ -2451,7 +2451,7 @@ pub fn panel(
                 shell.screen.set_detail_selected(open.selected_row());
                 shell.screen.set_detail_asides(open.asides());
                 shell.screen.set_detail_offset(shell.detail_page.offset);
-                shell.screen.set_detail_buttons(demo::labels(&if shell.detail_page.qr {
+                shell.screen.set_detail_buttons(menu::labels(&if shell.detail_page.qr {
                     ["", "", "", "", ""]
                 } else {
                     open.buttons(&shell.detail_page.applying, shell.detail_page.offset)
@@ -2544,13 +2544,13 @@ pub fn panel(
         }
 
         // A modem came, went, or its entry says something new.
-        if std::ptr::eq(shell.nav.stack.last().unwrap().0, &demo::NETWORK)
+        if std::ptr::eq(shell.nav.stack.last().unwrap().0, &menu::NETWORK)
             && shell.screen.get_screen() == Screen::Menu
         {
-            let fresh = demo::modem_entries();
+            let fresh = menu::modem_entries();
             if fresh != shell.nav.modem_entries {
                 shell.nav.modem_entries = fresh;
-                demo::apply_menu(&shell.screen, &demo::NETWORK, &shell.net_now);
+                menu::apply_menu(&shell.screen, &menu::NETWORK, &shell.net_now);
             }
         }
 
@@ -2574,7 +2574,7 @@ pub fn panel(
                     .iter()
                     .position(|a| a.bundle.file_name().is_some_and(|f| f == BROWSER_BUNDLE));
                 match browser {
-                    Some(at) if demo::can_host_apps() => {
+                    Some(at) if menu::can_host_apps() => {
                         let page = flipper_ui::net::portal_page();
                         eprintln!("net            behind a captive portal, opening {page}");
                         shell.hosting.launch_args =
@@ -2586,7 +2586,7 @@ pub fn panel(
                     }
                 }
             }
-            demo::apply_menu(&shell.screen, shell.nav.stack.last().unwrap().0, &shell.net_now);
+            menu::apply_menu(&shell.screen, shell.nav.stack.last().unwrap().0, &shell.net_now);
             // The settings modal puts Disconnect at the top only for the live
             // connection, and which one that is may be what just changed.
             if let wifi::Modal::Details(d) = &mut shell.wifi_page.modal {
@@ -2753,7 +2753,7 @@ pub fn panel(
         };
         if auto && last_auto.elapsed() >= auto_period {
             shell.nav.selected = (shell.nav.selected + 1)
-                .rem_euclid(demo::rows(shell.nav.stack.last().unwrap().0).len() as i32);
+                .rem_euclid(menu::rows(shell.nav.stack.last().unwrap().0).len() as i32);
             last_auto = Instant::now();
         }
 
@@ -2799,16 +2799,16 @@ pub fn panel(
             shell
                 .nav
                 .selected
-                .min((demo::rows(shell.nav.stack.last().unwrap().0).len() as i32 - visible).max(0)),
+                .min((menu::rows(shell.nav.stack.last().unwrap().0).len() as i32 - visible).max(0)),
         );
 
         shell.screen.set_selected(shell.nav.selected);
         shell.screen.set_scroll(shell.nav.scroll);
-        let want_labels = demo::menu_labels(
-            demo::rows(shell.nav.stack.last().unwrap().0).get(shell.nav.selected as usize).copied(),
+        let want_labels = menu::menu_labels(
+            menu::rows(shell.nav.stack.last().unwrap().0).get(shell.nav.selected as usize).copied(),
         );
         if want_labels != shell.nav.labels_shown {
-            shell.screen.set_menu_buttons(demo::labels(&want_labels));
+            shell.screen.set_menu_buttons(menu::labels(&want_labels));
             shell.nav.labels_shown = want_labels;
         }
         // A dialog's press flash belongs to its own button, so the row underneath

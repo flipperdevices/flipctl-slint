@@ -8,7 +8,7 @@ use crate::dialog::KbFor;
 use crate::panel::Key;
 #[cfg(feature = "device")]
 use crate::switcher::stash_front;
-use crate::{demo, wifi};
+use crate::{menu, wifi};
 #[cfg(feature = "device")]
 use flipper_ui::ui::Screen;
 #[cfg(feature = "device")]
@@ -44,7 +44,7 @@ pub(crate) fn apply_boot(screen: &flipper_ui::ui::Root, menu: &flipper_ui::boot_
     screen.set_boot_remaining(view.remaining);
     screen.set_boot_loading(view.loading);
     screen.set_boot_spin_frame(view.spin_frame);
-    screen.set_boot_buttons(demo::labels(&view.buttons));
+    screen.set_boot_buttons(menu::labels(&view.buttons));
 
     screen.set_boot_popup_open(view.popup_open);
     screen.set_boot_popup_title(view.popup_title.as_str().into());
@@ -363,7 +363,7 @@ impl crate::panel::Shell {
         }
         self.nav.stack.truncate(1);
         (_, self.nav.selected, self.nav.scroll) = self.nav.stack[0];
-        demo::apply_menu(&self.screen, self.nav.stack[0].0, &self.net_now);
+        menu::apply_menu(&self.screen, self.nav.stack[0].0, &self.net_now);
         self.screen.set_breadcrumb("".into());
         self.screen.set_screen(Screen::Idle);
         self.window.request_redraw();
@@ -388,7 +388,7 @@ impl crate::panel::Shell {
             flipper_ui::boot_menu::Outcome::Leave => {
                 self.close_boot();
                 let menu = self.nav.stack.last().unwrap().0;
-                demo::apply_menu(&self.screen, menu, &self.net_now);
+                menu::apply_menu(&self.screen, menu, &self.net_now);
                 self.screen.set_screen(Screen::Menu);
             }
             // A rename needs a name, and the keyboard is this program's.

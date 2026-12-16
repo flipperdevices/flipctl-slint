@@ -1,7 +1,7 @@
 //! The card switcher: taking a picture of a screen, and going back to one.
 
 use crate::apps::MANAGER_TITLE;
-use crate::demo;
+use crate::menu;
 #[cfg(feature = "device")]
 use crate::panel::Key;
 #[cfg(feature = "device")]
@@ -19,7 +19,7 @@ use flipper_ui::FlipperKey;
 pub(crate) fn launch_card(
     screen: &flipper_ui::ui::Root,
     recents: &mut flipper_ui::switcher::Recents,
-    stack: &mut Vec<(&'static demo::Menu, i32, i32)>,
+    stack: &mut Vec<(&'static menu::Menu, i32, i32)>,
     name: &str,
     kind: flipper_ui::switcher::Kind,
     net: &flipper_ui::net::Net,
@@ -40,11 +40,11 @@ pub(crate) fn launch_card(
         // so Close lands where walking in would have.
         recents.open(name, kind);
         stack.truncate(1);
-        stack.push((&demo::SETTINGS, 0, 0));
+        stack.push((&menu::SETTINGS, 0, 0));
         screen.set_screen(Screen::Manager);
         return;
     }
-    let Some(menu) = demo::card_menu(name) else {
+    let Some(menu) = menu::card_menu(name) else {
         eprintln!("switcher       no screen called {name}");
         recents.close(name);
         return;
@@ -54,7 +54,7 @@ pub(crate) fn launch_card(
     // have if the user had walked here.
     stack.truncate(1);
     stack.push((menu, 0, 0));
-    demo::apply_menu(screen, menu, net);
+    menu::apply_menu(screen, menu, net);
     screen.set_screen(Screen::Menu);
 }
 
@@ -63,7 +63,7 @@ pub(crate) fn launch_card(
 /// The card name for one of our own screens, when that is where the user is.
 pub(crate) fn open_screen(
     screen: flipper_ui::ui::Screen,
-    stack: &[(&'static demo::Menu, i32, i32)],
+    stack: &[(&'static menu::Menu, i32, i32)],
 ) -> Option<&'static str> {
     // The manager is a card of its own rather than a menu, so it is named here
     // rather than found in the stack. Its info page counts as being on it: the
@@ -77,7 +77,7 @@ pub(crate) fn open_screen(
     stack
         .last()
         .map(|(menu, _, _)| *menu)
-        .filter(|menu| demo::is_card_menu(menu))
+        .filter(|menu| menu::is_card_menu(menu))
         .map(|menu| menu.title)
 }
 

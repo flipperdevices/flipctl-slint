@@ -2,9 +2,9 @@
 
 #[cfg(feature = "device")]
 use crate::apps::{apply_manager, offer_labels, Deps, Installing, Shop, Step};
-use crate::demo;
 #[cfg(feature = "device")]
 use crate::detail;
+use crate::menu;
 #[cfg(feature = "device")]
 use crate::panel::Key;
 #[cfg(feature = "device")]
@@ -179,7 +179,7 @@ pub(crate) fn apply_text_input(
     screen.set_kb_tab_label(input.layout.tab_label().into());
     screen.set_kb_tab_focus(input.tab_focus());
     screen.set_kb_tab_pressed(input.tab_pressed());
-    screen.set_kb_buttons(demo::labels(&["Cancel", "", "", "", "Done"]));
+    screen.set_kb_buttons(menu::labels(&["Cancel", "", "", "", "Done"]));
     screen.set_kb_discard(input.discard.map_or(-1, |at| at as i32));
 }
 
@@ -607,7 +607,7 @@ impl crate::panel::Shell {
                                 flipper_ui::modem_manager::reset(&dev);
                             }
                             m.page = flipper_ui::modem::Page::Main;
-                            let trail = demo::crumb(&self.nav.stack, demo::Detail::Modem.title());
+                            let trail = menu::crumb(&self.nav.stack, menu::Detail::Modem.title());
                             self.screen.set_breadcrumb(trail.as_str().into());
                             self.screen.set_screen(Screen::Modem);
                         }
@@ -629,7 +629,7 @@ impl crate::panel::Shell {
             self.net.set_airplane(false);
             flipper_ui::modem_manager::reset_all_after(flipper_ui::modem_manager::RADIO_SETTLE);
             // menu.js proceeds to the action the dialog interrupted.
-            self.open_detail(demo::Detail::Modem);
+            self.open_detail(menu::Detail::Modem);
             if let Some(detail::Live::Modem(m)) = self.detail_page.live.as_ref() {
                 m.switched();
             }

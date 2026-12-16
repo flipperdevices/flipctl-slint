@@ -5,9 +5,9 @@
 //! scenes draw, in the same order, restyled onto label/value rows.
 
 #[cfg(feature = "device")]
-use crate::demo;
-#[cfg(feature = "device")]
 use crate::dialog::{Dialog, DialogAct};
+#[cfg(feature = "device")]
+use crate::menu;
 #[cfg(feature = "device")]
 use crate::panel::Key;
 #[cfg(feature = "device")]
@@ -28,7 +28,7 @@ use flipper_ui::ui::DetailRow;
 use flipper_ui::update::{self, Image};
 use flipper_ui::watch::Watch;
 
-use super::demo::Detail;
+use super::menu::Detail;
 
 fn row(label: &str, value: &str) -> DetailRow {
     DetailRow { kind: 0, label: label.into(), value: value.into(), percent: 0, dim: false }
@@ -1165,7 +1165,7 @@ pub fn apply_modem(screen: &flipper_ui::ui::Root, m: &ModemScreen) {
         screen.set_modem_bars_item(signal.map_or(-1, |i| i as i32));
     }
     screen.set_modem_message(v.message.as_str().into());
-    screen.set_modem_buttons(super::demo::labels(&m.buttons()));
+    screen.set_modem_buttons(super::menu::labels(&m.buttons()));
 }
 
 impl Live {
@@ -1264,7 +1264,7 @@ impl Live {
             )),
             // Opened from a menu row this is `Live::modem` with that row's
             // modem. Opened by name, the first modem.
-            Detail::Modem => Live::modem(super::demo::modem_key(&[], 0)),
+            Detail::Modem => Live::modem(super::menu::modem_key(&[], 0)),
             Detail::Update => Live::Update(UpdateScreen::open()),
             Detail::Profile => Live::Profile(ProfileScreen::open()),
             Detail::Revisions => Live::Revisions(sysinfo::install()),
@@ -2504,7 +2504,7 @@ impl crate::panel::Shell {
                     m.page = page;
                 }
                 self.detail_page.offset = 0;
-                let trail = demo::crumb(&self.nav.stack, &format!("5G Modem > {}", page.title()));
+                let trail = menu::crumb(&self.nav.stack, &format!("5G Modem > {}", page.title()));
                 self.screen.set_breadcrumb(trail.as_str().into());
                 self.screen.set_screen(Screen::Detail);
                 self.detail_page.dirty = true;
@@ -2556,7 +2556,7 @@ impl crate::panel::Shell {
                 if let Some(Live::Modem(m)) = self.detail_page.live.as_mut() {
                     m.page = flipper_ui::modem::Page::Main;
                 }
-                let trail = demo::crumb(&self.nav.stack, demo::Detail::Modem.title());
+                let trail = menu::crumb(&self.nav.stack, menu::Detail::Modem.title());
                 self.screen.set_breadcrumb(trail.as_str().into());
                 self.screen.set_screen(Screen::Modem);
                 self.detail_page.dirty = true;
@@ -2566,7 +2566,7 @@ impl crate::panel::Shell {
                     self.detail_page.live = Some(system);
                     self.detail_page.offset = offset;
                 }
-                let trail = demo::crumb(&self.nav.stack, demo::Detail::System.title());
+                let trail = menu::crumb(&self.nav.stack, menu::Detail::System.title());
                 self.screen.set_breadcrumb(trail.as_str().into());
                 self.detail_page.dirty = true;
             }
@@ -2602,12 +2602,12 @@ impl crate::panel::Shell {
                 }
                 self.detail_page.live = Some(Live::Revisions(install));
                 self.detail_page.offset = 0;
-                let trail = demo::crumb(
+                let trail = menu::crumb(
                     &self.nav.stack,
                     &format!(
                         "{} > {}",
-                        demo::Detail::System.title(),
-                        demo::Detail::Revisions.title()
+                        menu::Detail::System.title(),
+                        menu::Detail::Revisions.title()
                     ),
                 );
                 self.screen.set_breadcrumb(trail.as_str().into());

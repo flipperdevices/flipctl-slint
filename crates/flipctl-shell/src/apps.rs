@@ -1,10 +1,10 @@
 //! The app list and the App Manager: their rows, labels and icons.
 
-use crate::demo;
 #[cfg(feature = "device")]
 use crate::dialog::{dialog_wrap, Dialog, DialogAct};
 #[cfg(all(feature = "device", feature = "wayland"))]
 use crate::hosted::{start_hosted, take_args};
+use crate::menu;
 #[cfg(feature = "device")]
 use crate::panel::{Key, Turn, EMPTY_BUTTONS};
 #[cfg(feature = "device")]
@@ -193,7 +193,7 @@ pub(crate) const MANAGER_TITLE: &str = "App Manager";
 
 /// The trail over the manager's info page, under Settings where the manager lives.
 pub(crate) fn manager_info_trail(app: &flipper_ui::AppEntry) -> String {
-    format!("> {} > {MANAGER_TITLE} > {}", demo::SETTINGS.title, app.name)
+    format!("> {} > {MANAGER_TITLE} > {}", menu::SETTINGS.title, app.name)
 }
 
 /// The manager's list: every installed app, flat, whatever folder it sits in, with
@@ -293,7 +293,7 @@ pub(crate) fn apply_manager(
         selected,
         &buttons,
         scroll,
-        &[demo::SETTINGS.title.into(), MANAGER_TITLE.into(), tab.into()],
+        &[menu::SETTINGS.title.into(), MANAGER_TITLE.into(), tab.into()],
     );
 }
 
@@ -1091,7 +1091,7 @@ impl crate::panel::Shell {
             self.screen.set_detail_at_start(false);
             self.screen.set_detail_at_end(false);
             let remove = if app.shipped() { "" } else { "Uninstall" };
-            self.screen.set_detail_buttons(demo::labels(&["", "", "", "Run", remove]));
+            self.screen.set_detail_buttons(menu::labels(&["", "", "", "Run", remove]));
             self.screen.set_breadcrumb(manager_info_trail(app).as_str().into());
             self.screen.set_screen(Screen::ManagerInfo);
             eprintln!("screen         app manager: {}", app.name);
