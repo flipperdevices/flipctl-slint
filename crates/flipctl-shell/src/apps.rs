@@ -1,12 +1,14 @@
 //! The app list and the App Manager: their rows, labels and icons.
 
+#[cfg(all(feature = "device", feature = "wayland"))]
+use crate::dialog::KbFor;
 #[cfg(feature = "device")]
 use crate::dialog::{dialog_wrap, wrap_log, Dialog, DialogAct};
 #[cfg(all(feature = "device", feature = "wayland"))]
 use crate::hosted::{start_hosted, take_args};
 use crate::menu;
 #[cfg(feature = "device")]
-use crate::panel::{Key, Turn, EMPTY_BUTTONS};
+use crate::panel::{Key, Opened, Turn, EMPTY_BUTTONS};
 #[cfg(feature = "device")]
 use crate::switcher::{front_card, open_screen, stash_front};
 #[cfg(feature = "device")]
@@ -1385,6 +1387,162 @@ impl crate::panel::Shell {
                 }
             }
         }
+    }
+
+    /// A desktop handing a bundle over, and the app in front asking for text, to
+    /// leave or to record. What comes back is whether it asked to leave, and for
+    /// home rather than back.
+    pub(crate) fn ipc_tick(&mut self, ipc: &mut Option<flipper_ui::ipc::Listener>) -> Option<bool> {
+        #[cfg_attr(not(feature = "wayland"), allow(unused_mut))]
+        let mut asked_leave: Option<bool> = None;
+        while let Some(req) = ipc.as_mut().and_then(|l| l.poll()) {
+            let path = match req.request.clone() {
+                flipper_ui::ipc::Request::Ping => {
+                    req.ok("flipctl");
+                    continue;
+                }
+                flipper_ui::ipc::Request::Open(path) => path,
+                flipper_ui::ipc::Request::Keyboard { title, text, pid } => {
+                    // Over the app that asked, and only while it is the one in front:
+                    // the keys are going to it, so it is the only one that can expect
+                    // them to come back as text.
+                    #[cfg(feature = "wayland")]
+                    {
+                        let asker = self
+                            .hosting
+                            .wl_front
+                            .as_deref()
+                            .filter(|_| {
+                                self.hosting.wl_drawn
+                                    && self.keyboard.input.is_none()
+                                    && self.usb.question.is_none()
+                            })
+                            .and_then(|name| self.hosting.wl_apps.iter().find(|a| a.name == name))
+                            .filter(|a| a.owns(pid));
+                        if let Some(app) = asker {
+                            eprintln!("app            {} asks for text", app.name);
+                            self.keyboard.input =
+                                Some(flipper_ui::keyboard::TextInput::new(&title, &text));
+                            self.keyboard.purpose = KbFor::App {
+                                name: app.name.clone(),
+                                asked: req,
+                                over: self.screen.get_screen(),
+                            };
+                            self.keyboard.dirty = true;
+                            self.press.cancel();
+                            self.screen.set_screen(Screen::TextInput);
+                            self.window.request_redraw();
+                        } else {
+                            req.refused("only the app in front can ask, one at a time");
+                        }
+                    }
+                    #[cfg(not(feature = "wayland"))]
+                    {
+                        let _ = (title, text, pid);
+                        req.refused("no app is in front");
+                    }
+                    continue;
+                }
+                flipper_ui::ipc::Request::Leave { pid, home } => {
+                    // Only from the app in front, the one the Back it answers went to.
+                    #[cfg(feature = "wayland")]
+                    {
+                        let asker = self
+                            .hosting
+                            .wl_front
+                            .as_deref()
+                            .and_then(|name| self.hosting.wl_apps.iter().find(|a| a.name == name))
+                            .filter(|a| a.owns(pid));
+                        if asker.is_some() {
+                            asked_leave = Some(home);
+                            req.done();
+                        } else {
+                            req.refused("only the app in front can leave");
+                        }
+                    }
+                    #[cfg(not(feature = "wayland"))]
+                    {
+                        let _ = (pid, home);
+                        req.refused("no app is in front");
+                    }
+                    continue;
+                }
+                flipper_ui::ipc::Request::ScreenRecord { pid } => {
+                    // From the app in front, which goes to the background as it is
+                    // answered so that what it records is the screen underneath.
+                    #[cfg(feature = "wayland")]
+                    {
+                        let asker = self
+                            .hosting
+                            .wl_front
+                            .as_deref()
+                            .filter(|_| self.hosting.rec_tap.is_none())
+                            .and_then(|name| self.hosting.wl_apps.iter().find(|a| a.name == name))
+                            .filter(|a| a.owns(pid))
+                            .map(|a| a.name.clone());
+                        match asker {
+                            Some(name) => match req
+                                .stream()
+                                .and_then(|s| flipper_ui::screen_rec::Tap::new(s, name.clone()))
+                            {
+                                Ok(tap) => {
+                                    eprintln!("app            {name} records the panel");
+                                    self.hosting.rec_tap = Some(tap);
+                                    asked_leave = Some(false);
+                                    self.screen.set_recording(true);
+                                    self.hosting.strip_for = None;
+                                }
+                                Err(e) => eprintln!("app            {name} cannot record: {e}"),
+                            },
+                            None => req.refused("only the app in front can record, one at a time"),
+                        }
+                    }
+                    #[cfg(not(feature = "wayland"))]
+                    {
+                        let _ = pid;
+                        req.refused("no app is in front");
+                    }
+                    continue;
+                }
+            };
+            if !menu::can_host_apps() {
+                req.err("cannot host apps");
+                continue;
+            }
+            // A file copied a second ago is listed too.
+            self.app_list.apps = flipper_ui::bundle::discover_all(&flipper_ui::app::roots());
+            self.app_list.dirty = true;
+            let at = match self.app_list.apps.iter().position(|a| a.bundle == path) {
+                Some(at) => at,
+                None => match flipper_ui::bundle::read(&path, &[]) {
+                    Ok(entry) => {
+                        self.app_list.apps.push(entry);
+                        self.app_list.apps.len() - 1
+                    }
+                    Err(flipper_ui::app::Skip::NotOurs) => {
+                        req.err("not a flipctl app");
+                        continue;
+                    }
+                    Err(flipper_ui::app::Skip::NotAppImage) => {
+                        req.err("not an AppImage");
+                        continue;
+                    }
+                    Err(flipper_ui::app::Skip::Unreadable(_)) => {
+                        req.err("not found");
+                        continue;
+                    }
+                },
+            };
+            let name = self.app_list.apps[at].name.clone();
+            match self.open_app(at, "from a desktop") {
+                #[cfg(feature = "wayland")]
+                Opened::Front => req.ok(&format!("front {name}")),
+                Opened::Queued => req.ok(&format!("queued {name}")),
+                Opened::Starting => req.ok(&format!("starting {name}")),
+                Opened::Refused => req.err(&format!("{name} cannot start; the panel says why")),
+            }
+        }
+        asked_leave
     }
 
     /// The Apps list, drawn again once it is the screen and something changed.
