@@ -326,6 +326,38 @@ impl crate::panel::Shell {
         }
     }
 
+    /// The boot menu, while it is the screen: what landed on its own, and the
+    /// view it produces.
+    pub(crate) fn boot_tick(&mut self) {
+        if self.screen.get_screen() == Screen::Boot {
+            if let Some(menu) = self.boot_screen.menu.as_mut() {
+                if menu.tick() {
+                    apply_boot(&self.screen, menu);
+                }
+                // The same acknowledgement the standalone menu gives, because it
+                // is the same menu and the same commitment: from here the machine
+                // is on its way to another kernel. A factory reset of the running
+                // profile ends the same way, by a reboot rather than a boot, and
+                // the standalone menu has no running profile to reset.
+                //
+                // On the edge, once, not once a frame: a reboot the system manager
+                // refuses puts the machine back in the menu, and the next thing it
+                // commits to has its own acknowledgement.
+                let view = menu.view();
+                let committing = !view.booting.is_empty() || view.going_down;
+                if committing != self.boot_screen.buzzed {
+                    self.boot_screen.buzzed = committing;
+                    if let Some(buzz) = self.buzz.as_mut().filter(|_| committing) {
+                        // A step above the per-key tick and below the hardest thing
+                        // the motor can do: the difference between saying "that is
+                        // happening now" and startling someone.
+                        buzz.play(2, 0);
+                    }
+                }
+            }
+        }
+    }
+
     /// The home screen, from wherever we are: what Back would drop on the way out of
     /// each screen, dropped at once, and the menu back to its top. Esc does this from
     /// our own screens, and an app does it with `POST /home` for an Esc it leaves.

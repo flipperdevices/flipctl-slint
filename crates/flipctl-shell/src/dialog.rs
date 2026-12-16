@@ -439,6 +439,29 @@ impl crate::panel::Shell {
         }
     }
 
+    /// The pad, read even when another screen is up, so a stroke that started
+    /// elsewhere does not arrive as one jump the moment the keyboard opens.
+    pub(crate) fn pad_tick(&mut self) {
+        while let Some(touch) = self.pad.as_mut().and_then(flipper_ui::evdev::TouchpadSource::poll)
+        {
+            if self.screen.get_screen() != Screen::TextInput {
+                continue;
+            }
+            let Some(input) = self.keyboard.input.as_mut() else { continue };
+            if input.touch(touch) {
+                // A tick per key the finger crossed, which is the prototype's
+                // one use of the motor.
+                if let Some(buzz) = self.buzz.as_mut() {
+                    // The lightest click the library has, cut short: it fires
+                    // once per key a stroke slides over, so it has to read as
+                    // texture rather than as an event.
+                    buzz.play(3, 10);
+                }
+            }
+            self.keyboard.dirty = true;
+        }
+    }
+
     pub(crate) fn text_input_key(&mut self, event: flipper_ui::KeyEvent) -> Key {
         if let Some(input) = self.keyboard.input.as_mut() {
             // The two labelled keys invert their own button. The action is

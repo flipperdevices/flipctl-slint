@@ -134,6 +134,10 @@ pub(crate) struct Shell {
     /// Set when an app is launched, so the keys pressed before it existed are dropped
     /// rather than acted on as if they were aimed at it.
     pub(crate) drop_pending: bool,
+    /// The touchpad, which only the text-input screen reads.
+    pub(crate) pad: Option<flipper_ui::evdev::TouchpadSource>,
+    /// The vibration motor.
+    pub(crate) buzz: Option<flipper_ui::haptic::Haptic>,
 }
 
 /// A press that is shown before it is acted on.
@@ -281,7 +285,7 @@ pub fn panel(
     };
     #[cfg(feature = "wayland")]
     use crate::hosted::{paint_status, portrait_status, Away, Hosting, BROWSER_BUNDLE};
-    use crate::screens::{apply_boot, apply_idle, apply_status, apply_wifi, BootScreen, Home};
+    use crate::screens::{apply_idle, apply_status, apply_wifi, BootScreen, Home};
     use crate::switcher::{card_of, front_card, launch_card, open_screen, stash_front, Deck};
     use crate::{detail, menu, wifi};
 
@@ -354,9 +358,9 @@ pub fn panel(
     // under a compositor, and never fatal. Neither exists on every board, and the
     // pad reaches only the text-input screen, so a missing one costs that screen
     // a way in rather than costing anything else.
-    let mut pad =
+    let pad =
         if headless || wayland { None } else { flipper_ui::evdev::TouchpadSource::open().ok() };
-    let mut buzz = if headless || wayland { None } else { flipper_ui::haptic::Haptic::open().ok() };
+    let buzz = if headless || wayland { None } else { flipper_ui::haptic::Haptic::open().ok() };
     // The LEDs are ours for the life of the process, on the same terms: the group
     // settings first, since the network LEDs' colours are worked out under them.
     // On a thread: the saved settings are in the metadata partition, which takes
@@ -555,6 +559,8 @@ pub fn panel(
         net: radios,
         frame: Vec::new(),
         drop_pending: false,
+        pad,
+        buzz,
     };
     shell.screen.show().expect("show");
     // The bench makes frames by walking the menu selection, so it has to be on the
@@ -1958,23 +1964,7 @@ pub fn panel(
         // The pad, which only the text-input screen has anything to do with. Read
         // even when another screen is up so a stroke that started elsewhere does
         // not arrive as one enormous jump the moment the keyboard opens.
-        while let Some(touch) = pad.as_mut().and_then(flipper_ui::evdev::TouchpadSource::poll) {
-            if shell.screen.get_screen() != Screen::TextInput {
-                continue;
-            }
-            let Some(input) = shell.keyboard.input.as_mut() else { continue };
-            if input.touch(touch) {
-                // A tick per key the finger crossed, which is the prototype's
-                // one use of the motor.
-                if let Some(buzz) = buzz.as_mut() {
-                    // The lightest click the library has, cut short: it fires
-                    // once per key a stroke slides over, so it has to read as
-                    // texture rather than as an event.
-                    buzz.play(3, 10);
-                }
-            }
-            shell.keyboard.dirty = true;
-        }
+        shell.pad_tick();
 
         // The text-input screen. Its cells are rebuilt only when something moved:
         // the number row's wave, a press flash and the caret's blink are the only
@@ -1985,33 +1975,7 @@ pub fn panel(
         // its own -- the profile read, the popup's two reads, an action finishing,
         // the countdown running out, the boot answering -- and then the view it
         // produces, mapped onto this program's own components.
-        if shell.screen.get_screen() == Screen::Boot {
-            if let Some(menu) = shell.boot_screen.menu.as_mut() {
-                if menu.tick() {
-                    apply_boot(&shell.screen, menu);
-                }
-                // The same acknowledgement the standalone menu gives, because it
-                // is the same menu and the same commitment: from here the machine
-                // is on its way to another kernel. A factory reset of the running
-                // profile ends the same way, by a reboot rather than a boot, and
-                // the standalone menu has no running profile to reset.
-                //
-                // On the edge, once, not once a frame: a reboot the system manager
-                // refuses puts the machine back in the menu, and the next thing it
-                // commits to has its own acknowledgement.
-                let view = menu.view();
-                let committing = !view.booting.is_empty() || view.going_down;
-                if committing != shell.boot_screen.buzzed {
-                    shell.boot_screen.buzzed = committing;
-                    if let Some(buzz) = buzz.as_mut().filter(|_| committing) {
-                        // A step above the per-key tick and below the hardest thing
-                        // the motor can do: the difference between saying "that is
-                        // happening now" and startling someone.
-                        buzz.play(2, 0);
-                    }
-                }
-            }
-        }
+        shell.boot_tick();
 
         // Advance the dependency flow. Each stage hands over on its own channel,
         // so nothing here waits on a subprocess.
