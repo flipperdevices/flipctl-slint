@@ -45,6 +45,15 @@ impl PanelOut {
         }
     }
 
+    /// How long the newest key took to reach us, where the sink can tell.
+    fn key_age(&mut self) -> Option<std::time::Duration> {
+        match self {
+            Self::Kms(_) => None,
+            #[cfg(feature = "wayland")]
+            Self::Wl(s) => s.key_age(),
+        }
+    }
+
     /// Keys, for the sink that also carries them. The KMS path reads evdev itself.
     fn poll_key(&mut self) -> Option<flipper_ui::KeyEvent> {
         match self {
@@ -561,6 +570,7 @@ pub fn panel(
             strip_for: None,
             rec_tap: None,
             app_frames: 0,
+            key_sent: None,
             app_capture: Duration::ZERO,
             app_commit: Duration::ZERO,
             app_counted: Instant::now(),
@@ -634,6 +644,8 @@ pub fn panel(
     // Set when a key is handled, cleared by the next commit, so the log shows the
     // real key-to-frame delay rather than a guess.
     let mut key_at: Option<Instant> = None;
+    // How long the press being handled took to reach us, where the sink can tell.
+    let mut key_waited: Option<Duration> = None;
 
     let mut frames = 0u64;
     // Commit latency is the number that matters: the SPI transfer alone is
@@ -749,6 +761,14 @@ pub fn panel(
             while let Some(event) = input.poll() {
                 pending_input.push(event);
             }
+        }
+        // How long the newest press took to reach us, from whichever stamped it.
+        let age = input
+            .as_mut()
+            .and_then(EvdevSource::key_age)
+            .or_else(|| shell.sink.as_mut().and_then(PanelOut::key_age));
+        if age.is_some() {
+            key_waited = age;
         }
         // What a press arrives on, whichever this build reads: the buttons and the pad
         // on their own, or the compositor's connection. The turn's wait ends on any.
@@ -1359,7 +1379,8 @@ pub fn panel(
         // does render, and taking the panel back forces one, so nothing is lost.
         let damage =
             if app_owns_panel { None } else { render_into(&shell.window, &mut shell.frame) };
-        render_total += render_start.elapsed();
+        let render = render_start.elapsed();
+        render_total += render;
         // Slint is told to treat every render as a new buffer, so `frame` is complete
         // whatever the damage says, and claiming all of it is honest.
         let damage = match (damage, taking_back) {
@@ -1405,10 +1426,13 @@ pub fn panel(
                 flipper_ui::logline!("flipctl        first frame on the panel");
             }
             if let Some(t) = key_at.take() {
+                let waited = key_waited
+                    .take()
+                    .map_or("-".to_string(), |w| format!("{:.1}", w.as_secs_f32() * 1000.0));
                 eprintln!(
-                    "latency        key -> commit {:.1}ms (render {:.1} commit {:.1})",
+                    "latency        key -> commit {:.1}ms (waited {waited} render {:.1} commit {:.1})",
                     t.elapsed().as_secs_f32() * 1000.0,
-                    render_total.as_secs_f32() * 0.0,
+                    render.as_secs_f32() * 1000.0,
                     took.as_secs_f32() * 1000.0
                 );
             }

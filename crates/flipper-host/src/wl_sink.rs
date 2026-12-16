@@ -63,6 +63,8 @@ struct State {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     busy: [bool; BUFFERS],
     keys: VecDeque<KeyEvent>,
+    /// The compositor's millisecond stamp on the newest key, until it is asked for.
+    key_time: Option<u32>,
 }
 
 impl WlSink {
@@ -147,6 +149,19 @@ impl WlSink {
     /// True once the compositor or the user has asked us to go away.
     pub fn closed(&self) -> bool {
         self.state.closed
+    }
+
+    /// How long ago the newest key was pressed, once per key.
+    ///
+    /// The compositor stamps a key with libinput's time, which is CLOCK_MONOTONIC in
+    /// milliseconds, so this is how long a press took to reach us.
+    pub fn key_age(&mut self) -> Option<std::time::Duration> {
+        let then = self.state.key_time.take()?;
+        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: one timespec, written by the call.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+        let ms = (now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000) as u32;
+        Some(std::time::Duration::from_millis(u64::from(ms.wrapping_sub(then))))
     }
 
     /// The connection's descriptor, readable when the compositor has said something:
@@ -361,7 +376,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     ) {
         // Wayland carries evdev keycodes, which is the same space the panel's own
         // input driver uses, so the existing mapping applies unchanged.
-        if let wl_keyboard::Event::Key { key, state: s, .. } = event {
+        if let wl_keyboard::Event::Key { key, state: s, time, .. } = event {
+            state.key_time = Some(time);
             if let Ok(code) = u16::try_from(key) {
                 if let Some(k) = FlipperKey::from_evdev(code) {
                     let down = matches!(s, WEnum::Value(wl_keyboard::KeyState::Pressed));
