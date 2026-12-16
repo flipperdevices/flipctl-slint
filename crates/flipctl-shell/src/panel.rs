@@ -81,6 +81,7 @@ pub(crate) enum Opened {
 /// Everything the loop knows about what is on the panel and what it is doing.
 #[cfg(all(feature = "device", feature = "slint"))]
 pub(crate) struct Shell {
+    pub(crate) window: std::rc::Rc<slint::platform::software_renderer::MinimalSoftwareWindow>,
     pub(crate) screen: flipper_ui::ui::Root,
     pub(crate) home: crate::screens::Home,
     pub(crate) app_list: crate::apps::AppList,
@@ -103,8 +104,15 @@ pub(crate) struct Shell {
     pub(crate) press: Flash,
     /// How long a press shows before it acts.
     pub(crate) flash: std::time::Duration,
+    /// Radio state for the Network rows. Polled off-thread: `nmcli` takes tens of
+    /// milliseconds at best and the render loop cannot wait on it.
+    pub(crate) net: flipper_ui::net::NetSource,
     /// The radios, as the Network rows last saw them.
     pub(crate) net_now: flipper_ui::net::Net,
+    /// Frame buffer is allocated once and reused, so the steady state does not
+    /// allocate. flipctl inherits this requirement; the boot menu and the
+    /// installer benefit from it.
+    pub(crate) frame: Vec<flipper_ui::pixel::Gray8>,
 }
 
 /// A press that is shown before it is acted on.
@@ -236,16 +244,14 @@ pub fn panel(
         Step, MANAGER_TITLE,
     };
     use crate::dialog::{
-        apply_choice, apply_text_input, dialog_wrap, wrap_log, Dialog, DialogAct, KbFor, Keyboard,
-        Modal, UsbAsk, DIALOG_MAX_LINES, DIALOG_TEXT_W, KB_WARNING_W,
+        apply_choice, apply_text_input, dialog_wrap, kb_warning, wrap_log, Dialog, DialogAct,
+        KbFor, Keyboard, Modal, UsbAsk, DIALOG_MAX_LINES, DIALOG_TEXT_W, KB_WARNING_W,
     };
     #[cfg(feature = "wayland")]
     use crate::hosted::{
         paint_status, portrait_status, start_hosted, take_args, Away, Hosting, BROWSER_BUNDLE,
     };
     use crate::screens::{apply_boot, apply_idle, apply_status, apply_wifi, BootScreen, Home};
-    #[cfg(feature = "wayland")]
-    use crate::switcher::grey_image;
     use crate::switcher::{card_of, front_card, launch_card, open_screen, stash_front, Deck};
     use crate::{demo, detail, wifi};
 
@@ -374,11 +380,9 @@ pub fn panel(
         return Err(std::io::Error::other("rebuild with --features remote"));
     }
 
-    let window = FlipperSlintPlatform::install();
-    // Radio state for the Network rows. Polled off-thread: `nmcli` takes tens of
-    // milliseconds at best and the render loop cannot wait on it.
-    let net = flipper_ui::net::NetSource::spawn();
+    let radios = flipper_ui::net::NetSource::spawn();
     let mut shell = Shell {
+        window: FlipperSlintPlatform::install(),
         screen: demo::build(),
         home: Home {
             idle: flipper_ui::status::Idle::read_all(),
@@ -515,7 +519,9 @@ pub fn panel(
         },
         press: Flash::default(),
         flash: Duration::from_millis(timing::PRESS_FLASH_MS as u64),
-        net_now: net.get(),
+        net_now: radios.get(),
+        net: radios,
+        frame: Vec::new(),
     };
     shell.screen.show().expect("show");
     // The bench makes frames by walking the menu selection, so it has to be on the
@@ -556,172 +562,6 @@ pub fn panel(
     // kept here.
     #[cfg(feature = "remote")]
     let mut app_frame_seen: Vec<flipper_ui::pixel::Gray8> = Vec::new();
-
-    // Frame buffer is allocated once and reused, so the steady state does not
-    // allocate. flipctl inherits this requirement; the boot menu and the
-    // installer benefit from it.
-    let mut frame = Vec::new();
-
-    // The app a pending question belongs to, by name. Its card is what the user is
-    // looking at while the question is up.
-    // Start the install for one app, from the answer already given. Both the dialog's
-    // Install and the log's Retry come through here, so a retry cannot drift from a
-    // first attempt.
-    macro_rules! start_install {
-        ($idx:expr, $missing:expr) => {{
-            let (log_tx, log_rx) = std::sync::mpsc::channel();
-            let (done_tx, done_rx) = std::sync::mpsc::channel();
-            let m = $missing;
-            let mine = m.clone();
-            std::thread::Builder::new()
-                .name("dep-install".into())
-                .spawn(move || {
-                    let r = flipper_ui::app::install(&m, |line| {
-                        let _ = log_tx.send(line);
-                    });
-                    let _ = done_tx.send(r);
-                })
-                .ok();
-            shell.deps_view.log.clear();
-            shell.deps_view.offset = 0;
-            shell.deps_view.follow = true;
-            shell.deps_view.detached = false;
-            shell.deps_view.missing = Some(mine);
-            shell.deps_view.stage = Some(Deps::Installing($idx, log_rx, done_rx));
-        }};
-    }
-
-    // The pending install, but only while its log is what the panel is showing. An
-    // install whose log has been put aside is not in front of anything, and treating it
-    // as the front card is how its tile ended up holding a picture of the menu: the
-    // frame is stashed under the front card's name, here and once a second after.
-    macro_rules! pending_front {
-        () => {
-            if shell.deps_view.detached {
-                None
-            } else {
-                pending_app!()
-            }
-        };
-    }
-
-    macro_rules! pending_app {
-        () => {
-            match shell.deps_view.stage.as_ref() {
-                Some(
-                    Deps::Checking(i, _)
-                    | Deps::Asking(i, _)
-                    | Deps::Installing(i, ..)
-                    | Deps::Done(i, _),
-                ) => shell.app_list.apps.get(*i as usize).map(|a| a.name.as_str()),
-                None => None,
-            }
-        };
-    }
-
-    // Set the app at this index going: check what it needs, on a thread, and put its
-    // card in the deck. Ok on its row and a desktop handing its bundle over both come
-    // through here, so the two cannot drift.
-    macro_rules! begin_app {
-        ($at:expr) => {{
-            let at: i32 = $at;
-            // The runtime an app is run through has to be there before anything else
-            // happens: checked here rather than at the launch, so the answer is a
-            // question on the panel and not a key that does nothing. Said the way the
-            // unported rows say it, since it is the same kind of answer.
-            let refused = shell.app_list.apps.get(at as usize).and_then(|entry| {
-                flipper_ui::app::launcher_for(&shell.app_list.apps, entry)
-                    .err()
-                    .map(|why| (entry.name.clone(), why))
-            });
-            if let Some((name, why)) = refused {
-                eprintln!("app            {name} {why}");
-                let mut lines = vec![name];
-                lines.extend(dialog_wrap(&why.split(' ').map(str::to_string).collect::<Vec<_>>()));
-                shell.modal.dialog =
-                    Some(Dialog { lines, left: "Back", right: "", act: DialogAct::None });
-            } else if let Some(entry) = shell.app_list.apps.get(at as usize).cloned() {
-                let (tx, rx) = std::sync::mpsc::channel();
-                let for_check = entry.clone();
-                std::thread::Builder::new()
-                    .name("dep-check".into())
-                    .spawn(move || {
-                        let _ = tx.send(flipper_ui::app::missing(&for_check));
-                    })
-                    .ok();
-                let front = front_card(
-                    pending_front!(),
-                    open_screen(shell.screen.get_screen(), &shell.nav.stack),
-                );
-                stash_front(&mut shell.deck.recents, front, &frame);
-                // In the stack from the moment it is started, not from the moment it
-                // succeeds: an app waiting on an install is something the user set
-                // going, and its card is how they get back to the question.
-                shell.deck.recents.open(&entry.name, flipper_ui::switcher::Kind::App);
-                // Where Back from the app, or from its install, comes back to: the
-                // step it was started from, which in the manager is the info page.
-                shell.deck.launched_from = match shell.screen.get_screen() {
-                    from @ (Screen::Manager | Screen::ManagerInfo) => from,
-                    _ => Screen::Apps,
-                };
-                shell.deps_view.stage = Some(Deps::Checking(at, rx));
-                shell.deps_view.log.clear();
-                shell.deps_view.offset = 0;
-            }
-            shell.deps_view.stage.is_some()
-        }};
-    }
-
-    // Back to the menu a screen was opened from, with that level's own crumb.
-    //
-    // Every screen that is not the menu leaves it the same way, and the trail has
-    // to come back with it: the main menu draws none and a submenu draws its own.
-    macro_rules! menu_again {
-        () => {{
-            let menu = shell.nav.stack.last().unwrap().0;
-            demo::apply_menu(&shell.screen, menu, &shell.net_now);
-            shell.screen.set_breadcrumb(demo::menu_trail(menu).as_str().into());
-            shell.screen.set_screen(Screen::Menu);
-        }};
-    }
-
-    // Closing the boot menu discards whatever it armed.
-    //
-    // An arm is a whole kernel and initrd loaded into the kexec staging area, ready
-    // for a boot that is now not happening, and the kernel holds one image at a
-    // time. Leaving it there costs that memory until something boots or arms again.
-    macro_rules! close_boot {
-        () => {
-            if let Some(menu) = shell.boot_screen.menu.take() {
-                if menu.holds_an_arm() {
-                    flipper_ui::boot::disarm();
-                    // The same sink as everything else the boot menu says, which is
-                    // /dev/kmsg: the initramfs menu has no journal, and a story told
-                    // half in dmesg and half in the journal is one nobody finds.
-                    flipper_ui::logline!("boot menu      closed, disarming");
-                }
-            }
-        };
-    }
-
-    // The line under the text field, for whatever the keyboard is collecting.
-    macro_rules! kb_warning {
-        ($input:expr) => {
-            match &shell.keyboard.purpose {
-                KbFor::Profile(name) => {
-                    let being =
-                        flipper_ui::boot::Profile { name: name.clone(), ..Default::default() };
-                    let existing =
-                        shell.boot_screen.menu.as_ref().map(|m| m.profiles()).unwrap_or(&[]);
-                    flipper_ui::boot::rename_warning(&$input.text, &being, existing)
-                }
-                KbFor::Passphrase { error, .. } if !error.is_empty() => error.clone(),
-                KbFor::Passphrase { .. } => wifi::passphrase_warning(&$input.text).into(),
-                #[cfg(feature = "wayland")]
-                KbFor::App { .. } => String::new(),
-            }
-        };
-    }
 
     // Animated icons advance while a row is selected. Driven here rather than by
     // Slint's animation-tick so the loop knows a repaint is due.
@@ -788,31 +628,6 @@ pub fn panel(
     // Off for now: the question is only asked from the Settings row.
     const USB_ASK_ON_PLUG: bool = false;
 
-    // Put the question up, over whatever is on the panel. Over an app, the app's
-    // last frame goes under the wash and the panel is ours until it is answered.
-    macro_rules! ask_usb_power {
-        ($port:expr) => {{
-            let port: flipper_ui::usb_pd::Port = $port;
-            #[cfg(feature = "wayland")]
-            {
-                let backdrop = shell
-                    .hosting
-                    .wl_front
-                    .as_ref()
-                    .filter(|_| shell.hosting.wl_drawn)
-                    .and_then(|front| shell.hosting.wl_apps.iter_mut().find(|a| &a.name == front))
-                    .and_then(|a| a.session.latest());
-                shell.screen.set_choice_has_backdrop(backdrop.is_some());
-                if let Some(grey) = backdrop {
-                    shell.screen.set_choice_backdrop(grey_image(&grey, PANEL_W, PANEL_H));
-                }
-            }
-            shell.press.cancel();
-            shell.usb.question = Some((flipper_ui::usb_power::choice(&port), port));
-            shell.usb.dirty = true;
-        }};
-    }
-
     let report = |frames: u64,
                   started: &Instant,
                   render_total: Duration,
@@ -828,217 +643,6 @@ pub fn panel(
             eprintln!("throughput    {:.1} fps sustained", frames as f32 / elapsed.as_secs_f32());
         }
     };
-
-    // An app asked for from outside the list, by a desktop handing its bundle over or
-    // by a network that wants signing in: to the front if it is already on the panel,
-    // left alone if its install is under way, and otherwise started from the list open
-    // on its own folder with it selected, so an install question lands where a press
-    // on its row would have put it.
-    macro_rules! open_app {
-        ($at:expr, $why:expr) => {'open: {
-            let at: usize = $at;
-            let name = shell.app_list.apps[at].name.clone();
-            #[cfg(feature = "wayland")]
-            if shell.hosting.wl_apps.iter().any(|a| a.name == name) {
-                shell.deck.switcher = None;
-                shell.hosting.wl_front = Some(name.clone());
-                shell.hosting.wl_since = Instant::now();
-                shell.hosting.wl_drawn = false;
-                shell.hosting.wl_fresh = true;
-                shell.screen.set_screen(Screen::Apps);
-                shell.deck.launched_from = Screen::Apps;
-                shell.deck.recents.open(&name, flipper_ui::switcher::Kind::App);
-                eprintln!("app            front is {name} (opened {})", $why);
-                break 'open Opened::Front;
-            }
-            if shell.deps_view.stage.is_some() && pending_app!() == Some(name.as_str()) {
-                shell.deps_view.detached = false;
-                break 'open Opened::Queued;
-            }
-            shell.deck.switcher = None;
-            shell.app_list.path = shell.app_list.apps[at].group.clone();
-            let rows = app_rows(&shell.app_list.apps, &shell.app_list.path);
-            shell.app_list.selected =
-                rows.iter().position(|r| matches!(r, AppRow::App(i) if *i == at)).unwrap_or(0)
-                    as i32;
-            shell.app_list.scroll = 0;
-            apply_app_list(
-                &shell.screen,
-                &app_labels(&shell.app_list.apps, &rows, &shell.app_list.path),
-                shell.app_list.selected,
-                &EMPTY_BUTTONS,
-                shell.app_list.scroll,
-                &shell.app_list.path,
-            );
-            shell.screen.set_screen(Screen::Apps);
-            eprintln!("app            {name} opened {}", $why);
-            if begin_app!(at as i32) {
-                Opened::Starting
-            } else {
-                Opened::Refused
-            }
-        }};
-    }
-
-    // The keyboard an app asked for, put away: the app gets what was typed, or None
-    // for a cancel, and the panel back with its current frame. Our own screen goes
-    // back to the one it was over, unless something else has changed it since.
-    #[cfg(feature = "wayland")]
-    macro_rules! app_kb_done {
-        ($typed:expr) => {
-            if let KbFor::App { name, asked, over } =
-                std::mem::replace(&mut shell.keyboard.purpose, KbFor::Profile(String::new()))
-            {
-                let typed: Option<String> = $typed;
-                eprintln!(
-                    "app            {name} text {}",
-                    if typed.is_some() { "typed" } else { "cancelled" }
-                );
-                asked.typed(typed.as_deref());
-                shell.keyboard.input = None;
-                shell.press.cancel();
-                if shell.screen.get_screen() == Screen::TextInput {
-                    shell.screen.set_screen(over);
-                }
-                shell.hosting.wl_fresh = true;
-                window.request_redraw();
-            }
-        };
-    }
-
-    // Open one of the detail screens from the menu row under the cursor.
-    macro_rules! open_detail {
-        ($which:expr) => {{
-            let which: demo::Detail = $which;
-            // A `5G Modem` entry opens its own modem.
-            shell.detail_page.live = Some(if which == demo::Detail::Modem {
-                detail::Live::modem(demo::modem_key(
-                    &demo::rows(shell.nav.stack.last().unwrap().0),
-                    shell.nav.selected,
-                ))
-            } else {
-                detail::Live::open(which)
-            });
-            shell.detail_page.parked = None;
-            shell.detail_page.offset = 0;
-            shell.detail_page.qr = false;
-            // Build the rows now rather than waiting for the poller: its first fetch
-            // can equal the value the watch started with, in which case it never
-            // reports dirty and the previous screen's rows would stay.
-            shell.detail_page.dirty = true;
-            shell.detail_page.applying = detail::Applying::No;
-            shell.detail_page.apply_rx = None;
-            // Push the crumb so the trail reads "> Settings > Battery info", which is
-            // what the prototype's stack-derived breadcrumb gives.
-            shell.nav.stack.last_mut().unwrap().1 = shell.nav.selected;
-            shell.nav.stack.last_mut().unwrap().2 = shell.nav.scroll;
-            let trail = demo::crumb(&shell.nav.stack, which.title());
-            shell.screen.set_breadcrumb(trail.as_str().into());
-            shell.screen.set_screen(match which {
-                demo::Detail::Ethernet => Screen::Ethernet,
-                demo::Detail::Modem => Screen::Modem,
-                _ => Screen::Detail,
-            });
-            eprintln!("detail         {}", which.title());
-        }};
-    }
-
-    // Turn Debug Mode, which adds or drops rows above its own and in the main menu, so
-    // each level of the stack, the open one included, is pointed back at the row it
-    // had selected. The Debug Mode row and the System Update page both come here.
-    macro_rules! set_debug {
-        ($on:expr) => {{
-            let on: bool = $on;
-            let top = shell.nav.stack.last_mut().unwrap();
-            (top.1, top.2) = (shell.nav.selected, shell.nav.scroll);
-            let held: Vec<_> = shell
-                .nav
-                .stack
-                .iter()
-                .map(|(menu, sel, _)| demo::rows(menu).get(*sel as usize).copied())
-                .collect();
-            flipper_ui::settings::set_debug_mode(on);
-            eprintln!("settings       debug mode {}", if on { "on" } else { "off" });
-            for ((menu, sel, scroll), row) in shell.nav.stack.iter_mut().zip(held) {
-                let Some(row) = row else { continue };
-                if let Some(at) = demo::rows(menu).iter().position(|r| std::ptr::eq(*r, row)) {
-                    let moved = at as i32 - *sel;
-                    *sel += moved;
-                    *scroll = (*scroll + moved).max(0);
-                }
-            }
-            (_, shell.nav.selected, shell.nav.scroll) = *shell.nav.stack.last().unwrap();
-            demo::apply_menu(&shell.screen, shell.nav.stack.last().unwrap().0, &shell.net_now);
-        }};
-    }
-
-    // Flip a toggle row. Debug Mode adds or drops rows above it and in the main menu,
-    // so each level of the stack, the open one included, is pointed back at the row
-    // it had selected.
-    macro_rules! toggle {
-        ($row:expr) => {{
-            match $row.act {
-                demo::Act::DebugMode => set_debug!(!flipper_ui::settings::debug_mode()),
-                _ => {
-                    net.set_airplane(!shell.net_now.airplane);
-                    // Back on, every modem starts its search afresh.
-                    if shell.net_now.airplane {
-                        flipper_ui::modem_manager::reset_all_after(
-                            flipper_ui::modem_manager::RADIO_SETTLE,
-                        );
-                    }
-                }
-            }
-        }};
-    }
-
-    // The home screen, from wherever we are: what Back would drop on the way out of
-    // each screen, dropped at once, and the menu back to its top. Esc does this from
-    // our own screens, and an app does it with `POST /home` for an Esc it leaves.
-    macro_rules! go_home {
-        () => {{
-            close_boot!();
-            shell.detail_page.live = None;
-            shell.detail_page.parked = None;
-            shell.detail_page.qr = false;
-            shell.detail_page.eth_open = false;
-            shell.detail_page.eth_scroll = 0.0;
-            shell.wifi_page.live = None;
-            shell.wifi_page.op = None;
-            shell.wifi_page.toast = None;
-            shell.wifi_page.modal = wifi::Modal::None;
-            shell.app_list.path.clear();
-            shell.app_list.selected = 0;
-            shell.app_list.scroll = 0;
-            shell.mgr.info = None;
-            // An install keeps going and its card leads back to the log, as when Back
-            // leaves it; a finished one goes, with the card of a failure.
-            match shell.deps_view.stage.take() {
-                Some(stage @ Deps::Installing(..)) if !shell.deps_view.detached => {
-                    shell.deps_view.stage = Some(stage);
-                    stash_front(
-                        &mut shell.deck.recents,
-                        pending_app!().map(str::to_string),
-                        &frame,
-                    );
-                    shell.deps_view.detached = true;
-                }
-                Some(Deps::Done(idx, Err(_))) if !shell.deps_view.detached => {
-                    if let Some(entry) = shell.app_list.apps.get(idx as usize) {
-                        shell.deck.recents.close(&entry.name);
-                    }
-                }
-                Some(Deps::Done(..)) if !shell.deps_view.detached => {}
-                other => shell.deps_view.stage = other,
-            }
-            shell.nav.stack.truncate(1);
-            (_, shell.nav.selected, shell.nav.scroll) = shell.nav.stack[0];
-            demo::apply_menu(&shell.screen, shell.nav.stack[0].0, &shell.net_now);
-            shell.screen.set_breadcrumb("".into());
-            shell.screen.set_screen(Screen::Idle);
-            window.request_redraw();
-        }};
-    }
 
     loop {
         // The app in front asked for the background: for Back on its first step, or,
@@ -1084,7 +688,7 @@ pub fn panel(
                             shell.keyboard.dirty = true;
                             shell.press.cancel();
                             shell.screen.set_screen(Screen::TextInput);
-                            window.request_redraw();
+                            shell.window.request_redraw();
                         } else {
                             req.refused("only the app in front can ask, one at a time");
                         }
@@ -1187,7 +791,7 @@ pub fn panel(
                 },
             };
             let name = shell.app_list.apps[at].name.clone();
-            match open_app!(at, "from a desktop") {
+            match shell.open_app(at, "from a desktop") {
                 #[cfg(feature = "wayland")]
                 Opened::Front => req.ok(&format!("front {name}")),
                 Opened::Queued => req.ok(&format!("queued {name}")),
@@ -1217,7 +821,7 @@ pub fn panel(
         #[cfg(feature = "wayland")]
         if matches!(&shell.keyboard.purpose, KbFor::App { name, .. } if shell.hosting.wl_front.as_deref() != Some(name.as_str()))
         {
-            app_kb_done!(None);
+            shell.app_kb_done(None);
         }
 
         #[cfg(feature = "remote")]
@@ -1230,7 +834,7 @@ pub fn panel(
                 // covered, and sending that is how a viewer ended up watching a
                 // spinner over an app that had already started.
                 let showing: &[flipper_ui::pixel::Gray8] =
-                    if app_frame_seen.is_empty() { &frame } else { &app_frame_seen };
+                    if app_frame_seen.is_empty() { &shell.frame } else { &app_frame_seen };
                 if !showing.is_empty() {
                     eprintln!(
                         "remote viewer  connected, sending the current {} frame",
@@ -1326,7 +930,7 @@ pub fn panel(
                 if shell.hosting.wl_front.as_deref() == Some(gone.name.as_str()) {
                     shell.hosting.wl_front = None;
                     shell.screen.set_screen(shell.deck.launched_from);
-                    window.request_redraw();
+                    shell.window.request_redraw();
                 }
             }
         }
@@ -1496,7 +1100,7 @@ pub fn panel(
             if shell.hosting.wl_front.is_some() {
                 shell.hosting.wl_front = None;
                 shell.screen.set_screen(shell.deck.launched_from);
-                window.request_redraw();
+                shell.window.request_redraw();
             }
         }
 
@@ -1527,7 +1131,7 @@ pub fn panel(
                 {
                     shell.usb.asked = true;
                     eprintln!("usb power      something to power is plugged in, asking");
-                    ask_usb_power!(port);
+                    shell.ask_usb_power(port);
                 }
                 // The Settings row shows the set on offer.
                 if shell.screen.get_screen() == Screen::Menu {
@@ -1708,8 +1312,8 @@ pub fn panel(
         #[cfg(feature = "remote")]
         if let Some(on) = web.as_ref().and_then(|view| view.take_debug()) {
             if on != flipper_ui::settings::debug_mode() {
-                set_debug!(on);
-                window.request_redraw();
+                shell.set_debug(on);
+                shell.window.request_redraw();
             }
         }
 
@@ -1724,7 +1328,7 @@ pub fn panel(
                 match shell.app_list.apps.iter().position(|a| a.key == key) {
                     Some(at) => {
                         eprintln!("apps           starting {key} from the page");
-                        let _ = begin_app!(at as i32);
+                        let _ = shell.begin_app(at as i32);
                     }
                     None => {
                         eprintln!("apps           the page asked for {key}, which is not here")
@@ -2049,8 +1653,8 @@ pub fn panel(
                 let lifted = if turn == flipper_ui::Rotate::None {
                     // Landscape: flipctl's own bar, taken from its own scene, so it is
                     // the same bar in the same font rather than a copy of the idea.
-                    window.request_redraw();
-                    render_into(&window, &mut frame).is_some() && {
+                    shell.window.request_redraw();
+                    render_into(&shell.window, &mut shell.frame).is_some() && {
                         let rows =
                             usize::from(PANEL_W) * flipper_ui::theme::metric::STATUS_BAR_H as usize;
                         shell.hosting.status_long = PANEL_W;
@@ -2058,7 +1662,7 @@ pub fn panel(
                         // long as the panel's height, and truncate cannot grow it back
                         // to the panel's width for a landscape one.
                         shell.hosting.status_strip.clear();
-                        shell.hosting.status_strip.extend_from_slice(&frame[..rows]);
+                        shell.hosting.status_strip.extend_from_slice(&shell.frame[..rows]);
                         true
                     }
                 } else {
@@ -2066,7 +1670,7 @@ pub fn panel(
                     // which is the panel's height, so the rendered one cannot be reused.
                     // Nothing is replaced when the render fails, so the pair stays whole
                     // and the next turn tries again.
-                    match portrait_status(&window, &shell.screen, PANEL_H) {
+                    match portrait_status(&shell.window, &shell.screen, PANEL_H) {
                         Some(strip) => {
                             shell.hosting.status_long = PANEL_H;
                             shell.hosting.status_strip = strip;
@@ -2132,7 +1736,7 @@ pub fn panel(
                 }
                 shell.hosting.wl_front = None;
                 shell.screen.set_screen(shell.deck.launched_from);
-                window.request_redraw();
+                shell.window.request_redraw();
             }
 
             if let Some(away) = leave {
@@ -2148,7 +1752,7 @@ pub fn panel(
                     }
                 }
                 shell.hosting.wl_front = None;
-                window.request_redraw();
+                shell.window.request_redraw();
                 match away {
                     // The deck opens over the screen the app was started from, not
                     // over the app: Back from the deck is the way out, and it must
@@ -2162,7 +1766,7 @@ pub fn panel(
                         shell.screen.set_screen(Screen::Switcher);
                     }
                     Away::Back => shell.screen.set_screen(shell.deck.launched_from),
-                    Away::Home => go_home!(),
+                    Away::Home => shell.go_home(),
                 }
             }
 
@@ -2315,8 +1919,8 @@ pub fn panel(
                     _ => {}
                 }
                 match input.key(event.key, true) {
-                    Some(flipper_ui::keyboard::Exit::Save(text)) => app_kb_done!(Some(text)),
-                    Some(flipper_ui::keyboard::Exit::Cancel) => app_kb_done!(None),
+                    Some(flipper_ui::keyboard::Exit::Save(text)) => shell.app_kb_done(Some(text)),
+                    Some(flipper_ui::keyboard::Exit::Cancel) => shell.app_kb_done(None),
                     None => shell.keyboard.dirty = true,
                 }
                 continue;
@@ -2358,7 +1962,7 @@ pub fn panel(
                             // A card for an app that is still being installed has nothing to
                             // launch: what it leads back to is the log.
                             if shell.deps_view.stage.is_some()
-                                && pending_app!() == Some(name.as_str())
+                                && shell.pending_app() == Some(name.as_str())
                             {
                                 shell.deps_view.detached = false;
                                 eprintln!("app            back to the install log (card)");
@@ -2396,7 +2000,7 @@ pub fn panel(
                                 if shell.hosting.wl_front.as_deref() == Some(name.as_str()) {
                                     shell.hosting.wl_front = None;
                                     shell.screen.set_screen(shell.deck.launched_from);
-                                    window.request_redraw();
+                                    shell.window.request_redraw();
                                 }
                                 shell.deck.recents.close(&name);
                                 eprintln!("app            {name} killed");
@@ -2499,7 +2103,7 @@ pub fn panel(
                 // app or one of our tracked screens, and either way that is what
                 // the panel is showing right now.
                 let front = front_card(
-                    pending_front!(),
+                    shell.pending_front(),
                     open_screen(shell.screen.get_screen(), &shell.nav.stack),
                 );
                 // Something of ours in front means the focus starts one below it,
@@ -2516,7 +2120,7 @@ pub fn panel(
                         shell.deck.recents.kind(name).unwrap_or(flipper_ui::switcher::Kind::App);
                     shell.deck.recents.open(name, kind);
                 }
-                stash_front(&mut shell.deck.recents, front, &frame);
+                stash_front(&mut shell.deck.recents, front, &shell.frame);
                 // Where dismissing the deck lands: the last screen of ours the user
                 // was on, which is never an app and never the deck itself. Recording
                 // the screen as it stands sent Back into the app the deck had been
@@ -2565,7 +2169,7 @@ pub fn panel(
                 && (shell.screen.get_screen() != Screen::Boot
                     || shell.boot_screen.menu.as_ref().is_some_and(|m| m.can_leave()))
             {
-                go_home!();
+                shell.go_home();
                 eprintln!("screen         idle (esc)");
                 continue;
             }
@@ -2597,11 +2201,8 @@ pub fn panel(
                                 // carries whatever it was last given -- nothing at all for
                                 // an install started from the row, since the app has no
                                 // output to draw one from yet.
-                                stash_front(
-                                    &mut shell.deck.recents,
-                                    pending_app!().map(str::to_string),
-                                    &frame,
-                                );
+                                let front = shell.pending_app().map(str::to_string);
+                                stash_front(&mut shell.deck.recents, front, &shell.frame);
                                 shell.deps_view.detached = true;
                                 shell.screen.set_screen(shell.deck.launched_from);
                                 eprintln!("app            left the install log; it keeps going");
@@ -2631,7 +2232,7 @@ pub fn panel(
                                             "app            installing for {} again",
                                             entry.name
                                         );
-                                        start_install!(idx, m);
+                                        shell.start_install(idx, m);
                                     }
                                     // Nothing kept to repeat, so ask from the top rather
                                     // than guess at what was needed.
@@ -2857,7 +2458,7 @@ pub fn panel(
                             // onToggle to all three. Only the chevron flashes -
                             // nothing is opening, so the selector must not fill.
                             FlipperKey::Left | FlipperKey::Right if radio => {
-                                net.set_wifi_enabled(!shell.net_now.wifi_enabled);
+                                shell.net.set_wifi_enabled(!shell.net_now.wifi_enabled);
                                 shell.nav.arrow = Some((
                                     if event.key == FlipperKey::Left { 1 } else { 2 },
                                     Instant::now()
@@ -2866,7 +2467,7 @@ pub fn panel(
                                 shell.wifi_page.dirty = true;
                             }
                             FlipperKey::Ok | FlipperKey::Run if radio => {
-                                net.set_wifi_enabled(!shell.net_now.wifi_enabled);
+                                shell.net.set_wifi_enabled(!shell.net_now.wifi_enabled);
                                 shell.wifi_page.dirty = true;
                             }
                             FlipperKey::Ok | FlipperKey::Run => {
@@ -2915,7 +2516,7 @@ pub fn panel(
                                 shell.wifi_page.live = None;
                                 shell.wifi_page.op = None;
                                 shell.wifi_page.toast = None;
-                                menu_again!();
+                                shell.menu_again();
                             }
                             _ => {}
                         }
@@ -3049,7 +2650,7 @@ pub fn panel(
                 if shell.home.talk.close(now.as_millis() as u64, now.as_nanos() as u64 / 1000) {
                     shell.screen.set_idle_talk(false);
                     shell.screen.set_idle_mouth(false);
-                    window.request_redraw();
+                    shell.window.request_redraw();
                     continue;
                 }
             }
@@ -3072,7 +2673,7 @@ pub fn panel(
                 shell
                     .screen
                     .set_link_offset(lines.get(shell.home.link_scroll).map_or(0.0, |l| l.y as f32));
-                window.request_redraw();
+                shell.window.request_redraw();
                 continue;
             }
 
@@ -3269,7 +2870,7 @@ pub fn panel(
                         shell.press.only(0, Instant::now() + shell.flash);
                     }
                     FlipperKey::Back => {
-                        menu_again!();
+                        shell.menu_again();
                         eprintln!("screen         menu");
                     }
                     _ => {}
@@ -3385,7 +2986,8 @@ pub fn panel(
                         FlipperKey::Run => shell.press.only(4, Instant::now() + shell.flash),
                         _ => {}
                     }
-                    let warning = kb_warning!(input);
+                    let warning =
+                        kb_warning(&shell.keyboard.purpose, &shell.boot_screen, &input.text);
                     // A passphrase of a length WPA takes is sent even under the
                     // AP's last refusal, which typing clears: only the AP can say
                     // it is wrong.
@@ -3466,7 +3068,7 @@ pub fn panel(
                     // stack's copy would put the cursor wherever the last drill-in
                     // happened to store.
                     flipper_ui::boot_menu::Outcome::Leave => {
-                        close_boot!();
+                        shell.close_boot();
                         let menu = shell.nav.stack.last().unwrap().0;
                         demo::apply_menu(&shell.screen, menu, &shell.net_now);
                         shell.screen.set_screen(Screen::Menu);
@@ -3533,7 +3135,7 @@ pub fn panel(
                 // The chevron flashes rather than the whole row: nothing is being
                 // opened, so the selector must not fill.
                 (true, FlipperKey::Left) | (true, FlipperKey::Right) if is_toggle => {
-                    toggle!(row);
+                    shell.toggle(row);
                     shell.nav.arrow = Some((
                         if event.key == FlipperKey::Left { 1 } else { 2 },
                         Instant::now() + Duration::from_millis(timing::CHEVRON_FLASH_MS as u64),
@@ -3582,7 +3184,7 @@ pub fn panel(
                 }
                 // A toggle flips on ok too, with no press flash and no scene
                 // change, matching the onToggle branch in submenu.js.
-                (true, FlipperKey::Ok) | (true, FlipperKey::Run) if is_toggle => toggle!(row),
+                (true, FlipperKey::Ok) | (true, FlipperKey::Run) if is_toggle => shell.toggle(row),
                 (true, FlipperKey::Ok) | (true, FlipperKey::Run) => {
                     // The 30ms flash comes first and the row acts when it ends,
                     // so the inverted row is always drawn at least once.
@@ -3640,7 +3242,7 @@ pub fn panel(
                     if d.act == DialogAct::InstallDeps {
                         match (slot, shell.deps_view.stage.take()) {
                             // Install: run it, streaming output to the log.
-                            (Some(4), Some(Deps::Asking(idx, m))) => start_install!(idx, m),
+                            (Some(4), Some(Deps::Asking(idx, m))) => shell.start_install(idx, m),
                             // Cancel, or a dialog with nothing behind it. The app
                             // never started, so its card goes: a card that leads
                             // back to a question nobody is asking any more is a
@@ -3708,12 +3310,12 @@ pub fn panel(
                             }
                         }
                     } else if slot == Some(4) && d.act == DialogAct::ClearAirplane {
-                        net.set_airplane(false);
+                        shell.net.set_airplane(false);
                         flipper_ui::modem_manager::reset_all_after(
                             flipper_ui::modem_manager::RADIO_SETTLE,
                         );
                         // menu.js proceeds to the action the dialog interrupted.
-                        open_detail!(demo::Detail::Modem);
+                        shell.open_detail(demo::Detail::Modem);
                         if let Some(detail::Live::Modem(m)) = shell.detail_page.live.as_ref() {
                             m.switched();
                         }
@@ -4059,7 +3661,7 @@ pub fn panel(
                     match next {
                         None => {
                             shell.detail_page.live = None;
-                            menu_again!();
+                            shell.menu_again();
                         }
                         Some(Page::Main) => {}
                         Some(page) if open => {
@@ -4137,7 +3739,7 @@ pub fn panel(
                             shell.detail_page.live = None;
                             shell.detail_page.eth_open = false;
                             shell.detail_page.eth_scroll = 0.0;
-                            menu_again!();
+                            shell.menu_again();
                         }
                         FlipperKey::Edit
                             if matches!(
@@ -4302,13 +3904,13 @@ pub fn panel(
                     if shell.deps_view.stage.is_some()
                         && shell.deps_view.detached
                         && shell.app_list.apps.get(at as usize).map(|a| a.name.as_str())
-                            == pending_app!()
+                            == shell.pending_app()
                     {
                         shell.deps_view.detached = false;
                         eprintln!("app            back to the install log");
                         continue;
                     }
-                    let _ = begin_app!(at);
+                    let _ = shell.begin_app(at);
                 } else if (key == FlipperKey::Ok || key == FlipperKey::Run)
                     && shell.screen.get_screen() == Screen::Manager
                     && shell.mgr.install
@@ -4384,7 +3986,7 @@ pub fn panel(
                     && shell.screen.get_screen() == Screen::ManagerInfo
                 {
                     if let Some(at) = shell.mgr.info {
-                        let _ = begin_app!(at as i32);
+                        let _ = shell.begin_app(at as i32);
                     }
                 } else if key == FlipperKey::Escape
                     && shell.screen.get_screen() == Screen::ManagerInfo
@@ -4530,7 +4132,7 @@ pub fn panel(
                                 act: DialogAct::ClearAirplane,
                             });
                         }
-                        demo::Act::Detail(which) => open_detail!(*which),
+                        demo::Act::Detail(which) => shell.open_detail(*which),
                         // The Wi-Fi page, with its two pollers. They start here and
                         // stop when the page is left, which is what wifi.js's
                         // enter() and exit() do: a scan list and the saved profiles
@@ -4599,7 +4201,7 @@ pub fn panel(
                         }
                         demo::Act::UsbPower => {
                             if let Some(port) = flipper_ui::usb_pd::Port::read() {
-                                ask_usb_power!(port);
+                                shell.ask_usb_power(port);
                             }
                         }
                         // Changed in place by the key itself, with no flash to wait out.
@@ -4710,10 +4312,10 @@ pub fn panel(
         {
             shell.deck.card_stash = Instant::now();
             let front = front_card(
-                pending_front!(),
+                shell.pending_front(),
                 open_screen(shell.screen.get_screen(), &shell.nav.stack),
             );
-            stash_front(&mut shell.deck.recents, front, &frame);
+            stash_front(&mut shell.deck.recents, front, &shell.frame);
         }
 
         // The switcher, while it is open. Its cards are rebuilt on every frame of
@@ -4745,7 +4347,8 @@ pub fn panel(
                         );
                         continue;
                     }
-                    if shell.deps_view.stage.is_some() && pending_app!() == Some(name.as_str()) {
+                    if shell.deps_view.stage.is_some() && shell.pending_app() == Some(name.as_str())
+                    {
                         shell.deps_view.detached = false;
                         eprintln!("app            back to the install log (card, tick)");
                         continue;
@@ -4791,7 +4394,7 @@ pub fn panel(
                         if shell.hosting.wl_front.as_deref() == Some(name.as_str()) {
                             shell.hosting.wl_front = None;
                             shell.screen.set_screen(shell.deck.launched_from);
-                            window.request_redraw();
+                            shell.window.request_redraw();
                         }
                         shell.deck.recents.close(&name);
                         eprintln!("app            {name} killed");
@@ -4847,7 +4450,8 @@ pub fn panel(
                 if shell.keyboard.dirty {
                     shell.keyboard.dirty = false;
                     shell.keyboard.cursor_shown = cursor_on;
-                    let warning = kb_warning!(input);
+                    let warning =
+                        kb_warning(&shell.keyboard.purpose, &shell.boot_screen, &input.text);
                     apply_text_input(&shell.screen, input, &warning, cursor_on);
                 }
             }
@@ -5063,7 +4667,7 @@ pub fn panel(
             && !(shell.screen.get_screen() == Screen::TextInput
                 && matches!(shell.keyboard.purpose, KbFor::Profile(_)))
         {
-            close_boot!();
+            shell.close_boot();
         }
         if shell.wifi_page.live.is_some()
             && !matches!(shell.screen.get_screen(), Screen::Wifi | Screen::Switcher)
@@ -5090,10 +4694,10 @@ pub fn panel(
         }
 
         // Radio state moved, so any row whose status reads it has to be rebuilt.
-        if net.take_dirty() {
+        if shell.net.take_dirty() {
             #[cfg(feature = "wayland")]
             let was = shell.net_now.portal;
-            shell.net_now = net.get();
+            shell.net_now = shell.net.get();
             // Behind a captive portal: the Browser opens on the page that brings the
             // portal's sign-in up. Once each time a network turns out to be one, not on
             // every reading after, so closing it is not undone by the next recheck.
@@ -5114,7 +4718,7 @@ pub fn panel(
                         eprintln!("net            behind a captive portal, opening {page}");
                         shell.hosting.launch_args =
                             Some((shell.app_list.apps[at].name.clone(), vec![page]));
-                        let _ = open_app!(at, "for a captive portal");
+                        let _ = shell.open_app(at, "for a captive portal");
                     }
                     _ => {
                         eprintln!("net            behind a captive portal, and no Browser to open")
@@ -5533,13 +5137,13 @@ pub fn panel(
                 if frame != shell.hosting.app_spin {
                     shell.hosting.app_spin = frame;
                     shell.screen.set_app_spin(frame);
-                    window.request_redraw();
+                    shell.window.request_redraw();
                 }
             }
             if starting != shell.hosting.app_starting {
                 shell.hosting.app_starting = starting;
                 shell.screen.set_app_starting(starting);
-                window.request_redraw();
+                shell.window.request_redraw();
             }
         }
 
@@ -5569,7 +5173,7 @@ pub fn panel(
             app_frame_seen.clear();
         }
         if taking_back {
-            window.request_redraw();
+            shell.window.request_redraw();
         }
 
         // Latency instrumentation: how long from a key being handled to the frame
@@ -5579,7 +5183,8 @@ pub fn panel(
         // about 9ms of every frame and went nowhere: the panel had the app's picture
         // and the browser view had the same. Slint paints the whole buffer whenever it
         // does render, and taking the panel back forces one, so nothing is lost.
-        let damage = if app_owns_panel { None } else { render_into(&window, &mut frame) };
+        let damage =
+            if app_owns_panel { None } else { render_into(&shell.window, &mut shell.frame) };
         render_total += render_start.elapsed();
         // Slint is told to treat every render as a new buffer, so `frame` is complete
         // whatever the damage says, and claiming all of it is honest.
@@ -5590,7 +5195,7 @@ pub fn panel(
 
         if let Some(damage) = damage {
             let commit_start = Instant::now();
-            let composed = Frame::new(&frame, PANEL_W, PANEL_H);
+            let composed = Frame::new(&shell.frame, PANEL_W, PANEL_H);
             if let Some(sink) = sink.as_mut() {
                 if !app_owns_panel {
                     sink.commit(composed, damage)?;
@@ -5598,7 +5203,7 @@ pub fn panel(
             }
             #[cfg(feature = "wayland")]
             if let Some(tap) = shell.hosting.rec_tap.as_mut().filter(|_| !app_owns_panel) {
-                tap.frame(shell.hosting.wl_front.as_deref(), &frame, PANEL_W, PANEL_H);
+                tap.frame(shell.hosting.wl_front.as_deref(), &shell.frame, PANEL_W, PANEL_H);
             }
             #[cfg(feature = "remote")]
             if let Some(view) = web.as_mut() {

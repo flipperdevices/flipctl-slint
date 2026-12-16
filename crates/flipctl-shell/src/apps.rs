@@ -1,6 +1,16 @@
 //! The app list and the App Manager: their rows, labels and icons.
 
 use crate::demo;
+#[cfg(feature = "device")]
+use crate::dialog::{dialog_wrap, Dialog, DialogAct};
+#[cfg(feature = "device")]
+use crate::panel::EMPTY_BUTTONS;
+#[cfg(feature = "device")]
+use crate::switcher::{front_card, open_screen, stash_front};
+#[cfg(feature = "device")]
+use flipper_ui::ui::Screen;
+#[cfg(all(feature = "device", feature = "wayland"))]
+use std::time::Instant;
 
 /// One row of the app list.
 ///
@@ -519,4 +529,154 @@ pub(crate) struct DepsView {
     /// to the list and in again to say the same thing is a worse answer than a key on the
     /// screen they are already looking at.
     pub(crate) missing: Option<flipper_ui::app::Missing>,
+}
+
+#[cfg(feature = "device")]
+impl crate::panel::Shell {
+    /// Start the install for one app, from the answer already given. Both the dialog's
+    /// Install and the log's Retry come through here, so a retry cannot drift from a
+    /// first attempt.
+    pub(crate) fn start_install(&mut self, idx: i32, m: flipper_ui::app::Missing) {
+        let (log_tx, log_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let mine = m.clone();
+        std::thread::Builder::new()
+            .name("dep-install".into())
+            .spawn(move || {
+                let r = flipper_ui::app::install(&m, |line| {
+                    let _ = log_tx.send(line);
+                });
+                let _ = done_tx.send(r);
+            })
+            .ok();
+        self.deps_view.log.clear();
+        self.deps_view.offset = 0;
+        self.deps_view.follow = true;
+        self.deps_view.detached = false;
+        self.deps_view.missing = Some(mine);
+        self.deps_view.stage = Some(Deps::Installing(idx, log_rx, done_rx));
+    }
+
+    /// The pending install, but only while its log is what the panel is showing. An
+    /// install whose log has been put aside is not in front of anything, and treating it
+    /// as the front card is how its tile ended up holding a picture of the menu: the
+    /// frame is stashed under the front card's name, here and once a second after.
+    pub(crate) fn pending_front(&self) -> Option<&str> {
+        if self.deps_view.detached {
+            None
+        } else {
+            self.pending_app()
+        }
+    }
+
+    /// The app a pending question belongs to, by name. Its card is what the user is
+    /// looking at while the question is up.
+    pub(crate) fn pending_app(&self) -> Option<&str> {
+        match self.deps_view.stage.as_ref() {
+            Some(
+                Deps::Checking(i, _)
+                | Deps::Asking(i, _)
+                | Deps::Installing(i, ..)
+                | Deps::Done(i, _),
+            ) => self.app_list.apps.get(*i as usize).map(|a| a.name.as_str()),
+            None => None,
+        }
+    }
+
+    /// Set the app at this index going: check what it needs, on a thread, and put its
+    /// card in the deck. Ok on its row and a desktop handing its bundle over both come
+    /// through here, so the two cannot drift.
+    pub(crate) fn begin_app(&mut self, at: i32) -> bool {
+        // The runtime an app is run through has to be there before anything else
+        // happens: checked here rather than at the launch, so the answer is a
+        // question on the panel and not a key that does nothing. Said the way the
+        // unported rows say it, since it is the same kind of answer.
+        let refused = self.app_list.apps.get(at as usize).and_then(|entry| {
+            flipper_ui::app::launcher_for(&self.app_list.apps, entry)
+                .err()
+                .map(|why| (entry.name.clone(), why))
+        });
+        if let Some((name, why)) = refused {
+            eprintln!("app            {name} {why}");
+            let mut lines = vec![name];
+            lines.extend(dialog_wrap(&why.split(' ').map(str::to_string).collect::<Vec<_>>()));
+            self.modal.dialog =
+                Some(Dialog { lines, left: "Back", right: "", act: DialogAct::None });
+        } else if let Some(entry) = self.app_list.apps.get(at as usize).cloned() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let for_check = entry.clone();
+            std::thread::Builder::new()
+                .name("dep-check".into())
+                .spawn(move || {
+                    let _ = tx.send(flipper_ui::app::missing(&for_check));
+                })
+                .ok();
+            let front = front_card(
+                self.pending_front(),
+                open_screen(self.screen.get_screen(), &self.nav.stack),
+            );
+            stash_front(&mut self.deck.recents, front, &self.frame);
+            // In the stack from the moment it is started, not from the moment it
+            // succeeds: an app waiting on an install is something the user set
+            // going, and its card is how they get back to the question.
+            self.deck.recents.open(&entry.name, flipper_ui::switcher::Kind::App);
+            // Where Back from the app, or from its install, comes back to: the
+            // step it was started from, which in the manager is the info page.
+            self.deck.launched_from = match self.screen.get_screen() {
+                from @ (Screen::Manager | Screen::ManagerInfo) => from,
+                _ => Screen::Apps,
+            };
+            self.deps_view.stage = Some(Deps::Checking(at, rx));
+            self.deps_view.log.clear();
+            self.deps_view.offset = 0;
+        }
+        self.deps_view.stage.is_some()
+    }
+
+    /// An app asked for from outside the list, by a desktop handing its bundle over or
+    /// by a network that wants signing in: to the front if it is already on the panel,
+    /// left alone if its install is under way, and otherwise started from the list open
+    /// on its own folder with it selected, so an install question lands where a press
+    /// on its row would have put it.
+    pub(crate) fn open_app(&mut self, at: usize, why: &str) -> crate::panel::Opened {
+        let name = self.app_list.apps[at].name.clone();
+        #[cfg(feature = "wayland")]
+        if self.hosting.wl_apps.iter().any(|a| a.name == name) {
+            self.deck.switcher = None;
+            self.hosting.wl_front = Some(name.clone());
+            self.hosting.wl_since = Instant::now();
+            self.hosting.wl_drawn = false;
+            self.hosting.wl_fresh = true;
+            self.screen.set_screen(Screen::Apps);
+            self.deck.launched_from = Screen::Apps;
+            self.deck.recents.open(&name, flipper_ui::switcher::Kind::App);
+            eprintln!("app            front is {name} (opened {})", why);
+            return crate::panel::Opened::Front;
+        }
+        if self.deps_view.stage.is_some() && self.pending_app() == Some(name.as_str()) {
+            self.deps_view.detached = false;
+            return crate::panel::Opened::Queued;
+        }
+        self.deck.switcher = None;
+        self.app_list.path = self.app_list.apps[at].group.clone();
+        let rows = app_rows(&self.app_list.apps, &self.app_list.path);
+        self.app_list.selected =
+            rows.iter().position(|r| matches!(r, AppRow::App(i) if *i == at)).unwrap_or(0) as i32;
+        self.app_list.scroll = 0;
+        apply_app_list(
+            &self.screen,
+            &app_labels(&self.app_list.apps, &rows, &self.app_list.path),
+            self.app_list.selected,
+            &EMPTY_BUTTONS,
+            self.app_list.scroll,
+            &self.app_list.path,
+        );
+        self.screen.set_screen(Screen::Apps);
+        eprintln!("app            {name} opened {}", why);
+        if self.begin_app(at as i32) {
+            crate::panel::Opened::Starting
+        } else {
+            crate::panel::Opened::Refused
+        }
+    }
 }

@@ -1,7 +1,11 @@
 //! The menus: their rows, and what each item opens.
 
+#[cfg(feature = "device")]
+use crate::detail;
 use flipper_ui::leds::Group;
 use flipper_ui::net_leds::Param;
+#[cfg(feature = "device")]
+use flipper_ui::ui::Screen;
 use flipper_ui::ui::{ListItem, Root};
 
 pub fn labels(list: &[&str]) -> slint::ModelRc<slint::SharedString> {
@@ -624,4 +628,96 @@ pub(crate) struct Nav {
     pub(crate) arrow: Option<(i32, std::time::Instant)>,
     /// The menu's soft key labels as last drawn, which follow the selected row.
     pub(crate) labels_shown: [&'static str; 5],
+}
+
+#[cfg(feature = "device")]
+impl crate::panel::Shell {
+    /// Back to the menu a screen was opened from, with that level's own crumb.
+    ///
+    /// Every screen that is not the menu leaves it the same way, and the trail has
+    /// to come back with it: the main menu draws none and a submenu draws its own.
+    pub(crate) fn menu_again(&mut self) {
+        let menu = self.nav.stack.last().unwrap().0;
+        apply_menu(&self.screen, menu, &self.net_now);
+        self.screen.set_breadcrumb(menu_trail(menu).as_str().into());
+        self.screen.set_screen(Screen::Menu);
+    }
+
+    /// Open one of the detail screens from the menu row under the cursor.
+    pub(crate) fn open_detail(&mut self, which: Detail) {
+        // A `5G Modem` entry opens its own modem.
+        self.detail_page.live = Some(if which == Detail::Modem {
+            detail::Live::modem(modem_key(
+                &rows(self.nav.stack.last().unwrap().0),
+                self.nav.selected,
+            ))
+        } else {
+            detail::Live::open(which)
+        });
+        self.detail_page.parked = None;
+        self.detail_page.offset = 0;
+        self.detail_page.qr = false;
+        // Build the rows now rather than waiting for the poller: its first fetch
+        // can equal the value the watch started with, in which case it never
+        // reports dirty and the previous screen's rows would stay.
+        self.detail_page.dirty = true;
+        self.detail_page.applying = detail::Applying::No;
+        self.detail_page.apply_rx = None;
+        // Push the crumb so the trail reads "> Settings > Battery info", which is
+        // what the prototype's stack-derived breadcrumb gives.
+        self.nav.stack.last_mut().unwrap().1 = self.nav.selected;
+        self.nav.stack.last_mut().unwrap().2 = self.nav.scroll;
+        let trail = crumb(&self.nav.stack, which.title());
+        self.screen.set_breadcrumb(trail.as_str().into());
+        self.screen.set_screen(match which {
+            Detail::Ethernet => Screen::Ethernet,
+            Detail::Modem => Screen::Modem,
+            _ => Screen::Detail,
+        });
+        eprintln!("detail         {}", which.title());
+    }
+
+    /// Turn Debug Mode, which adds or drops rows above its own and in the main menu, so
+    /// each level of the stack, the open one included, is pointed back at the row it
+    /// had selected. The Debug Mode row and the System Update page both come here.
+    pub(crate) fn set_debug(&mut self, on: bool) {
+        let top = self.nav.stack.last_mut().unwrap();
+        (top.1, top.2) = (self.nav.selected, self.nav.scroll);
+        let held: Vec<_> = self
+            .nav
+            .stack
+            .iter()
+            .map(|(menu, sel, _)| rows(menu).get(*sel as usize).copied())
+            .collect();
+        flipper_ui::settings::set_debug_mode(on);
+        eprintln!("settings       debug mode {}", if on { "on" } else { "off" });
+        for ((menu, sel, scroll), row) in self.nav.stack.iter_mut().zip(held) {
+            let Some(row) = row else { continue };
+            if let Some(at) = rows(menu).iter().position(|r| std::ptr::eq(*r, row)) {
+                let moved = at as i32 - *sel;
+                *sel += moved;
+                *scroll = (*scroll + moved).max(0);
+            }
+        }
+        (_, self.nav.selected, self.nav.scroll) = *self.nav.stack.last().unwrap();
+        apply_menu(&self.screen, self.nav.stack.last().unwrap().0, &self.net_now);
+    }
+
+    /// Flip a toggle row. Debug Mode adds or drops rows above it and in the main menu,
+    /// so each level of the stack, the open one included, is pointed back at the row
+    /// it had selected.
+    pub(crate) fn toggle(&mut self, row: &Row) {
+        match row.act {
+            Act::DebugMode => self.set_debug(!flipper_ui::settings::debug_mode()),
+            _ => {
+                self.net.set_airplane(!self.net_now.airplane);
+                // Back on, every modem starts its search afresh.
+                if self.net_now.airplane {
+                    flipper_ui::modem_manager::reset_all_after(
+                        flipper_ui::modem_manager::RADIO_SETTLE,
+                    );
+                }
+            }
+        }
+    }
 }

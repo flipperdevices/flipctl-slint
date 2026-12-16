@@ -1,6 +1,12 @@
 //! Modals and the on-screen keyboard, and wrapping text to fit them.
 
 use crate::demo;
+#[cfg(all(feature = "device", feature = "wayland"))]
+use crate::switcher::grey_image;
+#[cfg(all(feature = "device", feature = "wayland"))]
+use flipper_ui::ui::Screen;
+#[cfg(all(feature = "device", feature = "wayland"))]
+use flipper_ui::{PANEL_H, PANEL_W};
 
 /// Break one line of output into lines that fit the log body.
 ///
@@ -277,4 +283,72 @@ pub(crate) struct UsbAsk {
     pub(crate) question: Option<(flipper_ui::popup::Choice, flipper_ui::usb_pd::Port)>,
     pub(crate) dirty: bool,
     pub(crate) applying: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+}
+
+#[cfg(feature = "device")]
+impl crate::panel::Shell {
+    /// Put the question up, over whatever is on the panel. Over an app, the app's
+    /// last frame goes under the wash and the panel is ours until it is answered.
+    pub(crate) fn ask_usb_power(&mut self, port: flipper_ui::usb_pd::Port) {
+        #[cfg(feature = "wayland")]
+        {
+            let backdrop = self
+                .hosting
+                .wl_front
+                .as_ref()
+                .filter(|_| self.hosting.wl_drawn)
+                .and_then(|front| self.hosting.wl_apps.iter_mut().find(|a| &a.name == front))
+                .and_then(|a| a.session.latest());
+            self.screen.set_choice_has_backdrop(backdrop.is_some());
+            if let Some(grey) = backdrop {
+                self.screen.set_choice_backdrop(grey_image(&grey, PANEL_W, PANEL_H));
+            }
+        }
+        self.press.cancel();
+        self.usb.question = Some((flipper_ui::usb_power::choice(&port), port));
+        self.usb.dirty = true;
+    }
+
+    #[cfg(feature = "wayland")]
+    /// The keyboard an app asked for, put away: the app gets what was typed, or None
+    /// for a cancel, and the panel back with its current frame. Our own screen goes
+    /// back to the one it was over, unless something else has changed it since.
+    pub(crate) fn app_kb_done(&mut self, typed: Option<String>) {
+        if let KbFor::App { name, asked, over } =
+            std::mem::replace(&mut self.keyboard.purpose, KbFor::Profile(String::new()))
+        {
+            eprintln!(
+                "app            {name} text {}",
+                if typed.is_some() { "typed" } else { "cancelled" }
+            );
+            asked.typed(typed.as_deref());
+            self.keyboard.input = None;
+            self.press.cancel();
+            if self.screen.get_screen() == Screen::TextInput {
+                self.screen.set_screen(over);
+            }
+            self.hosting.wl_fresh = true;
+            self.window.request_redraw();
+        }
+    }
+}
+
+/// The line under the text field, for whatever the keyboard is collecting.
+#[cfg(feature = "device")]
+pub(crate) fn kb_warning(
+    purpose: &KbFor,
+    boot_screen: &crate::screens::BootScreen,
+    text: &str,
+) -> String {
+    match purpose {
+        KbFor::Profile(name) => {
+            let being = flipper_ui::boot::Profile { name: name.clone(), ..Default::default() };
+            let existing = boot_screen.menu.as_ref().map(|m| m.profiles()).unwrap_or(&[]);
+            flipper_ui::boot::rename_warning(text, &being, existing)
+        }
+        KbFor::Passphrase { error, .. } if !error.is_empty() => error.clone(),
+        KbFor::Passphrase { .. } => crate::wifi::passphrase_warning(text).into(),
+        #[cfg(feature = "wayland")]
+        KbFor::App { .. } => String::new(),
+    }
 }

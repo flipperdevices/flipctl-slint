@@ -1,6 +1,12 @@
 //! Copying the boot menu, the idle screen, Wi-Fi and the status bar onto Root.
 
+#[cfg(feature = "device")]
+use crate::apps::Deps;
+#[cfg(feature = "device")]
+use crate::switcher::stash_front;
 use crate::{demo, wifi};
+#[cfg(feature = "device")]
+use flipper_ui::ui::Screen;
 
 /// Hand the boot menu's view to Slint.
 ///
@@ -291,4 +297,67 @@ pub(crate) struct BootScreen {
     /// Whether what the menu has committed to -- a boot, or the reboot a factory
     /// reset of the running profile ends with -- has been acknowledged with the motor.
     pub(crate) buzzed: bool,
+}
+
+#[cfg(feature = "device")]
+impl crate::panel::Shell {
+    /// Closing the boot menu discards whatever it armed.
+    ///
+    /// An arm is a whole kernel and initrd loaded into the kexec staging area, ready
+    /// for a boot that is now not happening, and the kernel holds one image at a
+    /// time. Leaving it there costs that memory until something boots or arms again.
+    pub(crate) fn close_boot(&mut self) {
+        if let Some(menu) = self.boot_screen.menu.take() {
+            if menu.holds_an_arm() {
+                flipper_ui::boot::disarm();
+                // The same sink as everything else the boot menu says, which is
+                // /dev/kmsg: the initramfs menu has no journal, and a story told
+                // half in dmesg and half in the journal is one nobody finds.
+                flipper_ui::logline!("boot menu      closed, disarming");
+            }
+        }
+    }
+
+    /// The home screen, from wherever we are: what Back would drop on the way out of
+    /// each screen, dropped at once, and the menu back to its top. Esc does this from
+    /// our own screens, and an app does it with `POST /home` for an Esc it leaves.
+    pub(crate) fn go_home(&mut self) {
+        self.close_boot();
+        self.detail_page.live = None;
+        self.detail_page.parked = None;
+        self.detail_page.qr = false;
+        self.detail_page.eth_open = false;
+        self.detail_page.eth_scroll = 0.0;
+        self.wifi_page.live = None;
+        self.wifi_page.op = None;
+        self.wifi_page.toast = None;
+        self.wifi_page.modal = wifi::Modal::None;
+        self.app_list.path.clear();
+        self.app_list.selected = 0;
+        self.app_list.scroll = 0;
+        self.mgr.info = None;
+        // An install keeps going and its card leads back to the log, as when Back
+        // leaves it; a finished one goes, with the card of a failure.
+        match self.deps_view.stage.take() {
+            Some(stage @ Deps::Installing(..)) if !self.deps_view.detached => {
+                self.deps_view.stage = Some(stage);
+                let front = self.pending_app().map(str::to_string);
+                stash_front(&mut self.deck.recents, front, &self.frame);
+                self.deps_view.detached = true;
+            }
+            Some(Deps::Done(idx, Err(_))) if !self.deps_view.detached => {
+                if let Some(entry) = self.app_list.apps.get(idx as usize) {
+                    self.deck.recents.close(&entry.name);
+                }
+            }
+            Some(Deps::Done(..)) if !self.deps_view.detached => {}
+            other => self.deps_view.stage = other,
+        }
+        self.nav.stack.truncate(1);
+        (_, self.nav.selected, self.nav.scroll) = self.nav.stack[0];
+        demo::apply_menu(&self.screen, self.nav.stack[0].0, &self.net_now);
+        self.screen.set_breadcrumb("".into());
+        self.screen.set_screen(Screen::Idle);
+        self.window.request_redraw();
+    }
 }
