@@ -292,8 +292,21 @@ pub(crate) struct Keyboard {
     pub(crate) cursor_shown: bool,
 }
 
-/// The USB-C power question: when the port is read next, and the answer being applied.
+/// How long the port's events are given to settle before it is read.
+#[cfg(feature = "device")]
+const USB_SETTLE: Duration = Duration::from_millis(500);
+/// Off for now: the question is only asked from the Settings row.
+#[cfg(feature = "device")]
+const USB_ASK_ON_PLUG: bool = false;
+
+/// The USB-C power question: asked once for each thing plugged in that speaks PD
+/// and takes power from the Flipper, and from the Settings row whenever someone
+/// wants it. The kernel's events are only a signal. The port is read once they
+/// settle, which is after the contract is in place.
 pub(crate) struct UsbAsk {
+    pub(crate) watch: flipper_ui::usb_pd::Watch,
+    /// Steers the source while charging; paused while the popup changes the port.
+    pub(crate) charging: flipper_ui::charging::Charging,
     /// Read at startup too: a reboot puts the port back on the 5V set, so whatever
     /// is plugged in at boot is asked about again.
     pub(crate) settle: Option<std::time::Instant>,
@@ -305,6 +318,63 @@ pub(crate) struct UsbAsk {
 
 #[cfg(feature = "device")]
 impl crate::panel::Shell {
+    /// The port, whoever owns the panel: read once its events settle, and the
+    /// answer being applied, once it lands.
+    pub(crate) fn usb_tick(&mut self) {
+        if self.usb.watch.take_dirty() {
+            self.usb.settle = Some(Instant::now() + USB_SETTLE);
+        }
+        if self.usb.settle.is_some_and(|at| Instant::now() >= at) {
+            self.usb.settle = None;
+            if let Some(port) = flipper_ui::usb_pd::Port::read() {
+                if port.partner.is_none() {
+                    self.usb.asked = false;
+                    // Unplugged mid-question: nothing is left to answer it about.
+                    if self.usb.question.take().is_some() {
+                        self.press.cancel();
+                        self.usb.dirty = true;
+                        #[cfg(feature = "wayland")]
+                        {
+                            self.hosting.wl_fresh = true;
+                        }
+                    }
+                } else if USB_ASK_ON_PLUG
+                    && port.worth_asking()
+                    && !self.usb.asked
+                    && self.usb.question.is_none()
+                    && self.usb.applying.is_none()
+                {
+                    self.usb.asked = true;
+                    eprintln!("usb power      something to power is plugged in, asking");
+                    self.ask_usb_power(port);
+                }
+                // The Settings row shows the set on offer.
+                if self.screen.get_screen() == Screen::Menu {
+                    menu::apply_menu(&self.screen, self.nav.stack.last().unwrap().0, &self.net_now);
+                }
+            }
+        }
+        if let Some(rx) = self.usb.applying.as_ref() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.usb.applying = None;
+                    self.usb.settle = Some(Instant::now());
+                    if let Err(e) = result {
+                        eprintln!("usb power      not changed: {e}");
+                        self.modal.dialog = Some(Dialog {
+                            lines: vec!["Could not change".into(), "USB-C1 power output".into()],
+                            left: "Back",
+                            right: "",
+                            act: DialogAct::None,
+                        });
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.usb.applying = None,
+            }
+        }
+    }
+
     /// Put the question up, over whatever is on the panel. Over an app, the app's
     /// last frame goes under the wash and the panel is ours until it is answered.
     pub(crate) fn ask_usb_power(&mut self, port: flipper_ui::usb_pd::Port) {
@@ -527,7 +597,6 @@ impl crate::panel::Shell {
         slot: Option<usize>,
         choice: flipper_ui::popup::Choice,
         port: flipper_ui::usb_pd::Port,
-        charging: &flipper_ui::charging::Charging,
     ) {
         self.usb.dirty = true;
         // The app underneath, if any, takes the panel back with its
@@ -540,7 +609,7 @@ impl crate::panel::Shell {
             if let Some(pick) = flipper_ui::usb_power::pick(&port, choice.selected) {
                 eprintln!("usb power      {pick:?}");
                 let (tx, rx) = std::sync::mpsc::channel();
-                let charging = charging.handle();
+                let charging = self.usb.charging.handle();
                 std::thread::spawn(move || {
                     // Past two PD requests, each of which may take 10s.
                     let applied = if charging.pause(Duration::from_secs(25)) {

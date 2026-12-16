@@ -544,6 +544,8 @@ pub fn panel(
             wl_held: Vec::new(),
         },
         usb: UsbAsk {
+            watch: flipper_ui::usb_pd::Watch::spawn(),
+            charging: flipper_ui::charging::Charging::spawn(),
             settle: Some(Instant::now()),
             asked: false,
             question: None,
@@ -647,17 +649,6 @@ pub fn panel(
     // Whether an app had the panel on the previous turn, so the turn it stops having
     // it can be committed in full.
     let mut was_app_panel = false;
-
-    // The USB-C power question: asked once for each thing plugged in that speaks PD
-    // and takes power from the Flipper, and from the Settings row whenever someone
-    // wants it. The kernel's events are only a signal. The port is read once they
-    // settle, which is after the contract is in place.
-    let usb_watch = flipper_ui::usb_pd::Watch::spawn();
-    // Steers the source while charging; paused while the popup changes the port.
-    let charging = flipper_ui::charging::Charging::spawn();
-    const USB_SETTLE: Duration = Duration::from_millis(500);
-    // Off for now: the question is only asked from the Settings row.
-    const USB_ASK_ON_PLUG: bool = false;
 
     let report = |frames: u64,
                   started: &Instant,
@@ -1137,62 +1128,7 @@ pub fn panel(
 
         // The USB-C port, whoever owns the panel: a phone plugged in is news over
         // an app as much as over the menu.
-        if usb_watch.take_dirty() {
-            shell.usb.settle = Some(Instant::now() + USB_SETTLE);
-        }
-        if shell.usb.settle.is_some_and(|at| Instant::now() >= at) {
-            shell.usb.settle = None;
-            if let Some(port) = flipper_ui::usb_pd::Port::read() {
-                if port.partner.is_none() {
-                    shell.usb.asked = false;
-                    // Unplugged mid-question: nothing is left to answer it about.
-                    if shell.usb.question.take().is_some() {
-                        shell.press.cancel();
-                        shell.usb.dirty = true;
-                        #[cfg(feature = "wayland")]
-                        {
-                            shell.hosting.wl_fresh = true;
-                        }
-                    }
-                } else if USB_ASK_ON_PLUG
-                    && port.worth_asking()
-                    && !shell.usb.asked
-                    && shell.usb.question.is_none()
-                    && shell.usb.applying.is_none()
-                {
-                    shell.usb.asked = true;
-                    eprintln!("usb power      something to power is plugged in, asking");
-                    shell.ask_usb_power(port);
-                }
-                // The Settings row shows the set on offer.
-                if shell.screen.get_screen() == Screen::Menu {
-                    menu::apply_menu(
-                        &shell.screen,
-                        shell.nav.stack.last().unwrap().0,
-                        &shell.net_now,
-                    );
-                }
-            }
-        }
-        if let Some(rx) = shell.usb.applying.as_ref() {
-            match rx.try_recv() {
-                Ok(result) => {
-                    shell.usb.applying = None;
-                    shell.usb.settle = Some(Instant::now());
-                    if let Err(e) = result {
-                        eprintln!("usb power      not changed: {e}");
-                        shell.modal.dialog = Some(Dialog {
-                            lines: vec!["Could not change".into(), "USB-C1 power output".into()],
-                            left: "Back",
-                            right: "",
-                            act: DialogAct::None,
-                        });
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => shell.usb.applying = None,
-            }
-        }
+        shell.usb_tick();
 
         match shell.deps_view.stage.take() {
             Some(Deps::Checking(idx, rx)) => match rx.try_recv() {
@@ -2044,7 +1980,7 @@ pub fn panel(
                 // soft key pressed over there is not an answer to it.
                 let covered = shell.deck.switcher.is_some();
                 if let Some((choice, port)) = shell.usb.question.take() {
-                    shell.usb_act(slot, choice, port, &charging);
+                    shell.usb_act(slot, choice, port);
                 } else if let Some(d) = shell.modal.dialog.take().filter(|_| !covered) {
                     shell.dialog_act(slot, d);
                 } else if shell.screen.get_screen() == Screen::Wifi {
