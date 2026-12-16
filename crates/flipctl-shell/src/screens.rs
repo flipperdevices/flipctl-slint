@@ -397,6 +397,52 @@ impl crate::panel::Shell {
         }
     }
 
+    /// The home screen's dolphin and its animation.
+    pub(crate) fn mascot_tick(&mut self, started: Instant) {
+        if self.screen.get_screen() != Screen::Idle
+            && !self.home.talk_fresh
+            && self.screen.get_idle_talk()
+        {
+            let now = started.elapsed();
+            self.home.talk.close(now.as_millis() as u64, now.as_nanos() as u64 / 1000);
+            self.screen.set_idle_talk(false);
+            self.screen.set_idle_mouth(false);
+        }
+        if self.screen.get_idle_mascot() && self.screen.get_screen() == Screen::Idle {
+            let now = started.elapsed();
+            // The first arrival on the home screen after start opens with a greeting.
+            if self.home.talk_fresh {
+                self.home.talk = flipper_ui::mascot::Talk::new(now.as_millis() as u64);
+                self.home.talk_fresh = false;
+            }
+            let v = self.home.talk.tick(now.as_millis() as u64, now.as_nanos() as u64 / 1000);
+            if v.shown && v.line != self.screen.get_idle_joke().as_str() {
+                eprintln!("mascot         says {:?}", v.line);
+            }
+            if v.shown != self.screen.get_idle_talk()
+                || v.line_typed.len() + v.sub_typed.len()
+                    != (self.screen.get_idle_joke_typed().len()
+                        + self.screen.get_idle_joke_sub_typed().len())
+                || v.mouth_open != self.screen.get_idle_mouth()
+                || v.line != self.screen.get_idle_joke().as_str()
+            {
+                self.screen.set_idle_talk(v.shown);
+                self.screen.set_idle_joke(v.line.into());
+                self.screen.set_idle_joke_sub(v.sub.into());
+                self.screen.set_idle_joke_typed(v.line_typed.into());
+                self.screen.set_idle_joke_sub_typed(v.sub_typed.into());
+                self.screen.set_idle_mouth(v.mouth_open);
+            }
+        }
+        if self.screen.get_idle_anim() && self.screen.get_screen() == Screen::Idle {
+            let frame = flipper_ui::anim::LINUX_HOME_SCREEN_ANIMATION
+                .frame_at(started.elapsed().as_millis());
+            if frame != self.screen.get_idle_anim_frame() {
+                self.screen.set_idle_anim_frame(frame);
+            }
+        }
+    }
+
     /// The home screen, from wherever we are: what Back would drop on the way out of
     /// each screen, dropped at once, and the menu back to its top. Esc does this from
     /// our own screens, and an app does it with `POST /home` for an Esc it leaves.

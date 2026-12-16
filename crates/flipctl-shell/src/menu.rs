@@ -1093,4 +1093,25 @@ impl crate::panel::Shell {
             self.wifi_page.dirty = true;
         }
     }
+
+    /// The menu's scroll, selection and soft-key labels.
+    pub(crate) fn menu_view_tick(&mut self) {
+        let visible = flipper_ui::theme::count::LIST_VISIBLE_ROWS;
+        self.nav.scroll = self.nav.scroll.clamp(
+            (self.nav.selected - visible + 1).max(0),
+            self.nav
+                .selected
+                .min((rows(self.nav.stack.last().unwrap().0).len() as i32 - visible).max(0)),
+        );
+
+        self.screen.set_selected(self.nav.selected);
+        self.screen.set_scroll(self.nav.scroll);
+        let want_labels = menu_labels(
+            rows(self.nav.stack.last().unwrap().0).get(self.nav.selected as usize).copied(),
+        );
+        if want_labels != self.nav.labels_shown {
+            self.screen.set_menu_buttons(labels(&want_labels));
+            self.nav.labels_shown = want_labels;
+        }
+    }
 }

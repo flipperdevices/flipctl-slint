@@ -462,6 +462,94 @@ impl crate::panel::Shell {
         }
     }
 
+    /// The dialog, the notice and the USB-C question, as the panel shows them.
+    pub(crate) fn dialog_view_tick(&mut self) {
+        if self.modal.notice.as_ref().is_some_and(|(_, until)| Instant::now() >= *until)
+            && !self.press.showing()
+        {
+            if let Some((lines, _)) = self.modal.notice.take() {
+                if self.modal.dialog.as_ref().is_some_and(|d| d.lines == lines) {
+                    self.modal.dialog = None;
+                }
+            }
+        }
+        // Only when the dialog actually changed.
+        //
+        // Handing Slint a freshly built model is a change even when its contents
+        // are identical, so doing this every iteration marked the whole window
+        // dirty every iteration and the panel repainted forever. On a static
+        // screen that pinned the remote view at its frame cap and kept the SPI
+        // bus busy for nothing. Setting a scalar property to the same value is
+        // free, because Slint compares it; a model is not.
+        // The switcher is part of the key: a dialog does not draw over the cards,
+        // and closing the switcher has to put it back, which means the comparison
+        // has to notice the switcher opening and closing.
+        let covered = self.deck.switcher.is_some();
+        let dialog_key = (
+            covered,
+            self.modal
+                .dialog
+                .as_ref()
+                .filter(|_| !covered)
+                .map(|d| (d.lines.clone(), d.left, d.right)),
+        );
+        if dialog_key != self.modal.shown {
+            self.modal.shown = dialog_key;
+            let notice = self
+                .modal
+                .dialog
+                .as_ref()
+                .filter(|d| !covered && matches!(d.act, DialogAct::Notice(_)));
+            self.screen.set_text_page_icon(match notice.map(|d| &d.act) {
+                Some(DialogAct::Notice(i)) => *i,
+                _ => 0,
+            });
+            self.screen.set_text_page_title(notice.map_or("", |d| d.lines[0].as_str()).into());
+            self.screen.set_text_page_body(
+                notice.and_then(|d| d.lines.get(1)).map_or("", |l| l.as_str()).into(),
+            );
+            self.screen.set_modal_lines(slint::ModelRc::new(slint::VecModel::from(
+                self.modal
+                    .dialog
+                    .as_ref()
+                    .filter(|d| !covered && !matches!(d.act, DialogAct::Notice(_)))
+                    .map(|d| {
+                        d.lines
+                            .iter()
+                            .map(|l| slint::SharedString::from(l.as_str()))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default(),
+            )));
+            self.screen.set_modal_left(self.modal.dialog.as_ref().map_or("", |d| d.left).into());
+            self.screen.set_modal_right(self.modal.dialog.as_ref().map_or("", |d| d.right).into());
+        }
+        // The USB-C question sits over any dialog, and the flash is its own.
+        self.screen.set_modal_pressed_slot(if self.usb.question.is_some() {
+            -1
+        } else {
+            self.press.dialog_slot()
+        });
+        self.screen.set_choice_pressed_slot(if self.usb.question.is_some() {
+            self.press.dialog_slot()
+        } else {
+            -1
+        });
+        if self.usb.dirty {
+            self.usb.dirty = false;
+            match self.usb.question.as_ref() {
+                Some((choice, _)) => {
+                    apply_choice(&self.screen, choice);
+                    self.screen.set_choice_open(true);
+                }
+                None => {
+                    self.screen.set_choice_open(false);
+                    self.screen.set_choice_has_backdrop(false);
+                }
+            }
+        }
+    }
+
     pub(crate) fn text_input_key(&mut self, event: flipper_ui::KeyEvent) -> Key {
         if let Some(input) = self.keyboard.input.as_mut() {
             // The two labelled keys invert their own button. The action is

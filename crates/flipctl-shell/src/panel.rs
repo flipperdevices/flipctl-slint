@@ -279,7 +279,7 @@ pub fn panel(
     #[cfg(feature = "remote")]
     use crate::apps::offer_labels;
     use crate::apps::{AppList, Deps, DepsView, Manager, Shop, MANAGER_TITLE};
-    use crate::dialog::{apply_choice, DialogAct, KbFor, Keyboard, Modal, UsbAsk};
+    use crate::dialog::{KbFor, Keyboard, Modal, UsbAsk};
     #[cfg(feature = "wayland")]
     use crate::hosted::{paint_status, portrait_status, Away, Hosting};
     use crate::screens::{apply_idle, apply_status, BootScreen, Home};
@@ -2060,24 +2060,8 @@ pub fn panel(
 
         // Keep the selection inside the viewport. Navigation wraps, so jumping
         // from the last row to the first has to scroll all the way back.
-        let visible = flipper_ui::theme::count::LIST_VISIBLE_ROWS;
-        shell.nav.scroll = shell.nav.scroll.clamp(
-            (shell.nav.selected - visible + 1).max(0),
-            shell
-                .nav
-                .selected
-                .min((menu::rows(shell.nav.stack.last().unwrap().0).len() as i32 - visible).max(0)),
-        );
+        shell.menu_view_tick();
 
-        shell.screen.set_selected(shell.nav.selected);
-        shell.screen.set_scroll(shell.nav.scroll);
-        let want_labels = menu::menu_labels(
-            menu::rows(shell.nav.stack.last().unwrap().0).get(shell.nav.selected as usize).copied(),
-        );
-        if want_labels != shell.nav.labels_shown {
-            shell.screen.set_menu_buttons(menu::labels(&want_labels));
-            shell.nav.labels_shown = want_labels;
-        }
         // A dialog's press flash belongs to its own button, so the row underneath
         // must not fill at the same time.
         shell.screen.set_pressed(shell.press.row_pressed());
@@ -2085,94 +2069,8 @@ pub fn panel(
         // A notice whose time is up closes, though not while one of its buttons is
         // flashing: that press would then land on the screen underneath once the
         // dialog had gone.
-        if shell.modal.notice.as_ref().is_some_and(|(_, until)| Instant::now() >= *until)
-            && !shell.press.showing()
-        {
-            if let Some((lines, _)) = shell.modal.notice.take() {
-                if shell.modal.dialog.as_ref().is_some_and(|d| d.lines == lines) {
-                    shell.modal.dialog = None;
-                }
-            }
-        }
-        // Only when the dialog actually changed.
-        //
-        // Handing Slint a freshly built model is a change even when its contents
-        // are identical, so doing this every iteration marked the whole window
-        // dirty every iteration and the panel repainted forever. On a static
-        // screen that pinned the remote view at its frame cap and kept the SPI
-        // bus busy for nothing. Setting a scalar property to the same value is
-        // free, because Slint compares it; a model is not.
-        // The switcher is part of the key: a dialog does not draw over the cards,
-        // and closing the switcher has to put it back, which means the comparison
-        // has to notice the switcher opening and closing.
-        let covered = shell.deck.switcher.is_some();
-        let dialog_key = (
-            covered,
-            shell
-                .modal
-                .dialog
-                .as_ref()
-                .filter(|_| !covered)
-                .map(|d| (d.lines.clone(), d.left, d.right)),
-        );
-        if dialog_key != shell.modal.shown {
-            shell.modal.shown = dialog_key;
-            let notice = shell
-                .modal
-                .dialog
-                .as_ref()
-                .filter(|d| !covered && matches!(d.act, DialogAct::Notice(_)));
-            shell.screen.set_text_page_icon(match notice.map(|d| &d.act) {
-                Some(DialogAct::Notice(i)) => *i,
-                _ => 0,
-            });
-            shell.screen.set_text_page_title(notice.map_or("", |d| d.lines[0].as_str()).into());
-            shell.screen.set_text_page_body(
-                notice.and_then(|d| d.lines.get(1)).map_or("", |l| l.as_str()).into(),
-            );
-            shell.screen.set_modal_lines(slint::ModelRc::new(slint::VecModel::from(
-                shell
-                    .modal
-                    .dialog
-                    .as_ref()
-                    .filter(|d| !covered && !matches!(d.act, DialogAct::Notice(_)))
-                    .map(|d| {
-                        d.lines
-                            .iter()
-                            .map(|l| slint::SharedString::from(l.as_str()))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default(),
-            )));
-            shell.screen.set_modal_left(shell.modal.dialog.as_ref().map_or("", |d| d.left).into());
-            shell
-                .screen
-                .set_modal_right(shell.modal.dialog.as_ref().map_or("", |d| d.right).into());
-        }
-        // The USB-C question sits over any dialog, and the flash is its own.
-        shell.screen.set_modal_pressed_slot(if shell.usb.question.is_some() {
-            -1
-        } else {
-            shell.press.dialog_slot()
-        });
-        shell.screen.set_choice_pressed_slot(if shell.usb.question.is_some() {
-            shell.press.dialog_slot()
-        } else {
-            -1
-        });
-        if shell.usb.dirty {
-            shell.usb.dirty = false;
-            match shell.usb.question.as_ref() {
-                Some((choice, _)) => {
-                    apply_choice(&shell.screen, choice);
-                    shell.screen.set_choice_open(true);
-                }
-                None => {
-                    shell.screen.set_choice_open(false);
-                    shell.screen.set_choice_has_backdrop(false);
-                }
-            }
-        }
+        shell.dialog_view_tick();
+
         shell.screen.set_detail_pressed_slot(if shell.screen.get_screen() == Screen::Detail {
             shell.press.soft_slot()
         } else {
@@ -2205,48 +2103,8 @@ pub fn panel(
         }
         // Basic's dolphin: now and then a bubble, typed out while the mouth moves.
         // Leaving the home screen ends whatever the dolphin was saying, greeting included.
-        if shell.screen.get_screen() != Screen::Idle
-            && !shell.home.talk_fresh
-            && shell.screen.get_idle_talk()
-        {
-            let now = started.elapsed();
-            shell.home.talk.close(now.as_millis() as u64, now.as_nanos() as u64 / 1000);
-            shell.screen.set_idle_talk(false);
-            shell.screen.set_idle_mouth(false);
-        }
-        if shell.screen.get_idle_mascot() && shell.screen.get_screen() == Screen::Idle {
-            let now = started.elapsed();
-            // The first arrival on the home screen after start opens with a greeting.
-            if shell.home.talk_fresh {
-                shell.home.talk = flipper_ui::mascot::Talk::new(now.as_millis() as u64);
-                shell.home.talk_fresh = false;
-            }
-            let v = shell.home.talk.tick(now.as_millis() as u64, now.as_nanos() as u64 / 1000);
-            if v.shown && v.line != shell.screen.get_idle_joke().as_str() {
-                eprintln!("mascot         says {:?}", v.line);
-            }
-            if v.shown != shell.screen.get_idle_talk()
-                || v.line_typed.len() + v.sub_typed.len()
-                    != (shell.screen.get_idle_joke_typed().len()
-                        + shell.screen.get_idle_joke_sub_typed().len())
-                || v.mouth_open != shell.screen.get_idle_mouth()
-                || v.line != shell.screen.get_idle_joke().as_str()
-            {
-                shell.screen.set_idle_talk(v.shown);
-                shell.screen.set_idle_joke(v.line.into());
-                shell.screen.set_idle_joke_sub(v.sub.into());
-                shell.screen.set_idle_joke_typed(v.line_typed.into());
-                shell.screen.set_idle_joke_sub_typed(v.sub_typed.into());
-                shell.screen.set_idle_mouth(v.mouth_open);
-            }
-        }
-        if shell.screen.get_idle_anim() && shell.screen.get_screen() == Screen::Idle {
-            let frame = flipper_ui::anim::LINUX_HOME_SCREEN_ANIMATION
-                .frame_at(started.elapsed().as_millis());
-            if frame != shell.screen.get_idle_anim_frame() {
-                shell.screen.set_idle_anim_frame(frame);
-            }
-        }
+        shell.mascot_tick(started);
+
         slint::platform::update_timers_and_animations();
 
         // An app that has been started and has not drawn yet. Starting one costs about
