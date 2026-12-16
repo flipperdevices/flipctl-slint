@@ -4,6 +4,9 @@ use std::time::{Duration, Instant};
 
 use flipper_ui::FlipperKey;
 
+#[cfg(all(feature = "device", feature = "slint"))]
+use crate::dialog::KbFor;
+
 /// An app running as a client of the host compositor.
 ///
 /// One headless output and workspace of its own in the shared sway, sized to whatever
@@ -381,4 +384,145 @@ pub(crate) struct Hosting {
     /// release that arrives while flipctl has the keys still goes to the app: one it
     /// never got leaves the key held there, and its client repeats it.
     pub(crate) wl_held: Vec<FlipperKey>,
+}
+
+#[cfg(all(feature = "device", feature = "slint", feature = "wayland"))]
+impl crate::panel::Shell {
+    /// A recording ends when its app hangs up or quits.
+    pub(crate) fn rec_tick(&mut self) {
+        if let Some(tap) = self.hosting.rec_tap.as_mut() {
+            let quit = !self.hosting.wl_apps.iter().any(|a| a.name == tap.owner());
+            if quit || tap.over() {
+                eprintln!("app            {} stops recording the panel", tap.owner());
+                self.hosting.rec_tap = None;
+                self.screen.set_recording(false);
+                self.hosting.strip_for = None;
+            } else {
+                tap.front(self.hosting.wl_front.as_deref());
+            }
+        }
+    }
+
+    /// Apps that have not drawn yet, told to the compositor once they have a window.
+    pub(crate) fn place_tick(&mut self) {
+        if let Some(host) = self.hosting.host.as_mut() {
+            for app in self.hosting.wl_apps.iter_mut().filter(|a| !a.placed) {
+                let pid = app.session.pid();
+                match host.claim(&app.place, pid) {
+                    Ok(true) => {
+                        app.placed = true;
+                        // Moving a container focuses it, and an app that takes seconds
+                        // to draw is placed long after the user has moved on: Doom
+                        // finishing its startup took the keyboard off whatever was in
+                        // front. Forgetting where the focus was sends it back there on
+                        // this same turn.
+                        self.hosting.focused_place = None;
+                        eprintln!(
+                            "app            {} placed on {} (pid {pid})",
+                            app.name, app.place.output
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(e) => eprintln!("app            {} cannot be placed: {e}", app.name),
+                }
+            }
+        }
+    }
+
+    /// Apps that have ended: their cards and outputs go, and the panel goes back.
+    pub(crate) fn reap_tick(&mut self) {
+        {
+            let mut at = 0;
+            while at < self.hosting.wl_apps.len() {
+                if self.hosting.wl_apps[at].session.alive() {
+                    at += 1;
+                    continue;
+                }
+                let gone = self.hosting.wl_apps.remove(at);
+                eprintln!("app            {} ended", gone.name);
+                if let Some(host) = self.hosting.host.as_mut() {
+                    host.release(gone.place.clone(), gone.size.0, gone.size.1);
+                }
+                self.hosting.attention.remove(&gone.name);
+                self.deck.recents.close(&gone.name);
+                if let Some(sw) = self.deck.switcher.as_mut() {
+                    if sw.drop_card(&gone.name) {
+                        self.deck.dirty = true;
+                        if sw.is_empty() {
+                            self.deck.switcher = None;
+                            self.screen.set_screen(self.deck.launched_from);
+                        }
+                    }
+                }
+                if self.hosting.wl_front.as_deref() == Some(gone.name.as_str()) {
+                    self.hosting.wl_front = None;
+                    self.screen.set_screen(self.deck.launched_from);
+                    self.window.request_redraw();
+                }
+            }
+        }
+    }
+
+    /// The keyboard follows the app in front onto its workspace.
+    pub(crate) fn focus_tick(&mut self) {
+        if let Some(host) = self.hosting.host.as_mut() {
+            let want = self
+                .hosting
+                .wl_front
+                .as_deref()
+                .and_then(|name| self.hosting.wl_apps.iter().find(|a| a.name == name))
+                .filter(|a| a.placed)
+                .map(|a| a.place.clone());
+            if let Some(place) = want {
+                if self.hosting.focused_place.as_ref() != Some(&place.workspace) {
+                    match host.focus(&place) {
+                        Ok(()) => {
+                            self.hosting.focused_place = Some(place.workspace);
+                            eprintln!("app            keys go to {}", place.output);
+                        }
+                        Err(e) => eprintln!("app            cannot focus {}: {e}", place.output),
+                    }
+                }
+            } else {
+                self.hosting.focused_place = None;
+            }
+        }
+    }
+
+    /// Each app's output rate, by what is looking at it.
+    pub(crate) fn attention_tick(&mut self) {
+        if let Some(host) = self.hosting.host.as_mut() {
+            // Every app the deck is showing, since every one of them is on screen.
+            let watched: Vec<String> = self
+                .deck
+                .switcher
+                .as_ref()
+                .map(|sw| sw.shown().into_iter().map(str::to_string).collect())
+                .unwrap_or_default();
+            for app in self.hosting.wl_apps.iter() {
+                let typing = matches!(self.keyboard.purpose, KbFor::App { .. });
+                let want = if self.hosting.wl_front.as_deref() == Some(app.name.as_str()) && !typing
+                {
+                    // An app in front that has drawn the same picture for a while is
+                    // not worth sixty repaints a second. Half a second of stillness at
+                    // the front rate, so a pause between frames is not mistaken for an
+                    // app that has settled.
+                    if app.session.still() > 30 {
+                        flipper_ui::sway::Attention::Calm
+                    } else {
+                        flipper_ui::sway::Attention::Front
+                    }
+                } else if watched.iter().any(|name| name == &app.name) {
+                    flipper_ui::sway::Attention::Card
+                } else {
+                    flipper_ui::sway::Attention::Idle
+                };
+                if self.hosting.attention.get(&app.name) != Some(&want) {
+                    if host.attend(&app.place, want, app.size.0, app.size.1).is_ok() {
+                        self.hosting.attention.insert(app.name.clone(), want);
+                    }
+                }
+            }
+        }
+    }
 }

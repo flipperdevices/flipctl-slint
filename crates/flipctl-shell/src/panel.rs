@@ -681,17 +681,7 @@ pub fn panel(
         // front holds it, before that app's first frame is committed, so the recorder
         // never films itself.
         #[cfg(feature = "wayland")]
-        if let Some(tap) = shell.hosting.rec_tap.as_mut() {
-            let quit = !shell.hosting.wl_apps.iter().any(|a| a.name == tap.owner());
-            if quit || tap.over() {
-                eprintln!("app            {} stops recording the panel", tap.owner());
-                shell.hosting.rec_tap = None;
-                shell.screen.set_recording(false);
-                shell.hosting.strip_for = None;
-            } else {
-                tap.front(shell.hosting.wl_front.as_deref());
-            }
-        }
+        shell.rec_tick();
 
         // An app's keyboard outlives nothing: the app that asked has gone, or is no
         // longer the one in front, so nobody is waiting for the text.
@@ -754,63 +744,13 @@ pub fn panel(
         // told which one is the app's until it draws. Asked every turn until it takes,
         // which is a single IPC call and stops as soon as it lands.
         #[cfg(feature = "wayland")]
-        if let Some(host) = shell.hosting.host.as_mut() {
-            for app in shell.hosting.wl_apps.iter_mut().filter(|a| !a.placed) {
-                let pid = app.session.pid();
-                match host.claim(&app.place, pid) {
-                    Ok(true) => {
-                        app.placed = true;
-                        // Moving a container focuses it, and an app that takes seconds
-                        // to draw is placed long after the user has moved on: Doom
-                        // finishing its startup took the keyboard off whatever was in
-                        // front. Forgetting where the focus was sends it back there on
-                        // this same turn.
-                        shell.hosting.focused_place = None;
-                        eprintln!(
-                            "app            {} placed on {} (pid {pid})",
-                            app.name, app.place.output
-                        );
-                    }
-                    Ok(false) => {}
-                    Err(e) => eprintln!("app            {} cannot be placed: {e}", app.name),
-                }
-            }
-        }
+        shell.place_tick();
 
         // An app that has ended, whether it was asked to or crashed on its own: its
         // card goes, its output goes back, and the panel returns to whatever the app
         // was opened from. A card that leads to a dead process is worse than no card.
         #[cfg(feature = "wayland")]
-        {
-            let mut at = 0;
-            while at < shell.hosting.wl_apps.len() {
-                if shell.hosting.wl_apps[at].session.alive() {
-                    at += 1;
-                    continue;
-                }
-                let gone = shell.hosting.wl_apps.remove(at);
-                eprintln!("app            {} ended", gone.name);
-                if let Some(host) = shell.hosting.host.as_mut() {
-                    host.release(gone.place.clone(), gone.size.0, gone.size.1);
-                }
-                shell.hosting.attention.remove(&gone.name);
-                shell.deck.recents.close(&gone.name);
-                if let Some(sw) = shell.deck.switcher.as_mut() {
-                    if sw.drop_card(&gone.name) {
-                        shell.deck.dirty = true;
-                        if sw.is_empty() {
-                            shell.deck.switcher = None;
-                            shell.screen.set_screen(shell.deck.launched_from);
-                        }
-                    }
-                }
-                if shell.hosting.wl_front.as_deref() == Some(gone.name.as_str()) {
-                    shell.hosting.wl_front = None;
-                    shell.screen.set_screen(shell.deck.launched_from);
-                    shell.window.request_redraw();
-                }
-            }
-        }
+        shell.reap_tick();
 
         // The keyboard goes to the workspace that is focused, and placing a window
         // does not focus it: an app moved onto its own output stayed unfocused, so
@@ -818,65 +758,12 @@ pub fn panel(
         // than at each launch, because a card coming forward and a window being placed
         // are two ways into the same state, and one IPC call per change is the cost.
         #[cfg(feature = "wayland")]
-        if let Some(host) = shell.hosting.host.as_mut() {
-            let want = shell
-                .hosting
-                .wl_front
-                .as_deref()
-                .and_then(|name| shell.hosting.wl_apps.iter().find(|a| a.name == name))
-                .filter(|a| a.placed)
-                .map(|a| a.place.clone());
-            if let Some(place) = want {
-                if shell.hosting.focused_place.as_ref() != Some(&place.workspace) {
-                    match host.focus(&place) {
-                        Ok(()) => {
-                            shell.hosting.focused_place = Some(place.workspace);
-                            eprintln!("app            keys go to {}", place.output);
-                        }
-                        Err(e) => eprintln!("app            cannot focus {}: {e}", place.output),
-                    }
-                }
-            } else {
-                shell.hosting.focused_place = None;
-            }
-        }
+        shell.focus_tick();
 
         // How fast each app's output runs, by what is looking at it: the panel, the
         // deck, or nothing. One IPC call per change, and none when nothing changed.
         #[cfg(feature = "wayland")]
-        if let Some(host) = shell.hosting.host.as_mut() {
-            // Every app the deck is showing, since every one of them is on screen.
-            let watched: Vec<String> = shell
-                .deck
-                .switcher
-                .as_ref()
-                .map(|sw| sw.shown().into_iter().map(str::to_string).collect())
-                .unwrap_or_default();
-            for app in shell.hosting.wl_apps.iter() {
-                let typing = matches!(shell.keyboard.purpose, KbFor::App { .. });
-                let want =
-                    if shell.hosting.wl_front.as_deref() == Some(app.name.as_str()) && !typing {
-                        // An app in front that has drawn the same picture for a while is
-                        // not worth sixty repaints a second. Half a second of stillness at
-                        // the front rate, so a pause between frames is not mistaken for an
-                        // app that has settled.
-                        if app.session.still() > 30 {
-                            flipper_ui::sway::Attention::Calm
-                        } else {
-                            flipper_ui::sway::Attention::Front
-                        }
-                    } else if watched.iter().any(|name| name == &app.name) {
-                        flipper_ui::sway::Attention::Card
-                    } else {
-                        flipper_ui::sway::Attention::Idle
-                    };
-                if shell.hosting.attention.get(&app.name) != Some(&want) {
-                    if host.attend(&app.place, want, app.size.0, app.size.1).is_ok() {
-                        shell.hosting.attention.insert(app.name.clone(), want);
-                    }
-                }
-            }
-        }
+        shell.attention_tick();
 
         // A launch on the last turn means everything still queued predates the app that
         // now has the panel: dropped rather than delivered, because Back and AppSwitch
