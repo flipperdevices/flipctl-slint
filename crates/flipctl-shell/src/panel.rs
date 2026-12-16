@@ -121,6 +121,9 @@ pub(crate) struct Shell {
     /// allocate. flipctl inherits this requirement; the boot menu and the
     /// installer benefit from it.
     pub(crate) frame: Vec<flipper_ui::pixel::Gray8>,
+    /// Set when an app is launched, so the keys pressed before it existed are dropped
+    /// rather than acted on as if they were aimed at it.
+    pub(crate) drop_pending: bool,
 }
 
 /// A press that is shown before it is acted on.
@@ -530,6 +533,7 @@ pub fn panel(
         net_now: radios.get(),
         net: radios,
         frame: Vec::new(),
+        drop_pending: false,
     };
     shell.screen.show().expect("show");
     // The bench makes frames by walking the menu selection, so it has to be on the
@@ -614,9 +618,6 @@ pub fn panel(
             std::thread::sleep(Duration::from_millis(8));
         }
     }
-    // Set when an app is launched, so the keys pressed before it existed are dropped
-    // rather than acted on as if they were aimed at it.
-    let mut drop_pending = false;
 
     #[cfg(feature = "remote")]
     let mut rebind = Instant::now();
@@ -1014,8 +1015,8 @@ pub fn panel(
         // put the front app away and would have retired this one before it ever drew.
         // Emptied here, above the block that consumes the queue: below it, which is
         // where this started, the keys had already been delivered.
-        if drop_pending {
-            drop_pending = false;
+        if shell.drop_pending {
+            shell.drop_pending = false;
             pending_input.clear();
             pending_remote.clear();
         }
@@ -1200,7 +1201,7 @@ pub fn panel(
                                 shell.hosting.wl_fresh = true;
                                 // As above: a press that predates the app is not a
                                 // request to leave it.
-                                drop_pending = true;
+                                shell.drop_pending = true;
                                 if shell.hosting.wl_front.is_some() {
                                     shell
                                         .deck
@@ -1869,178 +1870,18 @@ pub fn panel(
                     }
                 );
             }
-            // The USB-C question owns every key while it is up, over anything at all.
-            // The key that answers it has its release swallowed too, so the screen
-            // underneath never sees half a press.
-            if shell.usb.question.is_some() {
-                if !event.down {
-                    if shell.deck.swallow_release == Some(event.key) {
-                        shell.deck.swallow_release = None;
-                    }
-                    continue;
-                }
-                match event.key {
-                    FlipperKey::Up => shell.usb.question.as_mut().unwrap().0.up(),
-                    FlipperKey::Down => shell.usb.question.as_mut().unwrap().0.down(),
-                    FlipperKey::Escape | FlipperKey::Back => {
-                        shell.deck.swallow_release = Some(event.key);
-                        shell.press.button(FlipperKey::Escape, 0, Instant::now() + shell.flash);
-                    }
-                    FlipperKey::Ok | FlipperKey::Run => {
-                        shell.deck.swallow_release = Some(event.key);
-                        shell.press.button(FlipperKey::Run, 4, Instant::now() + shell.flash);
-                    }
-                    _ => {}
-                }
-                shell.usb.dirty = true;
+            if shell.usb.question.is_some() && shell.usb_key(event) == Key::Taken {
                 continue;
             }
 
-            // The keyboard an app asked for owns every key, as the question above
-            // does: AppSwitch would leave it up with nobody looking, and Back is
-            // the keyboard's own. Done and Cancel answer the app.
             #[cfg(feature = "wayland")]
-            if matches!(shell.keyboard.purpose, KbFor::App { .. }) {
-                if !event.down {
-                    let front = shell.hosting.wl_front.as_deref();
-                    if let Some(app) =
-                        shell.hosting.wl_apps.iter_mut().find(|a| Some(a.name.as_str()) == front)
-                    {
-                        let sent = app.rotate.turn_key(event.key);
-                        if shell.hosting.wl_held.contains(&sent) {
-                            shell.hosting.wl_held.retain(|k| *k != sent);
-                            app.session.key(u32::from(sent.to_evdev()), false);
-                            continue;
-                        }
-                    }
-                }
-                let Some(input) = shell.keyboard.input.as_mut() else { continue };
-                if !event.down {
-                    if input.release(event.key) {
-                        shell.keyboard.dirty = true;
-                    }
-                    continue;
-                }
-                match event.key {
-                    FlipperKey::Escape => shell.press.only(0, Instant::now() + shell.flash),
-                    FlipperKey::Run => shell.press.only(4, Instant::now() + shell.flash),
-                    _ => {}
-                }
-                match input.key(event.key, true) {
-                    Some(flipper_ui::keyboard::Exit::Save(text)) => shell.app_kb_done(Some(text)),
-                    Some(flipper_ui::keyboard::Exit::Cancel) => shell.app_kb_done(None),
-                    None => shell.keyboard.dirty = true,
-                }
+            if matches!(shell.keyboard.purpose, KbFor::App { .. })
+                && shell.app_keyboard_key(event) == Key::Taken
+            {
                 continue;
             }
 
-            // The keyboard is the one screen that cares when a key is let go: a
-            // held OK on the shift key latches caps lock.
-            if !event.down {
-                if shell.deck.swallow_release == Some(event.key) {
-                    shell.deck.swallow_release = None;
-                    continue;
-                }
-                if let Some(sw) = shell.deck.switcher.as_mut() {
-                    shell.deck.dirty = true;
-                    match sw.key(event.key) {
-                        Some(flipper_ui::switcher::Action::Close) => {
-                            eprintln!(
-                                "switcher       closing back to {:?}",
-                                shell.deck.before_switcher
-                            );
-                            shell.deck.switcher = None;
-                            // Back to the screen the deck was opened over. Nothing is
-                            // focused and the recents order is untouched, so every app
-                            // that was running still is, one Tab away. A question that
-                            // was waiting when the deck opened is still waiting, so that
-                            // comes back instead, wherever it was asked.
-                            shell.screen.set_screen(
-                                if (shell.deps_view.stage.is_some() && !shell.deps_view.detached)
-                                    || shell.modal.dialog.is_some()
-                                {
-                                    Screen::Apps
-                                } else {
-                                    shell.deck.before_switcher
-                                },
-                            );
-                        }
-                        Some(flipper_ui::switcher::Action::Launch(name, kind)) => {
-                            shell.deck.switcher = None;
-                            // A card for an app that is still being installed has nothing to
-                            // launch: what it leads back to is the log.
-                            if shell.deps_view.stage.is_some()
-                                && shell.pending_app() == Some(name.as_str())
-                            {
-                                shell.deps_view.detached = false;
-                                eprintln!("app            back to the install log (card)");
-                                continue;
-                            }
-                            launch_card(
-                                &shell.screen,
-                                &mut shell.deck.recents,
-                                &mut shell.nav.stack,
-                                &name,
-                                kind,
-                                &shell.net_now,
-                            );
-                            shell.mgr.dirty |= name == MANAGER_TITLE;
-                        }
-                        Some(flipper_ui::switcher::Action::Kill(name, _)) => {
-                            // Dropping the session signals the app's process group, so a
-                            // game and the shell that launched it go together. The host
-                            // compositor stays up for the other apps, so its output and
-                            // workspace are handed back separately, just below.
-                            #[cfg(feature = "wayland")]
-                            if let Some(at) =
-                                shell.hosting.wl_apps.iter().position(|a| a.name == name)
-                            {
-                                let gone = shell.hosting.wl_apps.remove(at);
-                                // The output goes back to the host rather than being
-                                // abandoned: sway can create an output and cannot destroy
-                                // one, so an afternoon of launching and killing would climb
-                                // to HEADLESS-40.
-                                if let Some(host) = shell.hosting.host.as_mut() {
-                                    host.release(gone.place.clone(), gone.size.0, gone.size.1);
-                                }
-                                shell.hosting.attention.remove(&gone.name);
-                                drop(gone);
-                                if shell.hosting.wl_front.as_deref() == Some(name.as_str()) {
-                                    shell.hosting.wl_front = None;
-                                    shell.screen.set_screen(shell.deck.launched_from);
-                                    shell.window.request_redraw();
-                                }
-                                shell.deck.recents.close(&name);
-                                eprintln!("app            {name} killed");
-                                continue;
-                            }
-                            // Nothing to stop: a screen leaves the stack and that is the
-                            // whole of it.
-                            shell.deck.recents.close(&name);
-                        }
-                        None => {}
-                    }
-                    continue;
-                }
-
-                if shell.screen.get_screen() == Screen::TextInput {
-                    if let Some(input) = shell.keyboard.input.as_mut() {
-                        if input.release(event.key) {
-                            shell.keyboard.dirty = true;
-                        }
-                    }
-                }
-                // The passphrase is shown for as long as OK is down and no longer:
-                // it is on screen in plain text, and a key that had to be pressed
-                // twice to hide it again would be a way to leave it there.
-                if shell.screen.get_screen() == Screen::Wifi && event.key == FlipperKey::Ok {
-                    if let wifi::Modal::Details(d) = &mut shell.wifi_page.modal {
-                        if d.reveal {
-                            d.reveal = false;
-                            shell.wifi_page.dirty = true;
-                        }
-                    }
-                }
+            if !event.down && shell.release_key(event) == Key::Taken {
                 continue;
             }
             // With the deck open, nothing underneath sees a press.
@@ -2087,64 +1928,11 @@ pub fn panel(
 
             // Tab belongs to the system, not to whatever is in front. It is
             // handled before the focused app is offered the key, which is what
-            // lets a second app be brought forward at all. With nothing running
-            // there is nothing to switch between, so it does nothing.
-            // Say why nothing happened: an empty stack is a state the user cannot
-            // see, and a key that silently does nothing is the hardest kind of
-            // thing to report.
+            // lets a second app be brought forward at all.
             if event.key == FlipperKey::AppSwitch
                 && shell.deck.switcher.is_none()
-                && shell.deck.recents.is_empty()
+                && shell.app_switch_key() == Key::Taken
             {
-                eprintln!("switcher       nothing running to switch to");
-            }
-            if event.key == FlipperKey::AppSwitch
-                && shell.deck.switcher.is_none()
-                && !shell.deck.recents.is_empty()
-            {
-                // A question stays asked. Switching away hides it, dismissing the
-                // switcher brings it back, and it is still waiting for the same
-                // answer: an install that needed approving is not something to lose
-                // because the user looked at something else first.
-                let inside_app = matches!(shell.screen.get_screen(), Screen::AppLog);
-                // What the user is looking at is the top card when it is a focused
-                // app or one of our tracked screens, and either way that is what
-                // the panel is showing right now.
-                let front = front_card(
-                    shell.pending_front(),
-                    open_screen(shell.screen.get_screen(), &shell.nav.stack),
-                );
-                // Something of ours in front means the focus starts one below it,
-                // which is what makes Tab twice a switch to the previous app. An
-                // app waiting on a question counts: it is what the user is looking
-                // at.
-                let on_top = front.is_some() || inside_app;
-                // And it is the most recent thing by definition. Without this the
-                // stack keeps whatever order it had, so a card that was in front
-                // without being launched sat in the second slot: the very slot the
-                // focus starts on, which made every switch land back on it.
-                if let Some(name) = front.as_deref() {
-                    let kind =
-                        shell.deck.recents.kind(name).unwrap_or(flipper_ui::switcher::Kind::App);
-                    shell.deck.recents.open(name, kind);
-                }
-                stash_front(&mut shell.deck.recents, front, &shell.frame);
-                // Where dismissing the deck lands: the last screen of ours the user
-                // was on, which is never an app and never the deck itself. Recording
-                // the screen as it stands sent Back into the app the deck had been
-                // opened over, which is the one thing Back from the deck must not do:
-                // it is the way out, and the app stays running either way.
-                shell.deck.before_switcher = match shell.screen.get_screen() {
-                    Screen::AppLog | Screen::Switcher => shell.deck.launched_from,
-                    other => other,
-                };
-                eprintln!("switcher       opened over {:?}", shell.deck.before_switcher);
-                shell.deck.swallow_release = Some(FlipperKey::AppSwitch);
-                shell.deck.switcher =
-                    Some(flipper_ui::switcher::Switcher::open(&shell.deck.recents, on_top));
-                shell.deck.dirty = true;
-                shell.press.cancel();
-                shell.screen.set_screen(Screen::Switcher);
                 continue;
             }
 
@@ -2182,180 +1970,11 @@ pub fn panel(
                 continue;
             }
 
-            // The dependency flow owns the keys while it is on screen. Its dialog
-            // goes through the normal dialog path below; the log does not, because
-            // it scrolls.
-            if let Some(stage) =
-                shell.deps_view.stage.as_ref().filter(|_| !shell.deps_view.detached)
-            {
-                match stage {
-                    Deps::Checking(..) => continue,
-                    Deps::Installing(..) => {
-                        // Scroll, or leave. What must not happen is cancelling: an apt run
-                        // stopped halfway leaves packages half configured. Leaving is not
-                        // cancelling -- the install has its own thread and keeps sending
-                        // lines into deps_log -- and a slow install cannot hold the panel
-                        // for its whole length. Back is labelled on this screen, so it has
-                        // to do something.
-                        match event.key {
-                            FlipperKey::Down => shell.deps_view.offset += 1,
-                            FlipperKey::Up => {
-                                shell.deps_view.offset = (shell.deps_view.offset - 1).max(0);
-                                shell.deps_view.follow = false;
-                            }
-                            FlipperKey::Escape | FlipperKey::Back => {
-                                // The card is what leads back here, so it gets the log as
-                                // it looked when it was put aside. Without this the tile
-                                // carries whatever it was last given -- nothing at all for
-                                // an install started from the row, since the app has no
-                                // output to draw one from yet.
-                                let front = shell.pending_app().map(str::to_string);
-                                stash_front(&mut shell.deck.recents, front, &shell.frame);
-                                shell.deps_view.detached = true;
-                                shell.screen.set_screen(shell.deck.launched_from);
-                                eprintln!("app            left the install log; it keeps going");
-                            }
-                            _ => {}
-                        }
-                        continue;
-                    }
-                    Deps::Done(idx, result) => {
-                        let idx = *idx;
-                        let ok = result.is_ok();
-                        match event.key {
-                            FlipperKey::Down => shell.deps_view.offset += 1,
-                            FlipperKey::Up => {
-                                shell.deps_view.offset = (shell.deps_view.offset - 1).max(0)
-                            }
-                            // A failed install, started again from here under the same
-                            // word the dialog used. Without it the way back is out to the
-                            // list and in again, answering a question already answered.
-                            FlipperKey::Run if !ok => {
-                                match (
-                                    shell.app_list.apps.get(idx as usize).cloned(),
-                                    shell.deps_view.missing.clone(),
-                                ) {
-                                    (Some(entry), Some(m)) => {
-                                        eprintln!(
-                                            "app            installing for {} again",
-                                            entry.name
-                                        );
-                                        shell.start_install(idx, m);
-                                    }
-                                    // Nothing kept to repeat, so ask from the top rather
-                                    // than guess at what was needed.
-                                    _ => {
-                                        shell.deps_view.stage = None;
-                                        shell.screen.set_screen(shell.deck.launched_from);
-                                    }
-                                }
-                            }
-                            FlipperKey::Escape | FlipperKey::Back => {
-                                shell.deps_view.stage = None;
-                                // Leaving without starting it: the card goes with
-                                // the question. A card is something the user has
-                                // running or a question they still owe an answer
-                                // to, and this is neither.
-                                if !ok {
-                                    if let Some(entry) = shell.app_list.apps.get(idx as usize) {
-                                        shell.deck.recents.close(&entry.name);
-                                    }
-                                }
-                                shell.screen.set_screen(shell.deck.launched_from);
-                            }
-                            // A successful install runs the app it was for.
-                            FlipperKey::Ok | FlipperKey::Run if ok => {
-                                shell.deps_view.stage = None;
-                                if let Some(entry) = shell.app_list.apps.get(idx as usize) {
-                                    {
-                                        let _ = entry;
-                                        // Back comes back to where begin_app! said it
-                                        // was started, not to this log.
-                                        if matches!(
-                                            shell.deck.launched_from,
-                                            Screen::Manager | Screen::ManagerInfo
-                                        ) {
-                                            shell.mgr.dirty = true;
-                                        }
-                                        #[cfg(feature = "wayland")]
-                                        {
-                                            let args = take_args(
-                                                &mut shell.hosting.launch_args,
-                                                &entry.name,
-                                            );
-                                            shell.hosting.wl_front = start_hosted(
-                                                entry,
-                                                &shell.app_list.apps,
-                                                &mut shell.hosting.host,
-                                                &mut shell.hosting.wl_apps,
-                                                &args,
-                                            );
-                                            shell.hosting.wl_since = Instant::now();
-                                            shell.hosting.wl_drawn = false;
-                                            shell.hosting.wl_fresh = true;
-                                            // Anything pressed before the app existed
-                                            // was not aimed at it. Back and AppSwitch
-                                            // put the front app away, so a press left
-                                            // in the queue sent the app that had just
-                                            // started straight to the background,
-                                            // which read as "it shows nothing until I
-                                            // switch to it and back".
-                                            drop_pending = true;
-                                            if shell.hosting.wl_front.is_some() {
-                                                shell.deck.recents.open(
-                                                    &entry.name,
-                                                    flipper_ui::switcher::Kind::App,
-                                                );
-                                            }
-                                        }
-                                        continue;
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                        continue;
-                    }
-                    Deps::Asking(..) => {}
-                }
+            if shell.deps_key(event) == Key::Taken {
+                continue;
             }
 
-            // A dialog owns every key while it is open, exactly as the
-            // prototype's modal does: `handleInput` returns before the scene sees
-            // anything. Both buttons flash for 30ms before acting.
-            if shell.modal.dialog.is_some() {
-                match event.key {
-                    // Not with no button to say so: that is a download showing its
-                    // progress, and it is still running.
-                    FlipperKey::Escape | FlipperKey::Back
-                        if !shell.modal.dialog.as_ref().unwrap().left.is_empty()
-                            || matches!(
-                                shell.modal.dialog.as_ref().unwrap().act,
-                                DialogAct::Notice(_)
-                            ) =>
-                    {
-                        shell.press.button(FlipperKey::Escape, 0, Instant::now() + shell.flash);
-                    }
-                    FlipperKey::Ok | FlipperKey::Run
-                        if !shell.modal.dialog.as_ref().unwrap().right.is_empty() =>
-                    {
-                        shell.press.button(FlipperKey::Run, 4, Instant::now() + shell.flash);
-                    }
-                    // A dialog with one button is telling you something rather than
-                    // asking, and Ok is the key a person reaches for to say they
-                    // have read it. It acts on the only button there is.
-                    //
-                    // A dialog with no buttons at all is not one of those: a
-                    // download reports its progress in this frame, and Ok there
-                    // would dismiss the transfer's own display while it ran.
-                    FlipperKey::Ok
-                        if shell.modal.dialog.as_ref().unwrap().right.is_empty()
-                            && !shell.modal.dialog.as_ref().unwrap().left.is_empty() =>
-                    {
-                        shell.press.button(FlipperKey::Escape, 0, Instant::now() + shell.flash);
-                    }
-                    _ => {}
-                }
+            if shell.modal.dialog.is_some() && shell.dialog_key(event) == Key::Taken {
                 continue;
             }
 

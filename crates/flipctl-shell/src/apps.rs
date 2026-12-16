@@ -3,6 +3,8 @@
 use crate::demo;
 #[cfg(feature = "device")]
 use crate::dialog::{dialog_wrap, Dialog, DialogAct};
+#[cfg(all(feature = "device", feature = "wayland"))]
+use crate::hosted::{start_hosted, take_args};
 #[cfg(feature = "device")]
 use crate::panel::{Key, EMPTY_BUTTONS};
 #[cfg(feature = "device")]
@@ -846,5 +848,137 @@ impl crate::panel::Shell {
             &self.app_list.path,
         );
         Key::Taken
+    }
+
+    /// The dependency flow owns the keys while it is on screen. Its dialog
+    /// goes through the normal dialog path below; the log does not, because
+    /// it scrolls.
+    pub(crate) fn deps_key(&mut self, event: flipper_ui::KeyEvent) -> Key {
+        let Some(stage) = self.deps_view.stage.as_ref().filter(|_| !self.deps_view.detached) else {
+            return Key::Passed;
+        };
+        match stage {
+            Deps::Checking(..) => return Key::Taken,
+            Deps::Installing(..) => {
+                // Scroll, or leave. What must not happen is cancelling: an apt run
+                // stopped halfway leaves packages half configured. Leaving is not
+                // cancelling -- the install has its own thread and keeps sending
+                // lines into deps_log -- and a slow install cannot hold the panel
+                // for its whole length. Back is labelled on this screen, so it has
+                // to do something.
+                match event.key {
+                    FlipperKey::Down => self.deps_view.offset += 1,
+                    FlipperKey::Up => {
+                        self.deps_view.offset = (self.deps_view.offset - 1).max(0);
+                        self.deps_view.follow = false;
+                    }
+                    FlipperKey::Escape | FlipperKey::Back => {
+                        // The card is what leads back here, so it gets the log as
+                        // it looked when it was put aside. Without this the tile
+                        // carries whatever it was last given -- nothing at all for
+                        // an install started from the row, since the app has no
+                        // output to draw one from yet.
+                        let front = self.pending_app().map(str::to_string);
+                        stash_front(&mut self.deck.recents, front, &self.frame);
+                        self.deps_view.detached = true;
+                        self.screen.set_screen(self.deck.launched_from);
+                        eprintln!("app            left the install log; it keeps going");
+                    }
+                    _ => {}
+                }
+                return Key::Taken;
+            }
+            Deps::Done(idx, result) => {
+                let idx = *idx;
+                let ok = result.is_ok();
+                match event.key {
+                    FlipperKey::Down => self.deps_view.offset += 1,
+                    FlipperKey::Up => self.deps_view.offset = (self.deps_view.offset - 1).max(0),
+                    // A failed install, started again from here under the same
+                    // word the dialog used. Without it the way back is out to the
+                    // list and in again, answering a question already answered.
+                    FlipperKey::Run if !ok => {
+                        match (
+                            self.app_list.apps.get(idx as usize).cloned(),
+                            self.deps_view.missing.clone(),
+                        ) {
+                            (Some(entry), Some(m)) => {
+                                eprintln!("app            installing for {} again", entry.name);
+                                self.start_install(idx, m);
+                            }
+                            // Nothing kept to repeat, so ask from the top rather
+                            // than guess at what was needed.
+                            _ => {
+                                self.deps_view.stage = None;
+                                self.screen.set_screen(self.deck.launched_from);
+                            }
+                        }
+                    }
+                    FlipperKey::Escape | FlipperKey::Back => {
+                        self.deps_view.stage = None;
+                        // Leaving without starting it: the card goes with
+                        // the question. A card is something the user has
+                        // running or a question they still owe an answer
+                        // to, and this is neither.
+                        if !ok {
+                            if let Some(entry) = self.app_list.apps.get(idx as usize) {
+                                self.deck.recents.close(&entry.name);
+                            }
+                        }
+                        self.screen.set_screen(self.deck.launched_from);
+                    }
+                    // A successful install runs the app it was for.
+                    FlipperKey::Ok | FlipperKey::Run if ok => {
+                        self.deps_view.stage = None;
+                        if let Some(entry) = self.app_list.apps.get(idx as usize) {
+                            {
+                                let _ = entry;
+                                // Back comes back to where begin_app! said it
+                                // was started, not to this log.
+                                if matches!(
+                                    self.deck.launched_from,
+                                    Screen::Manager | Screen::ManagerInfo
+                                ) {
+                                    self.mgr.dirty = true;
+                                }
+                                #[cfg(feature = "wayland")]
+                                {
+                                    let args =
+                                        take_args(&mut self.hosting.launch_args, &entry.name);
+                                    self.hosting.wl_front = start_hosted(
+                                        entry,
+                                        &self.app_list.apps,
+                                        &mut self.hosting.host,
+                                        &mut self.hosting.wl_apps,
+                                        &args,
+                                    );
+                                    self.hosting.wl_since = Instant::now();
+                                    self.hosting.wl_drawn = false;
+                                    self.hosting.wl_fresh = true;
+                                    // Anything pressed before the app existed
+                                    // was not aimed at it. Back and AppSwitch
+                                    // put the front app away, so a press left
+                                    // in the queue sent the app that had just
+                                    // started straight to the background,
+                                    // which read as "it shows nothing until I
+                                    // switch to it and back".
+                                    self.drop_pending = true;
+                                    if self.hosting.wl_front.is_some() {
+                                        self.deck
+                                            .recents
+                                            .open(&entry.name, flipper_ui::switcher::Kind::App);
+                                    }
+                                }
+                                return Key::Taken;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                return Key::Taken;
+            }
+            Deps::Asking(..) => {}
+        }
+        Key::Passed
     }
 }

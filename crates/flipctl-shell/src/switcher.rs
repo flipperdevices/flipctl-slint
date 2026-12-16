@@ -2,6 +2,14 @@
 
 use crate::apps::MANAGER_TITLE;
 use crate::demo;
+#[cfg(feature = "device")]
+use crate::panel::Key;
+#[cfg(feature = "device")]
+use crate::wifi;
+#[cfg(feature = "device")]
+use flipper_ui::ui::Screen;
+#[cfg(feature = "device")]
+use flipper_ui::FlipperKey;
 
 /// Go back to a card: an app takes the keys, one of our screens is navigated to.
 ///
@@ -209,4 +217,164 @@ pub(crate) struct Deck {
     /// user works, not only when they switch away, so opening the switcher shows
     /// what each app is doing now rather than what it was doing when it lost focus.
     pub(crate) card_stash: std::time::Instant,
+}
+
+#[cfg(feature = "device")]
+impl crate::panel::Shell {
+    /// The keyboard is the one screen that cares when a key is let go: a
+    /// held OK on the shift key latches caps lock.
+    pub(crate) fn release_key(&mut self, event: flipper_ui::KeyEvent) -> Key {
+        if self.deck.swallow_release == Some(event.key) {
+            self.deck.swallow_release = None;
+            return Key::Taken;
+        }
+        if let Some(sw) = self.deck.switcher.as_mut() {
+            self.deck.dirty = true;
+            match sw.key(event.key) {
+                Some(flipper_ui::switcher::Action::Close) => {
+                    eprintln!("switcher       closing back to {:?}", self.deck.before_switcher);
+                    self.deck.switcher = None;
+                    // Back to the screen the deck was opened over. Nothing is
+                    // focused and the recents order is untouched, so every app
+                    // that was running still is, one Tab away. A question that
+                    // was waiting when the deck opened is still waiting, so that
+                    // comes back instead, wherever it was asked.
+                    self.screen.set_screen(
+                        if (self.deps_view.stage.is_some() && !self.deps_view.detached)
+                            || self.modal.dialog.is_some()
+                        {
+                            Screen::Apps
+                        } else {
+                            self.deck.before_switcher
+                        },
+                    );
+                }
+                Some(flipper_ui::switcher::Action::Launch(name, kind)) => {
+                    self.deck.switcher = None;
+                    // A card for an app that is still being installed has nothing to
+                    // launch: what it leads back to is the log.
+                    if self.deps_view.stage.is_some() && self.pending_app() == Some(name.as_str()) {
+                        self.deps_view.detached = false;
+                        eprintln!("app            back to the install log (card)");
+                        return Key::Taken;
+                    }
+                    launch_card(
+                        &self.screen,
+                        &mut self.deck.recents,
+                        &mut self.nav.stack,
+                        &name,
+                        kind,
+                        &self.net_now,
+                    );
+                    self.mgr.dirty |= name == MANAGER_TITLE;
+                }
+                Some(flipper_ui::switcher::Action::Kill(name, _)) => {
+                    // Dropping the session signals the app's process group, so a
+                    // game and the self that launched it go together. The host
+                    // compositor stays up for the other apps, so its output and
+                    // workspace are handed back separately, just below.
+                    #[cfg(feature = "wayland")]
+                    if let Some(at) = self.hosting.wl_apps.iter().position(|a| a.name == name) {
+                        let gone = self.hosting.wl_apps.remove(at);
+                        // The output goes back to the host rather than being
+                        // abandoned: sway can create an output and cannot destroy
+                        // one, so an afternoon of launching and killing would climb
+                        // to HEADLESS-40.
+                        if let Some(host) = self.hosting.host.as_mut() {
+                            host.release(gone.place.clone(), gone.size.0, gone.size.1);
+                        }
+                        self.hosting.attention.remove(&gone.name);
+                        drop(gone);
+                        if self.hosting.wl_front.as_deref() == Some(name.as_str()) {
+                            self.hosting.wl_front = None;
+                            self.screen.set_screen(self.deck.launched_from);
+                            self.window.request_redraw();
+                        }
+                        self.deck.recents.close(&name);
+                        eprintln!("app            {name} killed");
+                        return Key::Taken;
+                    }
+                    // Nothing to stop: a screen leaves the stack and that is the
+                    // whole of it.
+                    self.deck.recents.close(&name);
+                }
+                None => {}
+            }
+            return Key::Taken;
+        }
+
+        if self.screen.get_screen() == Screen::TextInput {
+            if let Some(input) = self.keyboard.input.as_mut() {
+                if input.release(event.key) {
+                    self.keyboard.dirty = true;
+                }
+            }
+        }
+        // The passphrase is shown for as long as OK is down and no longer:
+        // it is on screen in plain text, and a key that had to be pressed
+        // twice to hide it again would be a way to leave it there.
+        if self.screen.get_screen() == Screen::Wifi && event.key == FlipperKey::Ok {
+            if let wifi::Modal::Details(d) = &mut self.wifi_page.modal {
+                if d.reveal {
+                    d.reveal = false;
+                    self.wifi_page.dirty = true;
+                }
+            }
+        }
+        Key::Taken
+    }
+
+    /// Tab, with the deck closed: open it over whatever is in front. With nothing
+    /// running there is nothing to switch between, so it does nothing.
+    pub(crate) fn app_switch_key(&mut self) -> Key {
+        // Say why nothing happened: an empty stack is a state the user cannot
+        // see, and a key that silently does nothing is the hardest kind of
+        // thing to report.
+        if self.deck.recents.is_empty() {
+            eprintln!("switcher       nothing running to switch to");
+            return Key::Passed;
+        }
+        // A question stays asked. Switching away hides it, dismissing the
+        // switcher brings it back, and it is still waiting for the same
+        // answer: an install that needed approving is not something to lose
+        // because the user looked at something else first.
+        let inside_app = matches!(self.screen.get_screen(), Screen::AppLog);
+        // What the user is looking at is the top card when it is a focused
+        // app or one of our tracked screens, and either way that is what
+        // the panel is showing right now.
+        let front = front_card(
+            self.pending_front(),
+            open_screen(self.screen.get_screen(), &self.nav.stack),
+        );
+        // Something of ours in front means the focus starts one below it,
+        // which is what makes Tab twice a switch to the previous app. An
+        // app waiting on a question counts: it is what the user is looking
+        // at.
+        let on_top = front.is_some() || inside_app;
+        // And it is the most recent thing by definition. Without this the
+        // stack keeps whatever order it had, so a card that was in front
+        // without being launched sat in the second slot: the very slot the
+        // focus starts on, which made every switch land back on it.
+        if let Some(name) = front.as_deref() {
+            let kind = self.deck.recents.kind(name).unwrap_or(flipper_ui::switcher::Kind::App);
+            self.deck.recents.open(name, kind);
+        }
+        stash_front(&mut self.deck.recents, front, &self.frame);
+        // Where dismissing the deck lands: the last screen of ours the user
+        // was on, which is never an app and never the deck itself. Recording
+        // the screen as it stands sent Back into the app the deck had been
+        // opened over, which is the one thing Back from the deck must not do:
+        // it is the way out, and the app stays running either way.
+        self.deck.before_switcher = match self.screen.get_screen() {
+            Screen::AppLog | Screen::Switcher => self.deck.launched_from,
+            other => other,
+        };
+        eprintln!("switcher       opened over {:?}", self.deck.before_switcher);
+        self.deck.swallow_release = Some(FlipperKey::AppSwitch);
+        self.deck.switcher = Some(flipper_ui::switcher::Switcher::open(&self.deck.recents, on_top));
+        self.deck.dirty = true;
+        self.press.cancel();
+        self.screen.set_screen(Screen::Switcher);
+        Key::Taken
+    }
 }

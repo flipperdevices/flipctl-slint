@@ -411,6 +411,107 @@ impl crate::panel::Shell {
         }
         Key::Taken
     }
+
+    /// The USB-C question owns every key while it is up, over anything at all.
+    /// The key that answers it has its release swallowed too, so the screen
+    /// underneath never sees half a press.
+    pub(crate) fn usb_key(&mut self, event: flipper_ui::KeyEvent) -> Key {
+        if !event.down {
+            if self.deck.swallow_release == Some(event.key) {
+                self.deck.swallow_release = None;
+            }
+            return Key::Taken;
+        }
+        match event.key {
+            FlipperKey::Up => self.usb.question.as_mut().unwrap().0.up(),
+            FlipperKey::Down => self.usb.question.as_mut().unwrap().0.down(),
+            FlipperKey::Escape | FlipperKey::Back => {
+                self.deck.swallow_release = Some(event.key);
+                self.press.button(FlipperKey::Escape, 0, Instant::now() + self.flash);
+            }
+            FlipperKey::Ok | FlipperKey::Run => {
+                self.deck.swallow_release = Some(event.key);
+                self.press.button(FlipperKey::Run, 4, Instant::now() + self.flash);
+            }
+            _ => {}
+        }
+        self.usb.dirty = true;
+        Key::Taken
+    }
+
+    /// The keyboard an app asked for owns every key, as the USB-C question
+    /// does: AppSwitch would leave it up with nobody looking, and Back is
+    /// the keyboard's own. Done and Cancel answer the app.
+    #[cfg(feature = "wayland")]
+    pub(crate) fn app_keyboard_key(&mut self, event: flipper_ui::KeyEvent) -> Key {
+        if !event.down {
+            let front = self.hosting.wl_front.as_deref();
+            if let Some(app) =
+                self.hosting.wl_apps.iter_mut().find(|a| Some(a.name.as_str()) == front)
+            {
+                let sent = app.rotate.turn_key(event.key);
+                if self.hosting.wl_held.contains(&sent) {
+                    self.hosting.wl_held.retain(|k| *k != sent);
+                    app.session.key(u32::from(sent.to_evdev()), false);
+                    return Key::Taken;
+                }
+            }
+        }
+        let Some(input) = self.keyboard.input.as_mut() else { return Key::Taken };
+        if !event.down {
+            if input.release(event.key) {
+                self.keyboard.dirty = true;
+            }
+            return Key::Taken;
+        }
+        match event.key {
+            FlipperKey::Escape => self.press.only(0, Instant::now() + self.flash),
+            FlipperKey::Run => self.press.only(4, Instant::now() + self.flash),
+            _ => {}
+        }
+        match input.key(event.key, true) {
+            Some(flipper_ui::keyboard::Exit::Save(text)) => self.app_kb_done(Some(text)),
+            Some(flipper_ui::keyboard::Exit::Cancel) => self.app_kb_done(None),
+            None => self.keyboard.dirty = true,
+        }
+        Key::Taken
+    }
+
+    /// A dialog owns every key while it is open, exactly as the
+    /// prototype's modal does: `handleInput` returns before the scene sees
+    /// anything. Both buttons flash for 30ms before acting.
+    pub(crate) fn dialog_key(&mut self, event: flipper_ui::KeyEvent) -> Key {
+        match event.key {
+            // Not with no button to say so: that is a download showing its
+            // progress, and it is still running.
+            FlipperKey::Escape | FlipperKey::Back
+                if !self.modal.dialog.as_ref().unwrap().left.is_empty()
+                    || matches!(self.modal.dialog.as_ref().unwrap().act, DialogAct::Notice(_)) =>
+            {
+                self.press.button(FlipperKey::Escape, 0, Instant::now() + self.flash);
+            }
+            FlipperKey::Ok | FlipperKey::Run
+                if !self.modal.dialog.as_ref().unwrap().right.is_empty() =>
+            {
+                self.press.button(FlipperKey::Run, 4, Instant::now() + self.flash);
+            }
+            // A dialog with one button is telling you something rather than
+            // asking, and Ok is the key a person reaches for to say they
+            // have read it. It acts on the only button there is.
+            //
+            // A dialog with no buttons at all is not one of those: a
+            // download reports its progress in this frame, and Ok there
+            // would dismiss the transfer's own display while it ran.
+            FlipperKey::Ok
+                if self.modal.dialog.as_ref().unwrap().right.is_empty()
+                    && !self.modal.dialog.as_ref().unwrap().left.is_empty() =>
+            {
+                self.press.button(FlipperKey::Escape, 0, Instant::now() + self.flash);
+            }
+            _ => {}
+        }
+        Key::Taken
+    }
 }
 
 /// The line under the text field, for whatever the keyboard is collecting.
