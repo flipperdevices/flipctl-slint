@@ -3,13 +3,15 @@
 use crate::apps::MANAGER_TITLE;
 use crate::menu;
 #[cfg(feature = "device")]
-use crate::panel::Key;
+use crate::panel::{Key, Turn};
 #[cfg(feature = "device")]
 use crate::wifi;
 #[cfg(feature = "device")]
 use flipper_ui::ui::Screen;
 #[cfg(feature = "device")]
 use flipper_ui::FlipperKey;
+#[cfg(feature = "device")]
+use std::time::{Duration, Instant};
 
 /// Go back to a card: an app takes the keys, one of our screens is navigated to.
 ///
@@ -376,5 +378,177 @@ impl crate::panel::Shell {
         self.press.cancel();
         self.screen.set_screen(Screen::Switcher);
         Key::Taken
+    }
+
+    /// The cards the open deck is showing, photographed again.
+    #[cfg(feature = "wayland")]
+    pub(crate) fn cards_tick(&mut self) {
+        if self.deck.switcher.is_some()
+            && self.hosting.carded.elapsed() >= self.hosting.card_watched
+        {
+            self.hosting.carded = Instant::now();
+            let shown: Vec<String> = self
+                .deck
+                .switcher
+                .as_ref()
+                .map(|sw| sw.shown().into_iter().map(str::to_string).collect())
+                .unwrap_or_default();
+            for name in shown {
+                if let Some(app) = self.hosting.wl_apps.iter_mut().find(|a| a.name == name) {
+                    let took = Instant::now();
+                    // Whatever the reader has fetched since last time, then ask for the
+                    // next. The frame is already panel-sized and grey, so a card is the
+                    // frame itself: no fit, no copy, no wait.
+                    if let Some(bytes) = app.session.fresh() {
+                        self.deck.recents.snapshot(&name, bytes);
+                        self.deck.dirty = true;
+                        self.hosting.card_count += 1;
+                        self.hosting.card_time += took.elapsed();
+                    }
+                    app.session.snap();
+                }
+            }
+            // A deck that is already open holds its own copy of the cards, so the new
+            // pictures have to be handed to it: updating Recents alone left the deck
+            // showing whatever each app looked like when it was opened.
+            if let Some(sw) = self.deck.switcher.as_mut() {
+                if sw.refresh_from(&self.deck.recents) {
+                    self.deck.dirty = true;
+                }
+            }
+        }
+    }
+
+    /// What the cards cost, logged once a second.
+    #[cfg(feature = "wayland")]
+    pub(crate) fn card_cost_tick(&mut self) {
+        if self.hosting.card_count > 0
+            && self.hosting.card_reported.elapsed() >= Duration::from_secs(1)
+        {
+            let secs = self.hosting.card_reported.elapsed().as_secs_f32();
+            if self.hosting.perflog {
+                eprintln!(
+                    "cards          {} in {:.1}s, {:.1} ms each, {:.0}% of a core",
+                    self.hosting.card_count,
+                    secs,
+                    self.hosting.card_time.as_secs_f32() * 1000.0 / self.hosting.card_count as f32,
+                    self.hosting.card_time.as_secs_f32() * 100.0 / secs,
+                );
+            }
+            self.hosting.card_count = 0;
+            self.hosting.card_time = Duration::ZERO;
+            self.hosting.card_reported = Instant::now();
+        }
+    }
+
+    /// The front screen's card, kept at most a second stale.
+    pub(crate) fn stash_tick(&mut self) {
+        if self.deck.switcher.is_none() && self.deck.card_stash.elapsed() >= Duration::from_secs(1)
+        {
+            self.deck.card_stash = Instant::now();
+            let front = front_card(
+                self.pending_front(),
+                open_screen(self.screen.get_screen(), &self.nav.stack),
+            );
+            stash_front(&mut self.deck.recents, front, &self.frame);
+        }
+    }
+
+    /// The switcher, while it is open: what its animation decided, and its cards.
+    pub(crate) fn switcher_tick(&mut self) -> Turn {
+        if let Some(sw) = self.deck.switcher.as_mut() {
+            match sw.tick() {
+                Some(flipper_ui::switcher::Action::Launch(name, kind)) => {
+                    self.deck.switcher = None;
+                    // A hosted app has been drawing all along on its own output, so
+                    // bringing it back is naming it: the next turn of the loop reads
+                    // its frame and puts it on the panel.
+                    #[cfg(feature = "wayland")]
+                    if self.hosting.wl_apps.iter().any(|a| a.name == name) {
+                        self.hosting.wl_front = Some(name.clone());
+                        self.hosting.wl_since = Instant::now();
+                        self.hosting.wl_drawn = false;
+                        self.hosting.wl_fresh = true;
+                        // Our own UI goes back to the screen behind the deck. Left on
+                        // the deck it would draw a switcher that is no longer open.
+                        self.screen.set_screen(self.deck.before_switcher);
+                        // Back from here goes where the deck was opened over, not
+                        // where the app happened to be started an hour ago.
+                        self.deck.launched_from = self.deck.before_switcher;
+                        self.deck.recents.open(&name, kind);
+                        eprintln!(
+                            "app            front is {name} (card, back goes to {:?})",
+                            self.deck.launched_from
+                        );
+                        return Turn::Next;
+                    }
+                    if self.deps_view.stage.is_some() && self.pending_app() == Some(name.as_str()) {
+                        self.deps_view.detached = false;
+                        eprintln!("app            back to the install log (card, tick)");
+                        return Turn::Next;
+                    }
+                    launch_card(
+                        &self.screen,
+                        &mut self.deck.recents,
+                        &mut self.nav.stack,
+                        &name,
+                        kind,
+                        &self.net_now,
+                    );
+                    self.mgr.dirty |= name == MANAGER_TITLE;
+                }
+                Some(flipper_ui::switcher::Action::Close) => {
+                    eprintln!(
+                        "switcher       closing back to {:?} (tick)",
+                        self.deck.before_switcher
+                    );
+                    self.deck.switcher = None;
+                    self.screen.set_screen(
+                        if (self.deps_view.stage.is_some() && !self.deps_view.detached)
+                            || self.modal.dialog.is_some()
+                        {
+                            Screen::Apps
+                        } else {
+                            self.deck.before_switcher
+                        },
+                    );
+                }
+                Some(flipper_ui::switcher::Action::Kill(name, _)) => {
+                    // Dropping the session signals the app's process group, so a game
+                    // and the self that launched it go together. The host compositor
+                    // stays up, and its output is released just below.
+                    #[cfg(feature = "wayland")]
+                    if let Some(at) = self.hosting.wl_apps.iter().position(|a| a.name == name) {
+                        let gone = self.hosting.wl_apps.remove(at);
+                        if let Some(host) = self.hosting.host.as_mut() {
+                            host.release(gone.place.clone(), gone.size.0, gone.size.1);
+                        }
+                        self.hosting.attention.remove(&gone.name);
+                        drop(gone);
+                        if self.hosting.wl_front.as_deref() == Some(name.as_str()) {
+                            self.hosting.wl_front = None;
+                            self.screen.set_screen(self.deck.launched_from);
+                            self.window.request_redraw();
+                        }
+                        self.deck.recents.close(&name);
+                        eprintln!("app            {name} killed");
+                        return Turn::Next;
+                    }
+                    self.deck.recents.close(&name);
+                }
+                None => {}
+            }
+        }
+        if let Some(sw) = self.deck.switcher.as_ref().filter(|sw| sw.animating() || self.deck.dirty)
+        {
+            self.deck.dirty = sw.animating();
+            let cards: Vec<flipper_ui::ui::SwitchCard> =
+                sw.placed().into_iter().map(|p| card_of(&p, &mut self.deck.card_images)).collect();
+            self.screen.set_switch_cards(slint::ModelRc::new(slint::VecModel::from(cards)));
+            self.screen.set_switch_can_kill(sw.can_kill());
+            self.screen.set_switch_pressed_slot(self.press.soft_slot());
+            self.screen.set_switch_empty("No running apps".into());
+        }
+        Turn::Carry
     }
 }
