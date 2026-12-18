@@ -163,6 +163,187 @@ pub(crate) struct Shell {
     pub(crate) web: crate::web::Web,
 }
 
+#[cfg(all(feature = "device", feature = "slint"))]
+impl Shell {
+    /// Every screen at its start, the radios and the USB-C port watched, the apps
+    /// found, over what `panel()` opened.
+    pub(crate) fn new(
+        sink: Option<PanelOut>,
+        pad: Option<flipper_ui::evdev::TouchpadSource>,
+        buzz: Option<flipper_ui::haptic::Haptic>,
+        #[cfg(feature = "remote")] web: crate::web::Web,
+    ) -> Self {
+        use std::time::{Duration, Instant};
+
+        use flipper_ui::slint_render::FlipperSlintPlatform;
+        use flipper_ui::theme::timing;
+        use flipper_ui::ui::Screen;
+        #[cfg(feature = "wayland")]
+        use flipper_ui::{PANEL_H, PANEL_W};
+
+        use crate::apps::{AppList, DepsView, Manager, Shop};
+        use crate::dialog::{KbFor, Keyboard, Modal, UsbAsk};
+        #[cfg(feature = "wayland")]
+        use crate::hosted::Hosting;
+        use crate::screens::{BootScreen, Home};
+        use crate::switcher::Deck;
+        use crate::{detail, menu, wifi};
+
+        let radios = flipper_ui::net::NetSource::spawn();
+        Shell {
+            window: FlipperSlintPlatform::install(),
+            screen: menu::build(),
+            home: Home {
+                idle: flipper_ui::status::Idle::read_all(),
+                link_scroll: 0,
+                sensor_poll: Instant::now(),
+                link_poll: Instant::now(),
+                power_live: None,
+                hdmi_live: None,
+                talk: flipper_ui::mascot::Talk::new(0),
+                talk_fresh: true,
+            },
+            app_list: AppList {
+                apps: flipper_ui::bundle::discover_all(&flipper_ui::app::roots()),
+                selected: 0i32,
+                path: Vec::new(),
+                scroll: 0i32,
+                dirty: true,
+            },
+            deck: Deck {
+                recents: flipper_ui::switcher::Recents::default(),
+                switcher: None,
+                card_images: Vec::new(),
+                before_switcher: Screen::Menu,
+                launched_from: Screen::Apps,
+                swallow_release: None,
+                dirty: false,
+                card_stash: Instant::now(),
+            },
+            mgr: Manager {
+                install: false,
+                selected: 0i32,
+                scroll: 0i32,
+                info: None,
+                dirty: false,
+                shop: Shop::Closed,
+                offers: Vec::new(),
+                pickable: false,
+                installing: None,
+            },
+            nav: menu::Nav {
+                stack: vec![(&menu::MAIN, 0, 0)],
+                selected: 0i32,
+                scroll: 0i32,
+                modem_entries: menu::modem_entries(),
+                arrow: None,
+                labels_shown: menu::SOFT_LABELS,
+            },
+            modal: Modal { dialog: None, notice: None, shown: (false, None) },
+            detail_page: detail::Page {
+                live: None,
+                offset: 0i32,
+                qr: false,
+                parked: None,
+                eth_selected: 0i32,
+                eth_open: false,
+                eth_scroll: 0.0f32,
+                eth_content_h: 0.0f32,
+                dirty: true,
+                applying: detail::Applying::No,
+                apply_rx: None,
+            },
+            deps_view: DepsView {
+                stage: None,
+                log: Vec::new(),
+                offset: 0i32,
+                follow: true,
+                detached: false,
+                missing: None,
+            },
+            boot_screen: BootScreen { menu: None, buzzed: false },
+            keyboard: Keyboard {
+                input: None,
+                purpose: KbFor::Profile(String::new()),
+                dirty: false,
+                cursor_shown: false,
+            },
+            wifi_page: wifi::Page {
+                selected: 0i32,
+                live: None,
+                modal: wifi::Modal::None,
+                dirty: true,
+                op: None,
+                toast: None,
+                spin: 0i32,
+            },
+            #[cfg(feature = "wayland")]
+            hosting: Hosting {
+                perflog: std::env::var_os("FLIPCTL_PERFLOG").is_some(),
+                focused_place: None,
+                wl_apps: Vec::new(),
+                launch_args: None,
+                wl_front: None,
+                wl_since: Instant::now(),
+                carded: Instant::now(),
+                card_watched: std::env::var("FLIPCTL_CARD_MS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .map(Duration::from_millis)
+                    .unwrap_or(Duration::from_millis(100)),
+                card_count: 0,
+                card_time: Duration::ZERO,
+                card_reported: Instant::now(),
+                front_carded: Instant::now(),
+                host: None,
+                attention: std::collections::HashMap::new(),
+                app_view: vec![
+                    flipper_ui::pixel::Gray8::BLACK;
+                    usize::from(PANEL_W) * usize::from(PANEL_H)
+                ],
+                status_strip: vec![
+                    flipper_ui::pixel::Gray8::WHITE;
+                    usize::from(PANEL_W)
+                        * flipper_ui::theme::metric::STATUS_BAR_H as usize
+                ],
+                status_long: PANEL_W,
+                strip_for: None,
+                rec_tap: None,
+                app_frames: 0,
+                key_sent: None,
+                app_capture: Duration::ZERO,
+                app_commit: Duration::ZERO,
+                app_counted: Instant::now(),
+                wl_drawn: false,
+                app_starting: false,
+                app_spin: 0i32,
+                wl_fresh: false,
+                wl_held: Vec::new(),
+            },
+            usb: UsbAsk {
+                watch: flipper_ui::usb_pd::Watch::spawn(),
+                charging: flipper_ui::charging::Charging::spawn(),
+                settle: Some(Instant::now()),
+                asked: false,
+                question: None,
+                dirty: false,
+                applying: None,
+            },
+            press: Flash::default(),
+            flash: Duration::from_millis(timing::PRESS_FLASH_MS as u64),
+            net_now: radios.get(),
+            net: radios,
+            frame: Vec::new(),
+            drop_pending: false,
+            pad,
+            buzz,
+            sink,
+            #[cfg(feature = "remote")]
+            web,
+        }
+    }
+}
+
 /// A press that is shown before it is acted on.
 ///
 /// The prototype does this with `btn.press()` and a 30ms timer that calls
@@ -382,19 +563,11 @@ pub fn panel(
 
     use flipper_ui::evdev::EvdevSource;
     use flipper_ui::kms::KmsSink;
-    use flipper_ui::slint_render::FlipperSlintPlatform;
-    use flipper_ui::theme::timing;
     use flipper_ui::ui::Screen;
     use flipper_ui::{PANEL_H, PANEL_W};
     use slint::ComponentHandle;
 
-    use crate::apps::{AppList, DepsView, Manager, Shop};
-    use crate::dialog::{KbFor, Keyboard, Modal, UsbAsk};
-    #[cfg(feature = "wayland")]
-    use crate::hosted::Hosting;
-    use crate::screens::{apply_idle, BootScreen, Home};
-    use crate::switcher::Deck;
-    use crate::{detail, menu, wifi};
+    use crate::screens::apply_idle;
 
     // Headless: the browser view is the only output and the only input, so cog
     // (or anything else) can keep the panel. Without it the panel is required.
@@ -521,165 +694,19 @@ pub fn panel(
         return Err(std::io::Error::other("rebuild with --features remote"));
     }
 
-    let radios = flipper_ui::net::NetSource::spawn();
-    let mut shell = Shell {
-        window: FlipperSlintPlatform::install(),
-        screen: menu::build(),
-        home: Home {
-            idle: flipper_ui::status::Idle::read_all(),
-            link_scroll: 0,
-            sensor_poll: Instant::now(),
-            link_poll: Instant::now(),
-            power_live: None,
-            hdmi_live: None,
-            talk: flipper_ui::mascot::Talk::new(0),
-            talk_fresh: true,
-        },
-        app_list: AppList {
-            apps: flipper_ui::bundle::discover_all(&flipper_ui::app::roots()),
-            selected: 0i32,
-            path: Vec::new(),
-            scroll: 0i32,
-            dirty: true,
-        },
-        deck: Deck {
-            recents: flipper_ui::switcher::Recents::default(),
-            switcher: None,
-            card_images: Vec::new(),
-            before_switcher: Screen::Menu,
-            launched_from: Screen::Apps,
-            swallow_release: None,
-            dirty: false,
-            card_stash: Instant::now(),
-        },
-        mgr: Manager {
-            install: false,
-            selected: 0i32,
-            scroll: 0i32,
-            info: None,
-            dirty: false,
-            shop: Shop::Closed,
-            offers: Vec::new(),
-            pickable: false,
-            installing: None,
-        },
-        nav: menu::Nav {
-            stack: vec![(&menu::MAIN, 0, 0)],
-            selected: 0i32,
-            scroll: 0i32,
-            modem_entries: menu::modem_entries(),
-            arrow: None,
-            labels_shown: menu::SOFT_LABELS,
-        },
-        modal: Modal { dialog: None, notice: None, shown: (false, None) },
-        detail_page: detail::Page {
-            live: None,
-            offset: 0i32,
-            qr: false,
-            parked: None,
-            eth_selected: 0i32,
-            eth_open: false,
-            eth_scroll: 0.0f32,
-            eth_content_h: 0.0f32,
-            dirty: true,
-            applying: detail::Applying::No,
-            apply_rx: None,
-        },
-        deps_view: DepsView {
-            stage: None,
-            log: Vec::new(),
-            offset: 0i32,
-            follow: true,
-            detached: false,
-            missing: None,
-        },
-        boot_screen: BootScreen { menu: None, buzzed: false },
-        keyboard: Keyboard {
-            input: None,
-            purpose: KbFor::Profile(String::new()),
-            dirty: false,
-            cursor_shown: false,
-        },
-        wifi_page: wifi::Page {
-            selected: 0i32,
-            live: None,
-            modal: wifi::Modal::None,
-            dirty: true,
-            op: None,
-            toast: None,
-            spin: 0i32,
-        },
-        #[cfg(feature = "wayland")]
-        hosting: Hosting {
-            perflog: std::env::var_os("FLIPCTL_PERFLOG").is_some(),
-            focused_place: None,
-            wl_apps: Vec::new(),
-            launch_args: None,
-            wl_front: None,
-            wl_since: Instant::now(),
-            carded: Instant::now(),
-            card_watched: std::env::var("FLIPCTL_CARD_MS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .map(Duration::from_millis)
-                .unwrap_or(Duration::from_millis(100)),
-            card_count: 0,
-            card_time: Duration::ZERO,
-            card_reported: Instant::now(),
-            front_carded: Instant::now(),
-            host: None,
-            attention: std::collections::HashMap::new(),
-            app_view: vec![
-                flipper_ui::pixel::Gray8::BLACK;
-                usize::from(PANEL_W) * usize::from(PANEL_H)
-            ],
-            status_strip: vec![
-                flipper_ui::pixel::Gray8::WHITE;
-                usize::from(PANEL_W)
-                    * flipper_ui::theme::metric::STATUS_BAR_H as usize
-            ],
-            status_long: PANEL_W,
-            strip_for: None,
-            rec_tap: None,
-            app_frames: 0,
-            key_sent: None,
-            app_capture: Duration::ZERO,
-            app_commit: Duration::ZERO,
-            app_counted: Instant::now(),
-            wl_drawn: false,
-            app_starting: false,
-            app_spin: 0i32,
-            wl_fresh: false,
-            wl_held: Vec::new(),
-        },
-        usb: UsbAsk {
-            watch: flipper_ui::usb_pd::Watch::spawn(),
-            charging: flipper_ui::charging::Charging::spawn(),
-            settle: Some(Instant::now()),
-            asked: false,
-            question: None,
-            dirty: false,
-            applying: None,
-        },
-        press: Flash::default(),
-        flash: Duration::from_millis(timing::PRESS_FLASH_MS as u64),
-        net_now: radios.get(),
-        net: radios,
-        frame: Vec::new(),
-        drop_pending: false,
-        pad,
-        buzz,
-        sink,
-        #[cfg(feature = "remote")]
-        web: crate::web::Web {
-            view: web,
-            remote,
-            assets_dir,
-            peer,
-            rebind: Instant::now(),
-            app_frame_seen: Vec::new(),
-        },
+    #[cfg(feature = "remote")]
+    let web = crate::web::Web {
+        view: web,
+        remote,
+        assets_dir,
+        peer,
+        rebind: Instant::now(),
+        app_frame_seen: Vec::new(),
     };
+    #[cfg(feature = "remote")]
+    let mut shell = Shell::new(sink, pad, buzz, web);
+    #[cfg(not(feature = "remote"))]
+    let mut shell = Shell::new(sink, pad, buzz);
     shell.screen.show().expect("show");
     // The bench makes frames by walking the menu selection, so it has to be on the
     // menu: on the idle dashboard the selection is not drawn, nothing is damaged, and
