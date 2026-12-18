@@ -344,23 +344,6 @@ impl Shell {
     }
 }
 
-/// A press that is shown before it is acted on.
-///
-/// The prototype does this with `btn.press()` and a 30ms timer that calls
-/// `release()` and only then the handler, so the inverted state is always drawn
-/// at least once. Two halves have to agree: what renders as pressed, and when
-/// the action fires.
-///
-/// Owned here rather than by the components, which stay pure functions of a
-/// `pressed` flag, because the action is on this side: opening a submenu,
-/// spawning an app, starting a dependency check. Slint could own the animation
-/// but not the deferral, and the loop repaints only when something changed, so
-/// it would have to know about the flash anyway.
-///
-/// Owned in one place rather than per screen because the wiring was four
-/// copies of the same three assignments, and the app list shipped without one:
-/// its rows never inverted, and what looked like a flash was the menu's own,
-/// still running as the screen changed.
 #[cfg(all(feature = "device", feature = "slint"))]
 /// What paces one turn of the loop: a sleep that a key ends early.
 ///
@@ -378,6 +361,23 @@ pub(crate) fn pace(bench: bool, keys: &[std::os::fd::RawFd]) {
     }
 }
 
+/// A press that is shown before it is acted on.
+///
+/// The prototype does this with `btn.press()` and a 30ms timer that calls
+/// `release()` and only then the handler, so the inverted state is always drawn
+/// at least once. Two halves have to agree: what renders as pressed, and when
+/// the action fires.
+///
+/// Owned here rather than by the components, which stay pure functions of a
+/// `pressed` flag, because the action is on this side: opening a submenu,
+/// spawning an app, starting a dependency check. Slint could own the animation
+/// but not the deferral, and the loop repaints only when something changed, so
+/// it would have to know about the flash anyway.
+///
+/// Owned in one place rather than per screen because the wiring was four
+/// copies of the same three assignments, and the app list shipped without one:
+/// its rows never inverted, and what looked like a flash was the menu's own,
+/// still running as the screen changed.
 #[cfg(all(feature = "device", feature = "slint"))]
 #[derive(Default)]
 pub(crate) struct Flash {
