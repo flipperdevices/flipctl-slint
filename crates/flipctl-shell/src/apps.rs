@@ -1636,3 +1636,78 @@ impl crate::panel::Shell {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flipper_ui::AppEntry;
+    use std::path::PathBuf;
+
+    fn app(name: &str, group: &[&str]) -> AppEntry {
+        AppEntry {
+            name: name.into(),
+            key: format!("flipctl-shell-test-{name}"),
+            bundle: PathBuf::from(format!("/nonexistent/Apps/{name}.AppImage")),
+            group: group.iter().map(|g| g.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn shape(rows: &[AppRow]) -> Vec<String> {
+        rows.iter()
+            .map(|r| match r {
+                AppRow::Folder(name, count) => format!("{name}/{count}"),
+                AppRow::App(at) => at.to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn folders_come_first_sorted_and_count_what_is_under_them() {
+        let apps = [
+            app("Hello", &[]),
+            app("Doom", &["Games"]),
+            app("Scan", &["Network"]),
+            app("Deep", &["Network", "Tools"]),
+            app("Chess", &["Games"]),
+            app("World", &[]),
+        ];
+        assert_eq!(shape(&app_rows(&apps, &[])), ["Games/2", "Network/2", "0", "5"]);
+        assert_eq!(shape(&app_rows(&apps, &["Network".into()])), ["Tools/1", "2"]);
+        assert!(app_rows(&apps, &["Nothing".into()]).is_empty());
+    }
+
+    #[test]
+    fn trails_name_the_folders() {
+        assert_eq!(app_trail(&[]), "");
+        assert_eq!(app_trail(&["Games".into(), "Old".into()]), "> Games > Old");
+        assert_eq!(manager_info_trail(&app("Doom", &[])), "> Settings > App Manager > Doom");
+    }
+
+    #[test]
+    fn the_manager_lists_icons_and_runtimes() {
+        let mut script = app("Hello", &[]);
+        script.runtime = "py".into();
+        script.dir = PathBuf::from("/cache/hello");
+        script.icon = "icon.png".into();
+        let labels = manager_labels(&[script, app("Doom", &[])]);
+        assert_eq!(labels[0].status, "py");
+        assert_eq!(labels[0].icon, Some(PathBuf::from("/cache/hello/icon.png")));
+        assert_eq!((labels[1].status.as_str(), labels[1].icon.as_ref()), ("", None));
+        assert!(labels.iter().all(|l| !l.folder));
+    }
+
+    #[test]
+    fn the_info_page_says_where_and_what() {
+        let mut doom = app("Doom", &["Games", "Old"]);
+        assert_eq!(manager_location(&doom), "Apps/Games/Old");
+        let rows = manager_info_rows(&doom);
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, ["Type", "Location", "", "Size", "App"]);
+        assert_eq!(rows[0].value, "AppImage");
+        doom.runtime = "py".into();
+        assert_eq!(manager_info_rows(&doom)[0].value, "py script");
+        doom.bundle = PathBuf::from(flipper_ui::app::SYSTEM).join("Doom.AppImage");
+        assert_eq!(manager_location(&doom), "Part of the image");
+    }
+}

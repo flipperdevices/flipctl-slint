@@ -291,6 +291,80 @@ impl Flash {
     }
 }
 
+#[cfg(all(test, feature = "device", feature = "slint"))]
+mod flash_tests {
+    use super::Flash;
+    use flipper_ui::FlipperKey;
+    use std::time::{Duration, Instant};
+
+    const FLASH: Duration = Duration::from_millis(100);
+
+    #[test]
+    fn a_row_press_acts_once_its_frame_is_seen() {
+        let now = Instant::now();
+        let mut press = Flash::default();
+        press.row(FlipperKey::Ok, now + FLASH);
+        assert!(press.showing() && press.row_pressed());
+        assert_eq!((press.soft_slot(), press.dialog_slot()), (-1, -1));
+        assert_eq!(press.expired(now), None, "acted before the flash was drawn");
+        press.seen();
+        assert_eq!(press.expired(now), Some((FlipperKey::Ok, None)));
+        assert!(!press.showing());
+        assert_eq!(press.expired(now + FLASH), None, "acted twice");
+    }
+
+    #[test]
+    fn a_flash_never_drawn_acts_at_its_deadline() {
+        let now = Instant::now();
+        let mut press = Flash::default();
+        press.soft(FlipperKey::Edit, 3, now + FLASH);
+        assert!(!press.row_pressed());
+        assert_eq!((press.soft_slot(), press.dialog_slot()), (3, -1));
+        assert_eq!(press.expired(now), None);
+        assert_eq!(press.expired(now + FLASH), Some((FlipperKey::Edit, Some(3))));
+    }
+
+    #[test]
+    fn a_dialog_button_inverts_on_the_dialog() {
+        let now = Instant::now();
+        let mut press = Flash::default();
+        press.button(FlipperKey::Run, 4, now + FLASH);
+        assert_eq!((press.soft_slot(), press.dialog_slot()), (-1, 4));
+        press.seen();
+        assert_eq!(press.expired(now), Some((FlipperKey::Run, Some(4))));
+    }
+
+    #[test]
+    fn a_flash_only_shows() {
+        let now = Instant::now();
+        let mut press = Flash::default();
+        press.only(0, now + FLASH);
+        assert_eq!(press.soft_slot(), 0);
+        press.seen();
+        assert_eq!(press.expired(now), None);
+        assert!(!press.showing());
+    }
+
+    #[test]
+    fn a_cancelled_flash_does_nothing() {
+        let now = Instant::now();
+        let mut press = Flash::default();
+        press.row(FlipperKey::Ok, now);
+        press.cancel();
+        assert!(!press.showing());
+        assert_eq!(press.expired(now + FLASH), None);
+    }
+
+    #[test]
+    fn a_frame_before_the_press_does_not_count_as_its_flash() {
+        let now = Instant::now();
+        let mut press = Flash::default();
+        press.seen();
+        press.row(FlipperKey::Ok, now + FLASH);
+        assert_eq!(press.expired(now), None);
+    }
+}
+
 #[cfg(all(feature = "device", feature = "slint"))]
 pub fn panel(
     kms_device: Option<&str>,

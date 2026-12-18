@@ -1136,3 +1136,173 @@ impl crate::panel::Shell {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    /// Every menu, walked from the main one.
+    fn all_menus() -> Vec<&'static Menu> {
+        let mut out = vec![&MAIN];
+        let mut at = 0;
+        while at < out.len() {
+            for row in out[at].rows {
+                if let Act::Sub(next) = row.act {
+                    if !out.iter().any(|m| std::ptr::eq(*m, next)) {
+                        out.push(next);
+                    }
+                }
+            }
+            at += 1;
+        }
+        out
+    }
+
+    fn all_rows() -> impl Iterator<Item = &'static Row> {
+        all_menus().into_iter().flat_map(|m| m.rows.iter())
+    }
+
+    /// list.slint's icon table: index to file.
+    fn icon_table() -> std::collections::HashMap<i32, PathBuf> {
+        let ui = Path::new(env!("CARGO_MANIFEST_DIR")).join("../flipper-ui/ui");
+        let src = std::fs::read_to_string(ui.join("list.slint")).expect("list.slint");
+        src.lines()
+            .filter_map(|line| {
+                let (_, rest) = line.split_once("i == ")?;
+                let (n, rest) = rest.split_once(' ')?;
+                let (_, rest) = rest.split_once("@image-url(\"")?;
+                let (file, _) = rest.split_once('"')?;
+                Some((n.parse().ok()?, ui.join(file)))
+            })
+            .collect()
+    }
+
+    fn png_size(path: &Path) -> (u32, u32) {
+        let b = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let be = |at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+        (be(16), be(20))
+    }
+
+    /// Title Case, as the menus write it: every word capitalised but the short ones
+    /// inside a label.
+    fn title_case(label: &str) -> bool {
+        const SMALL: [&str; 9] = ["a", "an", "and", "the", "of", "to", "in", "on", "for"];
+        label.split(' ').enumerate().all(|(i, word)| match word.chars().next() {
+            Some(c) if c.is_ascii_lowercase() => i > 0 && SMALL.contains(&word),
+            _ => true,
+        })
+    }
+
+    #[test]
+    fn every_icon_is_in_the_table_and_its_frames_are_its_strip() {
+        let table = icon_table();
+        assert!(table.len() > 10, "list.slint's icon table did not parse");
+        for row in all_rows().filter(|r| r.icon != 0) {
+            let file = table
+                .get(&row.icon)
+                .unwrap_or_else(|| panic!("{}: icon {} is not in list.slint", row.label, row.icon));
+            let (w, h) = png_size(file);
+            assert_eq!(h % w, 0, "{} is not a strip of square frames", file.display());
+            let strip = (h / w) as i32;
+            assert!(
+                row.frames == 1 || row.frames == strip,
+                "{}: {} frames, the strip has {strip}",
+                row.label,
+                row.frames
+            );
+        }
+    }
+
+    #[test]
+    fn labels_are_printable_ascii_in_title_case() {
+        let titles = all_menus().into_iter().map(|m| m.title);
+        let details = [
+            Detail::System,
+            Detail::Ethernet,
+            Detail::Routing,
+            Detail::Disk,
+            Detail::Battery,
+            Detail::Modem,
+            Detail::Update,
+            Detail::Profile,
+            Detail::Revisions,
+        ]
+        .map(Detail::title);
+        for label in all_rows().map(|r| r.label).chain(titles).chain(details) {
+            assert!(label.bytes().all(|b| (32..127).contains(&b)), "{label:?} is not ASCII");
+            assert!(title_case(label), "{label:?} is not Title Case");
+        }
+    }
+
+    #[test]
+    fn a_row_is_named_as_the_screen_it_opens() {
+        for row in all_rows() {
+            match row.act {
+                Act::Sub(menu) => assert_eq!(row.label, menu.title),
+                Act::Detail(detail) => assert_eq!(row.label, detail.title()),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn trails_walk_down_from_the_main_menu() {
+        assert_eq!(menu_trail(&MAIN), "");
+        assert_eq!(menu_trail(&NETWORK), "> Network");
+        assert_eq!(menu_trail(&LEDS), "> Settings > Haptics & LEDs > LED Brightness");
+        for menu in all_menus().into_iter().skip(1) {
+            let trail = menu_trail(menu);
+            assert!(trail.starts_with("> ") && trail.ends_with(menu.title), "{trail}");
+        }
+        let stack = [(&MAIN, 0, 0), (&SETTINGS, 5, 0), (&SYSTEM, 0, 0)];
+        assert_eq!(crumb(&stack, "Disk Info"), "> Settings > System > Disk Info");
+    }
+
+    #[test]
+    fn chevrons_follow_the_brackets() {
+        assert_eq!(chevrons_of("< ON >"), (1, "ON".into()));
+        assert_eq!(chevrons_of("< OFF >"), (1, "OFF".into()));
+        assert_eq!(chevrons_of("< 50% >"), (2, "50%".into()));
+        assert_eq!(chevrons_of("<>"), (0, "<>".into()));
+        assert_eq!(chevrons_of("< >"), (0, "< >".into()));
+        assert_eq!(chevrons_of("Connected"), (0, "Connected".into()));
+    }
+
+    #[test]
+    fn only_an_animation_timing_offers_play() {
+        let fade_in = LEDS.rows.iter().find(|r| matches!(r.act, Act::Anim(_))).unwrap();
+        let link = LEDS.rows.iter().find(|r| matches!(r.act, Act::Led(_))).unwrap();
+        assert_eq!(menu_labels(Some(fade_in))[4], "Play");
+        assert_eq!(menu_labels(Some(link)), SOFT_LABELS);
+        assert_eq!(menu_labels(None), SOFT_LABELS);
+    }
+
+    #[test]
+    fn card_menus_are_found_by_their_titles() {
+        for menu in [&NETWORK, &SETTINGS] {
+            assert!(is_card_menu(menu));
+            assert!(std::ptr::eq(card_menu(menu.title).unwrap(), menu));
+        }
+        assert!(!is_card_menu(&POWER));
+        assert!(card_menu(POWER.title).is_none());
+    }
+
+    #[test]
+    fn radio_rows_read_the_radio_state() {
+        let net = |airplane, wifi_enabled, wifi_connected, ssid: &str| flipper_ui::net::Net {
+            airplane,
+            wifi_enabled,
+            wifi_connected,
+            ssid: ssid.into(),
+            ..Default::default()
+        };
+        assert_eq!(row_status(&Stat::None, &net(false, true, true, "x")), "");
+        assert_eq!(row_status(&Stat::Airplane, &net(true, false, false, "")), "< ON >");
+        assert_eq!(row_status(&Stat::Airplane, &net(false, true, false, "")), "< OFF >");
+        assert_eq!(row_status(&Stat::Wifi, &net(false, false, false, "")), "OFF");
+        assert_eq!(row_status(&Stat::Wifi, &net(false, true, false, "")), "Not connected");
+        assert_eq!(row_status(&Stat::Wifi, &net(false, true, true, "")), "Connected");
+        assert_eq!(row_status(&Stat::Wifi, &net(false, true, true, "Home")), "Home");
+    }
+}
